@@ -232,6 +232,9 @@ class Compiler(FixedLowering, NumpyLowering):
             opts = schedule.options_for(getattr(self.module, top), options, self.option_defaults)
             graph = schedule.apply(graph, opts)
             graph.assert_notes = list(self.notes)
+            wm = getattr(self.module, "WEIGHT_MEMORY", None)      # weights in the board's external memory (siliconize.ml.streamed)
+            if wm is not None and getattr(graph, "is_stream", False):
+                graph.weight_memory = dict(wm, image=Path(self.path).with_name(f"{Path(self.path).stem}_weights.bin"))
             return graph
         except ValueError as exc:
             raise self.error(str(exc), self.functions[top]) from None

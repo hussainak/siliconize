@@ -85,9 +85,10 @@ class _Sig:
         feeding a product in the stage right after it is folded by the vendor tool into the DSP's pre-adder
         *together with the pipeline register between them* (XST: "registers also absorbed by the MAC with
         pre-adder"), so the adder's whole path continues into the product: ISE timed such a path at 20.1 ns on
-        iris_keras where the stages were planned at 17.8 ns."""
+        iris_keras where the stages were planned at 17.8 ns. (The register minimiser's partial table holds two
+        stages: a merge operand two stages back counts as 0 there; `_arrivals` has every signal.)"""
         return max([arr[d] for d in self.deps if stage[d] == k] +
-                   [arr[d] for d in self.merge if stage.get(d) == k - 1], default=0.0)
+                   [arr.get(d, 0.0) for d in self.merge if stage.get(d) == k - 1], default=0.0)
 
     def delay_in(self, stage: dict, k: int) -> float:
         if self.fresh is None or any(stage[c] == k for c in self.chain):

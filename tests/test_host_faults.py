@@ -333,3 +333,43 @@ def test_a_serial_exception_restarts_a_stream_on_the_simulated_board(at):
         assert board.stream(stream) == python_stream(fn, graph, stream)
     finally:
         board.close()
+
+
+def test_mojo_load_retries_after_a_stray_byte_from_the_running_design(monkeypatch, tmp_path, capsys):
+    """A pin design still driving the serial line can put a byte where the bootloader's b'R' answer belongs:
+    the loader reboots and repeats the documented sequence instead of failing (seen once in hw_regress)."""
+    import serial
+
+    from siliconize.boards import mojo_loader
+
+    answers = [b"\x03", b"R", b"O", b"D"]
+    written = []
+
+    class FakeSerial:
+        dtr = True
+
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, b):
+            written.append(bytes(b))
+
+        def read(self, n):
+            return answers.pop(0)
+
+    monkeypatch.setattr(serial, "Serial", FakeSerial)
+    monkeypatch.setattr(mojo_loader.time, "sleep", lambda s: None)
+    bit = tmp_path / "x.bin"
+    bit.write_bytes(bytes(5000))
+    mojo_loader.load(bit, "fake")
+    assert not answers and written[:2] == [b"R", b"R"]
+    assert "got b'\\x03' instead of b'R'" in capsys.readouterr().err

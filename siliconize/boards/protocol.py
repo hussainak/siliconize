@@ -55,6 +55,8 @@ Identity record (after the 'I'), all multi-byte numbers little-endian::
                            bit 1: a reserved header byte was received
                            bit 2: a call frame was dropped for a bad CRC
                            (sticky since the last reset)
+                           bits 3, 4 (only in a design whose weights are in the board's external memory,
+                           docs/BOARDS.md): the memory image was read back and its CRC-16 matched / differed
     1  crc_errors          call frames dropped for a bad CRC since the last reset (saturates at 255)
     8  design hash         first 8 bytes of :func:`design_hash`
     2  in_bytes, 2 out_bytes, 1 log2(fifo_depth)
@@ -137,7 +139,7 @@ def normalize_verilog(text: str) -> str:
 
 def _layout_identity(lay: dict) -> dict:
     keep = ("board", "top", "baud", "inputs", "outputs", "in_bytes", "out_bytes", "fifo_depth",
-            "arg_shapes", "out_shapes", "out_is_tuple", "protocol", "clock_hz", "stream", "in_end", "out_end")
+            "arg_shapes", "out_shapes", "out_is_tuple", "protocol", "clock_hz", "stream", "in_end", "out_end", "memory")
     return {k: lay[k] for k in keep if k in lay}
 
 

@@ -35,7 +35,10 @@ the design's own end marker.
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
+
+from .boards import sdram
 
 from .board_design import compile_board_design
 from .frontend import compile_file
@@ -80,6 +83,11 @@ class Device:
         if not self.is_stream:
             raise TypeError(f"{self.name} is not a stream design (use call / call_many)")
         checked = [self._check(e if isinstance(e, (tuple, list)) else (e,)) for e in elements]
+        wm = getattr(self.graph, "weight_memory", None)
+        if wm and self.target != "fpga":     # the board's memory adds the weights; the other targets add them here
+            from .boards import sdram
+
+            checked = sdram.interleave(checked, wm)
         return [self._shape(r) for r in self._run_stream(checked)]
 
     def _run_stream(self, elements: list[tuple[int, ...]]) -> list[tuple[int, ...]]:
@@ -224,7 +232,9 @@ class FpgaDevice(Device):
             boards.load_bitstream(self.board_spec, bitstream, port, flash=flash)
             time.sleep(0.3)
         self.board = open_board(port, self.layout, graph=graph, verilog=verilog, timeout=timeout, window=window,
-                                verify=verify)
+                                verify=verify, board=self.board_spec)
+        if "memory" in self.layout:       # the weights go into the board's external memory first
+            self.board.load_memory(Path(graph.weight_memory["image"]).read_bytes())
 
     def _run(self, arg_list):
         return self.board.call_many(arg_list)
@@ -293,13 +303,17 @@ def _check_streams(dev: Device, count: int, seed: int, streams=None) -> int:
     """check_against_python for a stream design: whole test streams (siliconize.stream.stream_inputs)."""
     from .stream import python_stream, stream_inputs
 
-    if streams is None:
+    wm = getattr(dev.graph, "weight_memory", None)
+    if streams is None and wm:        # whole inferences of random elements (the weights are not part of the stream)
+        rng = random.Random(seed)
+        streams = [[(rng.randint(-128, 127),) for _ in range(wm["inputs"] * k)] for k in (1, 2, 1)]
+    elif streams is None:
         streams = stream_inputs(dev.graph, count, seed)
     bad = []
     n = 0
     for s in streams:
         s = [tuple(e) for e in s]
-        want = [dev._shape(e) for e in python_stream(dev.fn, dev.graph, s)]
+        want = [dev._shape(e) for e in python_stream(dev.fn, dev.graph, sdram.interleave(s, wm) if wm else s)]
         got = dev.stream(s)
         n += len(s)
         if got != want:

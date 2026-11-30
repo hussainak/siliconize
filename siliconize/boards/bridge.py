@@ -38,13 +38,14 @@ from __future__ import annotations
 
 import json
 import random
+from pathlib import Path
 
 from ..fixed import port_formats
 from ..ir import Graph
 from ..testbench import _corners
 from ..types import ceil_div, field_slices
 from ..verilog import emit_verilog, port_names
-from . import protocol
+from . import protocol, sdram
 from .spec import Board, Port
 
 FIFO_DEPTH = 64  # most frames in flight = host credit (the tag limit; Board.fifo_depth)
@@ -103,10 +104,11 @@ def frame_layout(graph: Graph, board: Board, fifo_depth: int | None = None) -> d
     """Bit layout of the UART frames (shared by the Verilog wrapper, testbench and host tool)."""
     ins, outs, in_bits, off = port_fields(graph)
     stream = bool(getattr(graph, "is_stream", False))
+    mem = getattr(graph, "weight_memory", None) if stream else None   # weights in the board's external memory
     lay = {
         "board": board.name, "top": graph.name, "baud": board.baud, "clock_hz": board.clock_hz,
         "inputs": ins, "outputs": outs,
-        "in_bytes": max(1, (in_bits + stream + 7) // 8), "out_bytes": max(1, (off + stream + 7) // 8),
+        "in_bytes": max(1, (in_bits + stream + 2 * bool(mem) + 7) // 8), "out_bytes": max(1, (off + stream + 7) // 8),
         "protocol": protocol.PROTOCOL,
     }
     lay["fifo_depth"] = check_depth(fifo_depth or default_depth(lay["in_bytes"], lay["out_bytes"], board.fifo_depth))
@@ -114,6 +116,17 @@ def frame_layout(graph: Graph, board: Board, fifo_depth: int | None = None) -> d
         lay["stream"] = True
         lay["in_end"] = in_bits
         lay["out_end"] = off
+    if mem:
+        if board.memory is None or not board.memory.controller:
+            raise ValueError(f"board {board.name} has no SDR SDRAM with a controller, but {graph.name}'s weights live in "
+                             "external memory (it was generated for a board that has one)")
+        if len(ins) != 1 or ins[0]["width"] != 8:
+            raise ValueError("a design with its weights in external memory takes one 8-bit element")
+        # Two flag bits follow the stream's end flag in every frame: a LOAD frame carries one byte of the weight image for
+        # the memory (not an element of the stream), a LOAD frame with COMMIT ends the load and starts the read-back check.
+        lay["memory"] = {"inputs": mem["inputs"], "bytes": mem["bytes"], "crc16": mem["crc16"],
+                         "image": Path(mem["image"]).name, "load_bit": in_bits + 1, "commit_bit": in_bits + 2,
+                         "sdram": sdram.parameters(board)}
     # Array parameters/results are one field per element (element 0 in the lowest bits); these
     # lengths (None = scalar) let a host regroup the flat fields into Python lists.
     if graph.arg_shapes and any(n is not None for n in graph.arg_shapes):
@@ -136,7 +149,9 @@ def layout(graph: Graph, board: Board, fifo_depth: int | None = None, design_ver
     return lay
 
 
-_INTERNAL = set("""clk rst ready tx_line rx_clk rx_bit rx_active rx_shift rx_done in_count idle
+_INTERNAL = set("""ld_frame ld_commit ld_valid ld_take cm_take hold_take ld_mode wm_load_en wm_load_ready wm_load_idle wm_valid
+wm_ready wm_data wm_end mem_busy mem_ok mem_bad mem_ready u_mem
+clk rst ready tx_line rx_clk rx_bit rx_active rx_shift rx_done in_count idle
 frame_valid id_req bad_cmd rx_drop ib_mem ib_wt ib_rd ib_rdata ib_we in_wr in_rd in_count_q in_empty in_full overflow
 filling fill_n fill_v fill_hdr fill_end in_start hold_valid hold_frame hold_tag
 ob_mem ob_wt ob_rd ob_rdata cp_on cp_n cp_cat cp_byte cp_last cp_start out_wr out_count_q out_empty out_full
@@ -215,21 +230,24 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     `design_verilog` is the design Verilog it will be built with; its hash is baked in as the
     board's identity (default: ``emit_verilog(graph)``).
     """
-    b = board
-    lay = layout(graph, b, fifo_depth, design_verilog)
+    lay = layout(graph, board, fifo_depth, design_verilog)
+    mem = lay.get("memory")
+    b = sdram.with_memory(board) if mem else board      # the memory chip's pins are ports of the board top
     nin, nout = lay["in_bytes"], lay["out_bytes"]
     depth = lay["fifo_depth"]
     aw = depth.bit_length() - 1          # address bits of the tag ring
     cw = aw + 1                          # frame counter bits (0..DEPTH)
     ibytes, obytes = fifo_bytes(nin, depth), fifo_bytes(nout, depth)     # byte FIFO sizes
     iaw, oaw = ibytes.bit_length() - 1, obytes.bit_length() - 1          # their address bits
-    conns = [".clk(clk)", ".rst(rst)", ".in_valid(dut_valid)", ".in_ready(dut_ready)"]
-    conns += [f".{p['name']}(dut_frame[{p['offset'] + p['width'] - 1}:{p['offset']}])" for p in lay["inputs"]]
+    conns = [".clk(clk)", ".rst(rst)", ".in_valid(wm_valid)" if mem else ".in_valid(dut_valid)",
+             ".in_ready(wm_ready)" if mem else ".in_ready(dut_ready)"]
+    conns += [f".{p['name']}(wm_data)" if mem else f".{p['name']}(dut_frame[{p['offset'] + p['width'] - 1}:{p['offset']}])"
+              for p in lay["inputs"]]
     conns += [".out_valid(res_valid)", ".out_ready(res_ready)"]
     conns += [f".{p['name']}(res_frame[{p['offset'] + p['width'] - 1}:{p['offset']}])" for p in lay["outputs"]]
     stream = bool(lay.get("stream"))
     if stream:  # stream design: the end flags travel with the fields (siliconize.stream)
-        conns += [f".in_end(dut_frame[{lay['in_end']}])", ".out_end(res_end)"]
+        conns += [".in_end(wm_end)" if mem else f".in_end(dut_frame[{lay['in_end']}])", ".out_end(res_end)"]
     out_bits = sum(p["width"] for p in lay["outputs"])
     pad = nout * 8 - out_bits - stream
     ctr_w = max(1, (nin + 1).bit_length())           # 0 = header expected, 1..IN_BYTES = payload, IN_BYTES+1 = the CRC bytes (crc_lo tells which)
@@ -304,11 +322,24 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
 
     # Wrapper bits that nothing reads (the frame's padding up to a whole byte; the tag and FIFO depth of
     # a stream design, whose output tags count elements): consumed here so that -Wall stays clean.
-    in_used = max((p["offset"] + p["width"] for p in lay["inputs"]), default=0) + stream
+    in_used = max((p["offset"] + p["width"] for p in lay["inputs"]), default=0) + stream + 2 * bool(mem)
     unused_bits = ([f"dut_frame[IN_BYTES*8-1:{in_used}]"] if in_used < nin * 8 else []) + \
-        (["hold_tag", "FIFO_DEPTH"] if stream else [])
+        (["hold_tag", "FIFO_DEPTH"] if stream else []) + (["mem_ready"] if mem else [])
     unused_bits_text = (f"    wire unused_bits = &{{1'b1, {', '.join(unused_bits)}}};\n" if unused_bits else "")
 
+    mem_decl, mem_text = _memory_text(lay, b) if mem else ("", "")
+    stream_head = (f"""\
+    wire [IN_BYTES*8-1:0] dut_frame = hold_frame;
+{mem_decl}    wire          dut_valid = hold_valid && !ld_frame;
+    wire          dut_take  = dut_valid && dut_ready;
+    wire          res_ready;                        // pulsed with the last byte of the result's copy
+""" if mem else """\
+    wire          dut_valid = hold_valid;
+    wire          dut_take  = dut_valid && dut_ready;
+    wire          res_ready;                        // pulsed with the last byte of the result's copy
+    wire [IN_BYTES*8-1:0] dut_frame = hold_frame;
+""")
+    hold_take = "dut_take || ld_take || cm_take" if mem else "dut_take"
     if stream:
         drain = stream_drain_cycles(graph)
         qw = max(1, drain.bit_length())
@@ -325,13 +356,9 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     // (A stream's outputs are not bounded by the host's credit, so this is not implied as for calls.)
     wire          out_full  = out_count_q >= FIFO_FULL - {cw}'d1;
     wire          dut_ready;
-    wire          dut_valid = hold_valid;
-    wire          dut_take  = dut_valid && dut_ready;
-    wire          res_ready;                        // pulsed with the last byte of the result's copy
-    wire [IN_BYTES*8-1:0] dut_frame = hold_frame;
-    wire                   res_valid, res_end;
+{stream_head}    wire                   res_valid, res_end;
     wire [{out_bits - 1}:0] res_frame;
-    {graph.module} u_dut ({", ".join(conns)});
+{mem_text}    {graph.module} u_dut ({", ".join(conns)});
 {unused_bits_text}
     // Drained: nothing taken and nothing offered for {drain} cycles, more than the design's
     // latency, so every output of the frames it took has come out (IDENTIFY / PING barriers).
@@ -612,7 +639,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
             fill_v   <= filling;
             fill_hdr <= filling && fill_n == {ctr_w}'d0;
             fill_end <= filling && fill_n == IN_LAST;
-            if (dut_take) hold_valid <= 1'b0;
+            if ({hold_take}) hold_valid <= 1'b0;
             if (in_start) begin
                 filling <= 1'b1;
                 fill_n  <= {ctr_w}'d0;
@@ -671,7 +698,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     end
 
     // --- identity record: the answer to IDENTIFY ------------------------------
-    wire [7:0] status = {{5'd0, crc_bad, bad_cmd, overflow}};
+    wire [7:0] status = {{{"3'd0, mem_bad, mem_ok" if mem else "5'd0"}, crc_bad, bad_cmd, overflow}};
     reg  [{idw - 1}:0] id_idx = {idw}'d0;
     reg  [7:0] id_byte;
     always @* begin
@@ -692,7 +719,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     reg [3:0]             tx_bits = 4'd0;
     reg [{bw - 1}:0]             tx_clk = {bw}'d0;
     wire                  idle_all = {idle_expr};
-    wire                  id_start = id_pending && idle_all;
+    wire                  id_start = id_pending && idle_all{' && !mem_busy;   // IDENTIFY also waits for the memory read-back check' if mem else ';'}
     wire                  ping_start = ping_pending && idle_all;
     wire                  tx_fifo = !id_active && !ping_active && out_left > {octr_w}'d2;   // the byte comes from the FIFO
     wire [7:0]            tx_byte = (crc_on && out_left == {octr_w}'d2) ? tx_crc[15:8] :
@@ -758,6 +785,51 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
 endmodule
 /* verilator lint_on PROCASSINIT */
 `default_nettype wire
+""" + (_memory_modules() if mem else "")
+
+
+def _memory_modules() -> str:
+    """The SDRAM controller and the weight memory, appended to the wrapper (one file: every flow takes design + wrapper)."""
+    return "\n" + "\n".join((sdram.HDL / name).read_text() for name in ("weight_mem.v", "sdram_ctrl.v"))
+
+
+def _memory_text(lay: dict, b: Board) -> tuple[str, str]:
+    """Wrapper Verilog for a design whose weights are in external memory: frame demultiplexer, the weight memory, the
+    status bits (see the module docstring of siliconize/hdl/weight_mem.v and docs/BOARDS.md)."""
+    m = lay["memory"]
+    params = ", ".join(f".{k}({v})" for k, v in m["sdram"].items())
+    field = next(p for p in lay["inputs"])
+    byte = f"dut_frame[{field['offset'] + 7}:{field['offset']}]"
+    pins = ", ".join(f".sdram_{sig}(sdram_{sig})" for sig in b.memory.pins if sig != "clk")
+    decl = f"""\
+    // --- the weights are in the board's external memory (SDRAM {b.memory.part}) -----------------------
+    // Frame bits {m['load_bit']} (LOAD) and {m['commit_bit']} (COMMIT) follow the stream's end flag: a LOAD frame carries one byte of
+    // the weight image for the memory instead of an element of the stream, a LOAD+COMMIT frame ends the load once the last
+    // burst is written; the memory then reads the whole image back and compares its CRC-16 ({m['crc16']:#06x}) with the one
+    // compiled in (status bit 3: verified, bit 4: mismatch; IDENTIFY waits for it).  Elements and weights reach the design
+    // through the memory, which interleaves them (N0 = {m['inputs']} elements, then {m['bytes']} weights, per inference).
+    wire          ld_frame  = dut_frame[{m['load_bit']}];
+    wire          ld_commit = dut_frame[{m['commit_bit']}];
+"""
+    return decl, f"""\
+    wire          ld_valid  = hold_valid && ld_frame && !ld_commit;
+    wire          wm_load_ready, wm_load_idle, mem_busy, mem_ok, mem_bad, mem_ready;
+    wire          ld_take   = ld_valid && wm_load_ready;
+    wire          cm_take   = hold_valid && ld_frame && ld_commit && wm_load_idle;
+    reg           ld_mode   = 1'b0;
+    wire          wm_load_en = ld_mode || (hold_valid && ld_frame);
+    always @(posedge clk) begin
+        if (rst || cm_take) ld_mode <= 1'b0;
+        else if (hold_valid && ld_frame) ld_mode <= 1'b1;
+    end
+    wire          wm_valid, wm_ready, wm_end;
+    wire [7:0]    wm_data;
+    siliconize_weight_mem #({params}, .N0({m['inputs']}), .WBYTES({m['bytes']}), .EXPECT_CRC(16'h{m['crc16']:04x})) u_mem (
+        .clk(clk), .rst(rst), .load_en(wm_load_en), .load_valid(ld_valid), .load_ready(wm_load_ready), .load_data({byte}),
+        .load_idle(wm_load_idle), .mem_busy(mem_busy), .mem_ok(mem_ok), .mem_bad(mem_bad), .ready(mem_ready),
+        .x_valid(dut_valid), .x_ready(dut_ready), .x_data({byte}), .x_end(dut_frame[{lay['in_end']}]),
+        .in_valid(wm_valid), .in_ready(wm_ready), .in_data(wm_data), .in_end(wm_end),
+        .sdram_clk(sdram_clk), {pins});
 """
 
 
@@ -795,6 +867,8 @@ def harness_connections(b: Board, ready: str = "cclk") -> list[str]:
             s = f"hiz_{p.name}"
         elif p.role == "unused":
             s = f"{p.width}'d{p.tie}"
+        elif p.role in ("mem_out", "mem_io"):
+            s = p.name
         else:
             s = sig[p.role]
         conns.append(f".{p.name}({s})")
@@ -1218,10 +1292,11 @@ def emit_stream_board_testbench(graph: Graph, board: Board, n_in: int, n_out: in
     consumed and every output before it sent), checks every output frame (running tag, end flag,
     fields) against the Python generator, and stalls the bridge for a while so the output FIFO
     fills up and output back-pressure reaches the design."""
-    b = board
-    lay = layout(graph, b, fifo_depth, design_verilog)
+    lay = layout(graph, board, fifo_depth, design_verilog)
+    mem = lay.get("memory")
+    b = sdram.with_memory(board) if mem else board
     nid = len(protocol.id_record(lay))
-    ident_hex = _ident_constants(lay, {"0": (0, 0)})
+    ident_hex = _ident_constants(lay, {"0": (0, 0), **({"OK": (8, 0)} if mem else {})})
     depth = lay["fifo_depth"]
     in_types = [n.attrs["type"] for n in graph.inputs]
     out_types = [t for _, _, t in graph.outputs]
@@ -1267,6 +1342,39 @@ def emit_stream_board_testbench(graph: Graph, board: Board, n_in: int, n_out: in
             end
 """ if busy else ""
     timeout_ns = int(5_000_000 * period / 20 + 0.5)
+    mem_decl = mem_chip = mem_model = load_text = img_read = nimg_decl = img_decl = ""
+    ident_end = "IDENT_0"
+    n_image = 0
+    if mem:      # the chip, and the load of the weight image over the link before the stream
+        mem_decl, mem_chip = sdram.testbench_chip(board)
+        mem_model = "\n" + sdram.MODEL.read_text()
+        n_image = ceil_div(lay["memory"]["bytes"], 16) * 16
+        ident_end = "IDENT_OK"
+        nimg_decl = f"    localparam integer NIMG = {n_image};\n"
+        img_decl = f"    reg [7:0] img [0:NIMG - 1];\n    reg [{nin * 8 - 1}:0] lframe;\n    integer ld;\n"
+        img_read = f'\n        $readmemh("{graph.name}_image.hex", img);'
+        load_text = f"""\
+        // Load the weight image: one LOAD frame per byte (chunks of DEPTH frames, each ended by a PING), a COMMIT frame,
+        // then IDENTIFY, which is answered once the memory has read the image back and checked its CRC (status bit 3).
+        for (ld = 0; ld < NIMG; ld = ld + 1) begin
+            lframe = {nin * 8}'d0;
+            lframe[7:0] = img[ld];
+            lframe[{lay['memory']['load_bit']}] = 1'b1;
+            send_call(ld % 128, lframe);
+            if (ld % DEPTH == DEPTH - 1 || ld == NIMG - 1) begin
+                fork                                   // (the answer may start before the PING byte's stop bit ends)
+                    send_byte(8'h{protocol.CMD_PING:02x});
+                    recv_byte(rb);
+                join
+                if (rb !== 8'h{protocol.CMD_PING:02x}) begin errors = errors + 1; $display("FAIL: no PING answer while loading"); end
+            end
+        end
+        lframe = {nin * 8}'d0;
+        lframe[{lay['memory']['load_bit']}] = 1'b1;
+        lframe[{lay['memory']['commit_bit']}] = 1'b1;
+        send_call(0, lframe);
+        check_identity(IDENT_OK);
+"""
 
     return f"""\
 // Board-level testbench of the stream design `{graph.name}`: talks to {b.top} over UART like the
@@ -1276,18 +1384,18 @@ def emit_stream_board_testbench(graph: Graph, board: Board, n_in: int, n_out: in
 module tb_{b.top};
     localparam integer NI = {n_in}, NO = {n_out}, NCHUNKS = {nchunks};
     localparam integer DEPTH = {depth};
-    localparam real    HALF  = {period / 2!r};
+{nimg_decl}    localparam real    HALF  = {period / 2!r};
     localparam real    BIT   = {clks} * 2 * HALF;
     reg [{iw - 1}:0] ivec [0:NI-1];
     reg [{ow - 1}:0] ovec [0:NO-1];
-
+{img_decl}
     reg clk = 1'b0, rst_n = 1'b0, cclk = 1'b0, avr_tx = 1'b1, avr_rx_busy = 1'b0;
     wire [{led_w - 1}:0] led;
     wire avr_rx;
-{hiz_decl}    pullup (avr_rx);
+{hiz_decl}{mem_decl}    pullup (avr_rx);
 
     {b.top} dut ({", ".join(conns)});
-
+{mem_chip}
     always #(HALF) clk = ~clk;
 
     reg [{iw - 1}:0] svec;
@@ -1302,11 +1410,11 @@ module tb_{b.top};
 {flow}
     initial begin
         $readmemh("{in_file}", ivec);
-        $readmemh("{out_file}", ovec);
+        $readmemh("{out_file}", ovec);{img_read}
         #200 rst_n = 1'b1;
         {startup}
         check_identity(IDENT_0);
-        fork
+{load_text}        fork
             begin                                      // sender: chunks of DEPTH frames, each with a PING
                 while (sent < NI) begin
                     k = 0;
@@ -1350,20 +1458,20 @@ module tb_{b.top};
                 end
             end
 {stall}        join
-        check_identity(IDENT_0);
+        check_identity({ident_end});
         if (errors == 0) $display("PASS: all %0d output frames of %0d streamed input frames matched the Python generator (%0d chunks of up to %0d)", NO, NI, NCHUNKS, DEPTH);
         else $display("FAIL: %0d mismatches", errors);
         $finish;
     end
 
     initial begin
-        #({timeout_ns} + (NI + NO + 16) * {(max(nin, nout) + 3) * 10 * clks * 4} * 2 * HALF);
+        #({timeout_ns} + (NI + NO {'+ NIMG ' if mem else ''}+ 16) * {(max(nin, nout) + 3) * 10 * clks * 4} * 2 * HALF);
         $display("FAIL: timeout after %0d sent, %0d received, %0d PING answers", sent, rcvd, pongs);
         $finish;
     end
 endmodule
 `default_nettype wire
-"""
+""" + mem_model
 
 
 def write_files(out, graph: Graph, board: Board, design_file: str, inputs, outputs, leds: bool = False,
@@ -1387,10 +1495,17 @@ def write_files(out, graph: Graph, board: Board, design_file: str, inputs, outpu
     design_verilog = (out / design_file).read_text()
     (out / files["wrapper"]).write_text(emit_wrapper(graph, board, leds, fifo_depth, design_verilog))
     lay = layout(graph, board, fifo_depth, design_verilog)
+    if lay.get("memory"):       # the weight image: raw for the host, one hex byte per line for the testbench
+        image = Path(graph.weight_memory["image"]).read_bytes()
+        files["image"] = lay["memory"]["image"]
+        (out / files["image"]).write_bytes(image)
+        (out / f"{graph.name}_image.hex").write_text("".join(f"{byte:02x}\n" for byte in image))
     if getattr(graph, "is_stream", False):   # inputs / outputs: whole streams (siliconize.stream)
         from ..stream import stream_vectors
 
         sin, sout = tb_streams if tb_streams is not None else (inputs, outputs)
+        if lay.get("memory"):    # the host's golden streams: the elements alone, and what the weights make of them
+            inputs, outputs = sin, sout
         fi, fo, ni, no = stream_vectors(graph, sin, sout)
         files["vectors"] = f"{graph.name}_board_in.hex"
         files["expected"] = f"{graph.name}_board_out.hex"
@@ -1409,7 +1524,8 @@ def write_files(out, graph: Graph, board: Board, design_file: str, inputs, outpu
         lay["golden_vectors"] = f"{graph.name}_vectors.hex"
     (out / files["layout"]).write_text(json.dumps(lay, indent=2) + "\n")
     files["design_hash"] = lay["design_hash"]
-    files["flows"] = flows.write_flows(out, board, [design_file, files["wrapper"]], toolchains)
+    files["flows"] = flows.write_flows(out, sdram.with_memory(board) if lay.get("memory") else board,
+                                       [design_file, files["wrapper"]], toolchains)
     if "ise" in files["flows"]:                     # names the Mojo-era callers use
         files["ucf"], files["script"] = files["flows"]["ise"]
     return files

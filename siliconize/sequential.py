@@ -47,7 +47,9 @@ the hardware):
    narrow again (finds bounds such as ``while i < n: i += 1``).
 3. ``for`` loops over ``range`` have a bounded trip count T: the ranges after
    at most T iterations are exact (iterated, or for accumulators such as
-   ``acc += x*w`` and ``count += 1`` computed as ``init + T*step``).  For
+   ``acc += x*w`` and ``count += 1`` computed as ``init + T*step``; an accumulator that restarts under a
+   condition, ``acc = bias``, as hull(init, restarts) + T*step; a register that only holds or copies bounded
+   accumulators, e.g. a clamped result written once per row, by iterating from its start value).  For
    ``while`` loops the other loop variables' state space bounds T (an FSM
    that repeats a state never terminates - in Python either).
 4. Otherwise compilation fails with an error that asks for an explicit
@@ -69,7 +71,8 @@ from .np_lower import NpArray, NpScalar
 from .types import ceil_div
 from .verilog import VerilogEmitter, decl, is_mac_sum
 
-ASCEND_ROUNDS = 16        # plain fixed-point rounds before widening
+ASCEND_ROUNDS = 16        # plain fixed-point rounds before widening (more for a large state, up to ASCEND_LIMIT)
+ASCEND_LIMIT = 96
 NARROW_ROUNDS = 32        # narrowing rounds after widening
 EXACT_TRIP_LIMIT = 1024   # bounded loops up to this trip count get exact per-iteration ranges
 MAX_TRIPS = 1 << 32       # larger trip-count bounds are rejected (would give silly widths)
@@ -935,12 +938,14 @@ class _Lowering:
         memo = self._input_dep
         stack = [node]
         order = []
+        seen = set()            # (a node reached along several paths is visited once: shared logic such as a lookup table)
         while stack:
             n = stack.pop()
-            if n.id in memo:
+            if n.id in memo or n.id in seen:
                 continue
+            seen.add(n.id)
             order.append(n)
-            stack.extend(a for a in n.args if a.id not in memo)
+            stack.extend(a for a in n.args if a.id not in memo and a.id not in seen)
         for n in sorted(order, key=lambda n: n.id):
             if n.id not in memo:
                 memo[n.id] = n.op == "input" or any(memo.get(a.id, False) for a in n.args)
@@ -1170,7 +1175,10 @@ class _Lowering:
         show = _show
 
         exact = trips is not None and trips <= EXACT_TRIP_LIMIT
-        rounds = trips if exact else getattr(self, "ascend_rounds", ASCEND_ROUNDS)
+        # (a list element is first written when a counter reaches its index, one round per element: the rounds follow
+        # the size of the state, so that the registers behind a long list do not start growing at the very end and
+        # get widened; a loop whose accumulators never settle ends the rounds by widening as before)
+        rounds = trips if exact else getattr(self, "ascend_rounds", min(max(ASCEND_ROUNDS, len(free) + 8), ASCEND_LIMIT))
         prev = R
         for _ in range(max(rounds, 1) if free else 0):
             _, N = step(R)
@@ -1232,7 +1240,9 @@ class _Lowering:
                 f"SInt[16](...) (it wraps identically in Python), or bound the loop: {loop}", self.loop)
 
         for lf in state:
-            if lf.index not in U and deps[info["next"][lf.index].id] & u_ids:
+            # (a counted loop's trip bound is its own: a bounded register may then depend on an accumulator, e.g. a
+            # clamped result; a while loop's bound is the state space of the bounded registers, which must not)
+            if trips is None and lf.index not in U and deps[info["next"][lf.index].id] & u_ids:
                 raise fail(f"it feeds the update of {show(lf)!r}", ids=deps[info["next"][lf.index].id] & u_ids)
         T = trips
         if T is None and getattr(self, "unbounded_iterations", False):
@@ -1249,15 +1259,36 @@ class _Lowering:
         if T > MAX_TRIPS:
             raise fail(f"the loop may run up to {T} times")
         how = {}
+        derived = []
         for lf in free:
             if lf.index not in U:
                 continue
             d = _delta(info["next"][lf.index], regs[lf.index].id, u_ids, deps)
             if d is None:
-                raise fail("it is not a simple accumulator x = x + d", culprit=lf)
+                derived.append(lf)
+                continue
             a = init[lf.index]
+            if d[2] is not None:                 # restarts: the value is a restart value plus at most T increments
+                a = (min(a[0], d[2][0]), max(a[1], d[2][1]))
             R[lf.index] = (a[0] + min(0, T * d[0]), a[1] + max(0, T * d[1]))
             how[show(lf)] = f"accumulator, step in [{d[0]}, {d[1]}], at most {T} iterations"
+        if derived:
+            # Registers that only hold or copy values computed from the accumulators (a result list written once
+            # per row): with the accumulators bounded, the range from their start values up is a fixed point.
+            for lf in derived:
+                R[lf.index] = init[lf.index]
+            for _ in range(ASCEND_ROUNDS):
+                _, N = step(R)
+                R2 = dict(R)
+                for lf in derived:
+                    R2[lf.index] = (min(R[lf.index][0], N[lf.index][0]), max(R[lf.index][1], N[lf.index][1]))
+                if R2 == R:
+                    break
+                R = R2
+            else:
+                raise fail("it is not a simple accumulator x = x + d", culprit=derived[0])
+            for lf in derived:
+                how[show(lf)] = "holds or copies bounded accumulators"
         return R, how, (T if trips is None else None)
 
 
@@ -1336,9 +1367,12 @@ def _dependencies(graph) -> dict[int, frozenset]:
 
 
 def _delta(n: Node, reg_id: int, u_ids, deps):
-    """Range of (n - reg) if n is reg plus increments that do not depend on any unbounded register."""
+    """(dlo, dhi, restart) for a register's next value `n`: it is the register plus an increment in [dlo, dhi]
+    that does not depend on any unbounded register, or (a branch of a mux) a restart value that does not depend
+    on the register at all; `restart` is the hull (lo, hi) of those restart values, None if there are none.
+    None if `n` has another form."""
     if n.id == reg_id:
-        return (0, 0)
+        return (0, 0, None)
     if n.op == "assume":
         return _delta(n.args[0], reg_id, u_ids, deps)
     if n.op in ("add", "sub"):
@@ -1347,17 +1381,24 @@ def _delta(n: Node, reg_id: int, u_ids, deps):
             d = _delta(a, reg_id, u_ids, deps)
             if d is None:
                 return None
-            return (d[0] + b.lo, d[1] + b.hi) if n.op == "add" else (d[0] - b.hi, d[1] - b.lo)
+            return (d[0] + b.lo, d[1] + b.hi, d[2]) if n.op == "add" else (d[0] - b.hi, d[1] - b.lo, d[2])
         if n.op == "add" and reg_id in deps[b.id] and not deps[a.id] & u_ids:
             d = _delta(b, reg_id, u_ids, deps)
-            return None if d is None else (d[0] + a.lo, d[1] + a.hi)
+            return None if d is None else (d[0] + a.lo, d[1] + a.hi, d[2])
         return None
     if n.op == "mux":
-        dx = _delta(n.args[1], reg_id, u_ids, deps)
-        dy = _delta(n.args[2], reg_id, u_ids, deps)
-        if dx is None or dy is None:
-            return None
-        return (min(dx[0], dy[0]), max(dx[1], dy[1]))
+        parts = []
+        for branch in n.args[1:]:
+            if reg_id not in deps[branch.id] and not deps[branch.id] & u_ids:
+                parts.append((0, 0, (branch.lo, branch.hi)))      # a restart: acc = bias on the next row
+                continue
+            d = _delta(branch, reg_id, u_ids, deps)
+            if d is None:
+                return None
+            parts.append(d)
+        starts = [p[2] for p in parts if p[2] is not None]
+        restart = (min(r[0] for r in starts), max(r[1] for r in starts)) if starts else None
+        return (min(p[0] for p in parts), max(p[1] for p in parts), restart)
     return None
 
 

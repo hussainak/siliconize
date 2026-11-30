@@ -166,9 +166,13 @@ call is refused if the board holds a different design than the source.
 | scikit-learn MLP, linear model or scaler pipeline | `ml.from_sklearn(estimator, calib_x)` | [scikit-learn](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md#scikit-learn-linear-models-mlps-pipelines) |
 | Decision tree, random forest, gradient boosting (scikit-learn, XGBoost, LightGBM) | `ml.from_trees(model, calib_x)` | [Trees](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md#decision-trees-and-ensembles-scikit-learn-xgboost-lightgbm) |
 
-Supported networks are straight chains of dense, convolution (1-D and 2-D), max and average pooling, ReLU and
-argmax layers, plus tree ensembles. Anything else is refused with an error that names the layer; nothing is
-approximated silently. The full guide, with quantization, resource use and troubleshooting, is
+Supported layers: dense, convolution (1-D and 2-D) and transposed convolution, upsampling, max and average
+pooling, LSTM and GRU, lookup-table activations (GELU, sigmoid, tanh, SiLU, HardSwish, LeakyReLU, ELU, ReLU6, exp),
+Softmax, LayerNorm, RMSNorm and BatchNorm (folded), residual connections, Add / Mul / MatMul of activations,
+Transpose / Reshape / Concat / Split / Slice, token embeddings and attention (PyTorch, ONNX), plus tree ensembles.
+Weights can be `int8` or `int4`. A layer outside this list is refused with an error that names it; nothing is
+approximated silently. Transformers import and simulate bit-exactly, but a transformer block does not yet fit a
+small FPGA ([roadmap](https://github.com/hussainak/siliconize/blob/main/docs/ROADMAP.md)). The full guide, with quantization, resource use and troubleshooting, is
 [docs/MODEL_IMPORT.md](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md).
 
 A small convolutional network for handwritten digits, as hardware grouped by the Python line each block came
@@ -298,8 +302,8 @@ step in front, the only one that is not exact, and it is measured: the float mod
 
 ### Verified on hardware
 
-The project's hardware regression ran on a Mojo V3 board (Spartan-6): 53 of 53 designs, including ten trained
-models, were built, loaded and checked against the Python golden vectors over USB
+The project's hardware regression ran on a Mojo V3 board (Spartan-6): 58 of 58 designs, including more than a dozen
+model designs (an LSTM, convolutions, lookup-table activations, Softmax, LayerNorm, `int4` weights), were built, loaded and checked against the Python golden vectors over USB
 ([results](https://github.com/hussainak/siliconize/blob/main/docs/HW_RESULTS.md)). The other boards are
 generated and pass the board-level simulation, but have **not** been run on hardware by the project. Results
 for your board are welcome:
@@ -358,7 +362,7 @@ can instantiate anywhere; synthesized netlists are simulated for 18 device famil
 
 ## Status and license
 
-Version 0.1, early software. Read the
+Version 0.2.0, early software; see the [changelog](https://github.com/hussainak/siliconize/blob/main/CHANGELOG.md). Read the
 [DISCLAIMER](https://github.com/hussainak/siliconize/blob/main/DISCLAIMER.md) before loading anything onto
 hardware: there is no warranty, and a wrong bitstream or pin assignment can damage a board.
 

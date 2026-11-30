@@ -345,6 +345,80 @@ with `openFPGALoader --list-boards` and fix `loader=` in `siliconize/boards/cata
 
 **Contributing your results.** See "Contributing results for another board" in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+## External memory (SDRAM)
+
+`Board.memory` (`siliconize/boards/spec.py: Memory`) records a board's external memory: kind, part, size, data width,
+geometry (banks, row and column bits), the datasheet times in ns (tRCD, tRP, tRAS, tRFC, tWR, power-up pause, number of
+power-up refreshes, refresh period and row count), the CAS latency each clock period allows, the datasheet URL and the pins
+with the constraint file they come from.
+
+| Board | Memory | Controller |
+|---|---|---|
+| ULX3S (12F/25F/45F/85F) | 32 MB SDR SDRAM, 16 bit: Micron MT48LC16M16A2 (the README says "MT48LC32M16", the 8/16/32/64 MB family of the footprint); pins from `ulx3s_v20.lpf` | yes |
+| MAX1000 | 8 MB Winbond W9864G6JT-6 SDR SDRAM; pins from the LiteX platform | yes |
+| Tang Nano 9K | 8 MB PSRAM (HyperRAM-like) inside the FPGA package, no package pins | recorded only |
+| Arty A7-35T | 256 MB DDR3L; needs the vendor's memory interface IP | recorded only |
+| Mojo V3, iCEBreaker, Basys 3 | none | |
+
+**Timing values come from the datasheets** (checked 2026-11-30): ULX3S, Micron `256Mb_sdr.pdf` rev. W 05/15, speed grade -75 (the
+slowest, so a fitted -6A or -7E also works): tRCD 20, tRP 20, tRAS 44, tRC 66, tRFC 66, tWR 15 ns (PRECHARGE mode), CAS latency 3
+from a 7.5 ns clock and 2 from 10 ns, 8192 refresh cycles per 64 ms, 100 us power-up pause, 2 AUTO REFRESH
+(<https://www.alliancememory.com/wp-content/uploads/Micron_256M_SDRAM_PartNo.MT48LC16M16A2.pdf>; Micron's own URL
+returned 404). MAX1000, Winbond `w9864g6jt_a03_20170331.pdf` table 9.5, -6 grade: tRC 60, tRAS 42, tRCD 15, tRP 15 ns, tWR 2
+clocks, CL3 from 6 ns and CL2 from 7.5 ns, 4096 refresh cycles per 64 ms, 200 us power-up pause, 8 AUTO REFRESH, mode register
+set 2 clocks; the datasheet has no tRFC, an auto refresh takes tRC (<https://www.winbond.com/resource-files/w9864g6jt_a03_20170331.pdf>).
+The MAX1000 part is the one the LiteX target names, not read from the board's schematic; the ULX3S boards of the series built
+with ISSI or Alliance chips of this organisation were not checked. The CAS latency of a board is the smallest its clock allows
+(ULX3S 25 MHz: 2, MAX1000 12 MHz: 2). `tests/test_sdram.py::test_catalog_values_are_the_datasheets` pins the numbers.
+
+**The controller** (`siliconize/hdl/sdram_ctrl.v`, module `siliconize_sdram`, portable Verilog-2001, lint clean with
+`verilator -Wall`) serves any 16-bit SDR SDRAM. All numbers are parameters from `siliconize.boards.sdram.parameters(board)`:
+the geometry, the CAS latency, and every datasheet time converted to whole clock cycles of the board's clock (`ceil(ns *
+clock)`); nothing is set per design. Power-up (wait, PRECHARGE ALL, the chip's number of AUTO REFRESH, MODE REGISTER SET with
+burst length 8), automatic refresh at 90% of the interval, open-page operation (consecutive bursts of one row need no ACTIVATE;
+PRECHARGE before a refresh or another row), one command = one burst of 8 words. The chip's clock pin is the inverted board
+clock, so no PLL phase shift is needed at the clocks of these boards; that is one inverter on a clock output (use an ODDR
+where the board has one: not done here). Interface: `cmd_valid/cmd_ready/cmd_we/cmd_addr` (burst address), `wr_take` +
+`wr_data` (the data is read in the cycles `wr_take` is high), `rd_valid` + `rd_data` (8 cycles).
+
+**Verification of the controller** (`tests/test_sdram.py`, Icarus): a behavioural chip (`siliconize/hdl/sdram_model.v`, written
+for this project, cycle based so Verilator runs it too) stores data and reports every protocol or timing violation (power-up
+order and refresh count, tRCD, tRP, tRAS, tRFC, tWR, access to a closed row, refresh interval, a write while read data is on
+the bus); a random read/write test over rows and banks, with refreshes in between, passes on the timing of three boards, and a
+controller with its tRCD cut is caught by the model.
+
+### Weights in the board's external memory: loading over the link
+
+A model whose weights exceed the device's RAM is generated as a *streamed-weight stream design* (docs/ML.md, "Weights in
+external memory"); `siliconize <model.py> --board ulx3s_85f` then makes a board top that carries the memory:
+
+* **Pins.** The wrapper's ports gain the SDRAM pins from the catalog (`sdram_clk`, `sdram_cke`, `sdram_cs_n`, `sdram_ras_n`,
+  `sdram_cas_n`, `sdram_we_n`, `sdram_a[..]`, `sdram_ba[..]`, `sdram_dqm[..]`, `sdram_dq[..]` inout, roles `mem_out` / `mem_io`)
+  and every constraint flow writes them with the board's I/O standard. The wrapper file also contains the weight memory and the
+  controller (one file: every flow takes design + wrapper). Designs without SDRAM have byte-identical wrappers (checked with
+  `scripts/snapshot_verilog.py`) and the link protocol number is unchanged (4).
+* **The memory-write command is an ordinary link frame.** The frame of a stream design is the element (8 bits) and the end flag;
+  a design with memory has two more bits (so its frame is one bit wider, 2 payload bytes for an 8-bit element): LOAD (bit
+  `layout["memory"]["load_bit"]`) and COMMIT. A LOAD frame carries one byte of the weight image for the memory instead of a stream
+  element; a LOAD+COMMIT frame ends the load. They have the tag, the CRC-16, the credit/PING barrier and the host's retries
+  of every other frame, nothing new on the wire. One byte per frame is slow (5 bytes on the link per weight byte, about 2,300
+  weights per second at 115,200 baud: 1 MB takes 7 minutes); a wider frame would be faster and costs every inference element more.
+* **Read-back check.** When the load ends, the memory reads the whole image back and compares its CRC-16 (the link's, over the
+  image bytes in order) with the one compiled into the design (`WEIGHT_MEMORY["crc16"]`, in the layout JSON). IDENTIFY is answered
+  once that is done, and its status byte tells: bit 3 verified, bit 4 mismatch (set only in designs with memory; a design
+  without one never sets them). A dropped frame (the board's CRC error counter) restarts the load from the first byte.
+* **Host.** `siliconize.host.Board.load_memory(image)` does all of it (`siliconize.device` with `target="fpga"` calls it
+  after opening the board, from `<name>_weights.bin` that `qm.write(..., board=)` writes beside the generated module and
+  `--board` copies to the build directory with the layout). It refuses an image that is not the one the design was compiled
+  for before sending a byte, and raises if the read-back check fails (`is the SDRAM wired and initialised?`). All targets of
+  `siliconize.device` take the input elements alone; the target adds the weights where no memory exists.
+* **Simulation.** The generated board testbench loads the image as LOAD frames, checks the identity status, runs the streamed
+  inputs and compares every output with the Python generator; `port="sim"` (the Verilator simulated board) holds the chip model
+  and runs the host's `load_memory` and `check_against_python` unchanged, also with a damaged frame (tests/test_sdram.py).
+
+Not done: any silicon (no SDRAM board here: **untested on hardware**), the vendor netlist simulations (ISE, Yosys) and the
+bitstream builds of a memory design, an ODDR for the chip's clock, a wider load frame, controllers for HyperRAM and DDR3.
+
 ## How to add a board
 
 A board is a `Board(...)` value; add it to `siliconize/boards/catalog.py` (and to `BOARDS` at the

@@ -21,12 +21,16 @@ import time
 from ..ir import Graph
 from ..sim import build_verilator
 from ..verilog import emit_verilog
-from . import bridge, get
+from . import bridge, get, sdram
 from .spec import Board
 
 
-def shell(b: Board) -> str:
-    """Test shell around the board top: `ready` tied high, the UART output through a pull-up."""
+def shell(b: Board, memory: bool = False) -> str:
+    """Test shell around the board top: `ready` tied high, the UART output through a pull-up; with `memory`
+    the behavioural SDRAM chip on the memory pins."""
+    mem_decl, mem_chip = sdram.testbench_chip(b) if memory else ("", "")
+    if memory:
+        b = sdram.with_memory(b)
     led = b.port("led")
     hiz = "".join(f"    wire [{p.width - 1}:0] hiz_{p.name};\n" for p in b.ports_with("hiz"))
     if led is None:
@@ -50,8 +54,9 @@ module siliconize_board_shell (
     output wire [7:0] led
 );
     wire avr_rx;
-{hiz}{led_decl}    pullup (avr_rx);
+{hiz}{led_decl}{mem_decl}    pullup (avr_rx);
     {b.top} u_top ({", ".join(conns)});
+{mem_chip}
     assign avr_rx_line = avr_rx;
 {led_assign}endmodule
 /* verilator lint_on UNUSEDSIGNAL */
@@ -199,7 +204,8 @@ class SimulatedBoard:
         sources = {
             "design.v": design,
             "wrapper.v": bridge.emit_wrapper(graph, b, leds=leds, fifo_depth=fifo_depth, design_verilog=design),
-            "shell.v": shell(b),
+            "shell.v": shell(b, bool(getattr(graph, "weight_memory", None))),
+            **({"sdram_model.v": sdram.MODEL.read_text()} if getattr(graph, "weight_memory", None) else {}),
         }
         exe = build_verilator(f"{b.name}_{graph.name}", "siliconize_board_shell", sources,
                               HARNESS % {"cpb": b.clks_per_bit,

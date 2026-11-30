@@ -122,11 +122,7 @@ def test_tflite_errors():
     x = _data((4,))
     keras.utils.set_random_seed(0)
     tanh = keras.Sequential([keras.Input(shape=(4,)), keras.layers.Dense(4, activation="tanh")])
-    with pytest.raises(ml.UnsupportedLayer, match="TANH"):
-        ml.from_tflite(_convert(tanh, (4,)), x)
-    softmax = keras.Sequential([keras.Input(shape=(4,)), keras.layers.Dense(3), keras.layers.Softmax()])
-    with pytest.raises(ml.UnsupportedLayer, match="SOFTMAX"):
-        ml.from_tflite(_convert(softmax, (4,)), x)
+    assert isinstance(ml.from_tflite(_convert(tanh, (4,)), x).stages[-1], ml.QLut)      # TANH is a table, also last
     depthwise = keras.Sequential([keras.Input(shape=(6, 6, 1)), keras.layers.DepthwiseConv2D(3), keras.layers.Flatten(),
                                   keras.layers.Dense(2)])
     with pytest.raises(ml.UnsupportedLayer, match="DEPTHWISE_CONV_2D"):

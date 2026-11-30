@@ -343,7 +343,7 @@ def test_onnx_errors():
                          [h.make_tensor_value_info("y", T.FLOAT, [1, 4])])
         return h.make_model(g)
 
-    for op in ("Softmax", "Sigmoid", "QLinearConv"):
+    for op in ("Softplus", "QLinearConv"):
         with pytest.raises(ml.UnsupportedLayer, match=op):
             graph_from_onnx(one(op))
 

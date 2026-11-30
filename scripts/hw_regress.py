@@ -60,6 +60,30 @@ def riscv_source() -> Path:
     return out
 
 
+def ml_source(name: str) -> Path:
+    """A small model of the 0.2.0 operators, written as a generated module (deterministic weights): `nonlinear` is
+    Dense, GELU table, Dense, LayerNorm, ReLU, Dense, Softmax; `int4` is 4-bit weights with a sigmoid table."""
+    import numpy as np
+
+    import siliconize.ml as ml
+
+    rng = np.random.RandomState(7)
+    dense = lambda n_out, n_in: ml.Dense(rng.randn(n_out, n_in) * 0.5, rng.randn(n_out) * 0.3)  # noqa: E731
+    if name == "nonlinear":
+        layers = [dense(8, 4), ml.Activation("gelu"), dense(3, 8)]
+        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+    elif name == "softmax":
+        layers = [dense(3, 4), ml.Softmax()]
+        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+    elif name == "layernorm":
+        layers = [dense(4, 4), ml.LayerNorm(0.5 + rng.rand(4), 0.2 * rng.randn(4), 1e-5), ml.ReLU(), dense(3, 4)]
+        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+    else:
+        layers = [dense(16, 4), ml.Activation("sigmoid"), dense(3, 16)]
+        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_bits=4), {}
+    return qm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", **kw)
+
+
 # name: (source, top or None, extra compile flags). Every design must meet timing at the board's clock and
 # match Python on the board, built exactly as a user would build it: `--board BOARD` alone, which
 # targets the board's clock and device (no per-design tuning). The only flags left are
@@ -123,6 +147,12 @@ DESIGNS = {
     "ocr8_cnn": ("examples/ml/ocr8_cnn_fpga.py", "ocr8_cnn", []),
     "ocr8_jax": ("examples/ml/ocr8_jax_fpga.py", "ocr8_jax", []),
     "ocr8_cnn4": ("examples/ml/ocr8_cnn4_fpga.py", "ocr8_cnn4", []),
+    # 0.2.0 operators: LSTM time loop, nonlinear tables + LayerNorm + Softmax, int4 weights + sigmoid table, a transformer
+    "seq_lstm": ("examples/ml/seq_lstm_fpga.py", "seq_lstm", []),
+    "ml_nonlinear": (lambda: ml_source("nonlinear"), "ml_nonlinear", []),
+    "ml_softmax": (lambda: ml_source("softmax"), "ml_softmax", []),
+    "ml_layernorm": (lambda: ml_source("layernorm"), "ml_layernorm", []),
+    "ml_int4_sigmoid": (lambda: ml_source("int4"), "ml_int4", []),
     # a random forest (5 trees of depth 3) on Iris: integer comparators, no multipliers
     "iris_forest": ("examples/ml/iris_forest_fpga.py", "iris_forest", []),
 }

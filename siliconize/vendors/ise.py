@@ -82,6 +82,20 @@ def available() -> str | None:
     return "Xilinx ISE not found (install ISE 14.7, or set ISE_IMAGE to a Docker image that contains it)"
 
 
+def _publish_unisims(src: Path) -> None:
+    """Put the copied UNISIM models into the cache for every later run. Parallel tests (`pytest -n`) all find it
+    empty the first time: copy to a private name beside it, then one atomic rename; the loser of the race keeps the
+    winner's directory (the files are identical)."""
+    UNISIM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    private = UNISIM_CACHE.parent / f"{UNISIM_CACHE.name}.{os.getpid()}"
+    shutil.rmtree(private, ignore_errors=True)
+    shutil.copytree(src, private)
+    try:
+        os.rename(private, UNISIM_CACHE)
+    except OSError:                 # already there (another process won)
+        shutil.rmtree(private, ignore_errors=True)
+
+
 def netlist_check(build_dir: Path, design: str, top: str, testbench: str) -> ToolResult:
     """Synthesize `design` (file in build_dir) with XST and run `testbench` on the netlist."""
     reason = available()
@@ -107,8 +121,7 @@ def netlist_check(build_dir: Path, design: str, top: str, testbench: str) -> Too
     if code != 0:
         return ToolResult(False, "ise", out, "XST synthesis failed:\n" + "\n".join(out.strip().splitlines()[-10:]))
     if need_unisims:
-        UNISIM_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(work / "unisims"), UNISIM_CACHE)
+        _publish_unisims(work / "unisims")
 
     # Simulate the netlist (module name == top) with the generated testbench and vectors.
     for f in build_dir.glob("*.hex"):   # golden vectors (stream designs: inputs and expected outputs)

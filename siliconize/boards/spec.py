@@ -20,6 +20,9 @@ Port roles (exactly one ``clock``, ``uart_rx`` and ``uart_tx``; the rest optiona
 ``hiz``        an output that must never be driven (the wrapper ties it to ``z``)
 ``unused``     an input the wrapper ignores (declared so its pin is constrained); ``tie`` is the
                value the testbenches drive
+``mem_out``    an output to the board's external memory chip (siliconize/boards/sdram.py makes these ports from
+               ``Board.memory``; never listed in ``Board.ports``)
+``mem_io``     the memory's bidirectional data bus
 ``gpio``       a free header pin (only made by siliconize/boards/pins.py for the pins of a cycle-level design,
                from ``Board.header``; never listed in ``Board.ports``)
 """
@@ -28,7 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-ROLES = ("clock", "reset", "ready", "uart_rx", "uart_tx", "uart_busy", "led", "hiz", "unused", "gpio")
+ROLES = ("clock", "reset", "ready", "uart_rx", "uart_tx", "uart_busy", "led", "hiz", "unused", "gpio", "mem_out", "mem_io")
 
 
 @dataclass(frozen=True)
@@ -57,13 +60,59 @@ class Port:
 
     @property
     def direction(self) -> str:
-        return "output" if self.role in ("uart_tx", "led", "hiz") else "input"
+        return "inout" if self.role == "mem_io" else "output" if self.role in ("uart_tx", "led", "hiz", "mem_out") else "input"
 
     def bits(self):
         """(name in constraints, pin) per bit: name[i] for buses."""
         if not self.is_bus:
             return [(self.name, self.pins[0], None)]
         return [(self.name, p, i) for i, p in enumerate(self.pins)]
+
+
+@dataclass(frozen=True)
+class Memory:
+    """A board's external memory (the chip, not a controller): what a controller and a loader need to know.
+
+    ``kind``: ``"sdr_sdram"`` (single data rate SDRAM, controller: siliconize/boards/sdram.py), ``"hyperram"`` or ``"ddr3"``
+    (recorded only: no controller).  Timing values are the chip's datasheet minimums in ns (``cas_latency`` in clocks),
+    the controller converts them to clock cycles of the board's clock.  ``pins`` maps a signal (``a``, ``ba``, ``dq``,
+    ``dqm``, ``cke``, ``cs_n``, ``ras_n``, ``cas_n``, ``we_n``, ``clk``) to the package pins, bit 0 first.
+    """
+    kind: str
+    part: str                              # the chip
+    size_bytes: int
+    data_width: int
+    banks: int = 0
+    row_bits: int = 0
+    col_bits: int = 0
+    cl_tck: tuple[tuple[int, float], ...] = ()   # (CAS latency, shortest clock period in ns it allows), from the datasheet
+    datasheet: str = ""                    # URL of the datasheet the values come from
+    t_rcd: float = 0.0                     # ns: ACTIVATE to READ/WRITE
+    t_rp: float = 0.0                      # PRECHARGE to ACTIVATE
+    t_ras: float = 0.0                     # ACTIVATE to PRECHARGE
+    t_rfc: float = 0.0                     # AUTO REFRESH to any command
+    t_wr: float = 0.0                      # last write data to PRECHARGE
+    t_wr_ck: int = 0                       # ... and at least this many clocks
+    init_refreshes: int = 2                # AUTO REFRESH commands the power-up sequence needs
+    t_init: float = 100_000.0              # power-up wait before the first command
+    refresh_ms: float = 64.0               # every row is refreshed within this time ...
+    refresh_rows: int = 0                  # ... by this many AUTO REFRESH commands
+    iostandard: str | None = None
+    pins: dict = field(default_factory=dict)
+    sources: tuple[str, ...] = ()
+    notes: str = ""
+
+    def cas_latency(self, clock_hz: int) -> int:
+        """The smallest CAS latency whose minimum clock period (datasheet) the clock respects."""
+        period = 1e9 / clock_hz
+        ok = [cl for cl, tck in self.cl_tck if period >= tck - 1e-9]
+        if not ok:
+            raise ValueError(f"{self.part}: no CAS latency allows a {period:.1f} ns clock")
+        return min(ok)
+
+    @property
+    def controller(self) -> bool:
+        return self.kind == "sdr_sdram" and bool(self.pins)
 
 
 @dataclass(frozen=True)
@@ -95,6 +144,7 @@ class Board:
     sources: tuple[str, ...] = ()          # where the pinout comes from
     notes: str = ""                        # caveats (unconfirmed details, missing hardware tests)
     hardware_tested: bool = False          # has siliconize been run on a real one?
+    memory: Memory | None = None           # external memory on the board (None: none; the Mojo V3 has none)
     usb_ids: tuple[tuple[int, int], ...] = ()   # USB (vendor id, product id) of the serial bridge, for port discovery
     #                                        (siliconize.boards.find_ports); () = unknown, then pass the port explicitly
 

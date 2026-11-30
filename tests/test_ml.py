@@ -61,14 +61,15 @@ def _generate(tmp_path, qm, top="net", **kwargs):
 def _check_module_matches(qm, mod, top, n=1500, seed=1, outputs="both"):
     """The generated Python == QuantizedModel.forward_int on random int8 inputs (+ extremes)."""
     rng = np.random.RandomState(seed)
-    q = rng.randint(-128, 128, size=(n, qm.in_features))
-    q = np.vstack([q, np.full(qm.in_features, -128), np.full(qm.in_features, 127), np.zeros(qm.in_features, int)])
-    ref = qm.forward_int(q)
+    lo, hi = (0, qm.input_ids - 1) if qm.input_ids else (-128, 127)       # token ids or int8 features
+    q = rng.randint(lo, hi + 1, size=(n, qm.in_features))
+    q = np.vstack([q, np.full(qm.in_features, lo), np.full(qm.in_features, hi), np.zeros(qm.in_features, int)])
+    ref, scores = qm.forward_int(q), qm.forward_int(q, scores=True)     # the class is the argmax of the scores
     fn = getattr(mod, top)
-    for row, r in zip(q, ref):
+    for row, r, sc in zip(q, ref, scores):
         out = fn([int(v) for v in row])                      # one Array[SInt[8], n] argument
         values = [int(v) for v in r]
-        cls = int(np.argmax(r))
+        cls = int(np.argmax(sc))
         expected = {"both": (values, cls), "logits": values, "class": cls}[outputs]
         assert out == expected, (row, out, expected)
 
@@ -359,19 +360,9 @@ def test_torch_frontend_errors():
     torch = pytest.importorskip("torch")
     from torch import nn
 
-    class Skip(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.a = nn.Linear(3, 3)
-            self.b = nn.Linear(3, 3)
-
-        def forward(self, x):
-            return self.b(torch.relu(self.a(x))) + x
-
     x = np.zeros((4, 3))
     cases = [
-        (nn.Sequential(nn.Linear(3, 4), nn.Sigmoid(), nn.Linear(4, 2)), "sigmoid"),
-        (Skip(), "chains"),
+        (nn.Sequential(nn.Linear(3, 4), nn.Softplus(), nn.Linear(4, 2)), "softplus"),
     ]
     for model, message in cases:
         with pytest.raises(ml.UnsupportedLayer, match=message):
@@ -391,11 +382,11 @@ def test_keras_frontend_errors_and_variants():
     x = np.random.RandomState(1).randn(32, 3)
     qm = ml.from_keras(model, x)
     assert np.allclose(qm.float_graph.forward(x), model.predict(x, verbose=0), atol=1e-5)
-    bad = keras.Sequential([keras.Input(shape=(3,)), keras.layers.Dense(4, activation="tanh")])
-    with pytest.raises(ml.UnsupportedLayer, match="tanh"):
+    bad = keras.Sequential([keras.Input(shape=(3,)), keras.layers.Dense(4, activation="softplus")])
+    with pytest.raises(ml.UnsupportedLayer, match="softplus"):
         ml.from_keras(bad, x)
-    bad = keras.Sequential([keras.Input(shape=(3,)), keras.layers.Dense(4), keras.layers.BatchNormalization()])
-    with pytest.raises(ml.UnsupportedLayer, match="BatchNormalization"):
+    bad = keras.Sequential([keras.Input(shape=(3,)), keras.layers.Dense(4), keras.layers.LayerNormalization(axis=[1, -1])])
+    with pytest.raises(ml.UnsupportedLayer, match="LayerNormalization"):
         ml.from_keras(bad, x)
 
 
@@ -424,7 +415,8 @@ def test_jax_frontend_errors_and_variants():
     qm = ml.from_jax(with_argmax, params, x)
     assert qm.argmax and np.mean(qm.predict_int(x) == np.asarray(with_argmax(params, x))) >= 0.9
 
-    with pytest.raises(ml.UnsupportedLayer, match="tanh"):
-        ml.from_jax(lambda p, x: jnp.tanh(x @ p["w"].T), params, x)
-    with pytest.raises(ml.UnsupportedLayer, match="chains"):
-        ml.from_jax(lambda p, x: jax.nn.relu(x @ p["w"].T) @ p["v"].T + x[:, :2], params, x)
+    qm = ml.from_jax(lambda p, x: jnp.tanh(x @ p["w"].T), params, x)      # a table after the last Dense layer
+    assert isinstance(qm.stages[-1], ml.QLut)
+    # a skip connection is a graph (see tests/test_ml_graph_ops.py)
+    skip = ml.from_jax(lambda p, x: jax.nn.relu(x @ p["w"].T) @ p["v"].T + x[:, :2], params, x)
+    assert skip.float_graph.is_dag

@@ -208,6 +208,16 @@ def board_stream_inputs(c: Compiled, sd: StreamDesign, seed: int):
     """(inputs, expected) of the stream testbench of the board wrapper: ~200 elements, several FIFO chunks."""
     from .stream import python_stream, stream_inputs
 
+    wm = getattr(c.graph, "weight_memory", None)
+    if wm:      # weights in the board's external memory: the host sends the elements, the memory adds the weights
+        import random
+
+        from .boards import sdram
+
+        fn = getattr(c.compiler.module, c.top)
+        rng = random.Random(seed + 1)
+        tb_in = [[(rng.randint(-128, 127),) for _ in range(wm["inputs"] * k)] for k in (2, 1)]
+        return tb_in, [python_stream(fn, c.graph, sdram.interleave(st, wm)) for st in tb_in]
     tb_in = stream_inputs(c.graph, 200, seed + 1)
     if sd.examples:                                       # ... and the start of the program's longest stream
         tb_in.insert(0, max(sd.examples, key=len)[:200])

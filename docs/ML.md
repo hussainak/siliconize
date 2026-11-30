@@ -16,11 +16,11 @@ framework model ──front end──▶ ModelGraph ──quantize(calib_x)─�
 ```python
 import siliconize.ml as ml
 
-qm = ml.from_torch(model, calib_x, normalize=(mean, std))   # nn.Module of Linear + ReLU
+qm = ml.from_torch(model, calib_x, normalize=(mean, std))   # nn.Module of Linear, ReLU, sigmoid/tanh/GELU/...
 qm = ml.from_keras(model, calib_x, normalize=(mean, std))   # keras.Sequential of Dense
 qm = ml.from_jax(mlp, params, calib_x, normalize=(mean, std))   # pure fn(params, x)
 qm = ml.from_sklearn(est, calib_x)                          # MLP, linear models, scaler Pipeline
-qm = ml.from_onnx("model.onnx", calib_x)                    # Gemm/MatMul, Conv, pooling, ReLU, ArgMax; QDQ graphs too
+qm = ml.from_onnx("model.onnx", calib_x)                    # Gemm/MatMul, Conv, pooling, ReLU, sigmoid/tanh/GELU/..., ArgMax; QDQ graphs too
 qm = ml.from_keras("model.keras", calib_x)                  # a .keras or .h5 file (the same Keras front end)
 qm = ml.from_tflite("model.tflite", calib_x)                # path or bytes; float or int8 TensorFlow Lite
 
@@ -44,7 +44,7 @@ For a step-by-step guide from a trained model file to hardware, see [MODEL_IMPOR
 
 ## Supported models
 
-The supported models are straight chains of layers on a flat feature vector or an image (channels, height, width):
+The supported models are graphs of layers on a flat feature vector, an image (channels, height, width) or token ids: layers in sequence, plus the graph ops (residual connections, attention pieces, embeddings) of the section below:
 
 | Layer | PyTorch (`torch.export`) | Keras (`Sequential`) | JAX (`make_jaxpr`) | ONNX | TFLite |
 |---|---|---|---|---|---|
@@ -52,8 +52,15 @@ The supported models are straight chains of layers on a flat feature vector or a
 | Conv1D / Conv2D | `nn.Conv1d/2d` (stride, padding; no dilation, groups) | `Conv1D/2D` (`valid`, or `same` with stride 1 and an odd kernel) | `lax.conv_general_dilated` in any layout (NCHW/OIHW, flax's NHWC/HWIO, 1-D NCW/NWC; stride, symmetric padding; no dilation, groups) | `Conv` (symmetric pads, `SAME_*` as above) | `CONV_2D` (`VALID`, or `SAME` as for Keras; no `DEPTHWISE_CONV_2D`) |
 | MaxPool / AvgPool | `nn.MaxPool1d/2d`, `nn.AvgPool1d/2d` (no padding, no `ceil_mode`) | `MaxPooling/AveragePooling 1D/2D` (`valid`) | `lax.reduce_window` with `lax.max` (init `-inf`), or `lax.add` then `/ window size` (flax `max_pool`/`avg_pool`; no padding) | `MaxPool`, `AveragePool` | `MAX_POOL_2D`, `AVERAGE_POOL_2D` (`VALID`) |
 | ReLU | `nn.ReLU`, `torch.relu`, `F.relu` | `activation="relu"`, `ReLU()` | `jax.nn.relu`, `jnp.maximum(x, 0)` | `Relu` | `RELU`, fused `RELU` |
+| Nonlinearities (lookup table, see below) | `nn.Sigmoid`, `Tanh`, `GELU` (both forms), `SiLU`, `Hardsigmoid`, `Hardswish`, `LeakyReLU`, `ELU`, `ReLU6` / `Hardtanh`, `torch.clamp`, `torch.exp` | `Activation("sigmoid" / "tanh" / "gelu" / "silu" / "swish" / "hard_sigmoid" / "hard_silu" / "elu" / "leaky_relu" / "relu6" / "exponential")` (also as a `Dense` activation), `LeakyReLU`, `ELU`, `ReLU(max_value=6)`, `gelu(approximate=True)` | any elementwise function of the primitives `tanh`, `logistic`, `exp`, `erf`, `+ - * /`, `max`, `min`, `select`, ... : `jnp.tanh`, `jax.nn.sigmoid` / `gelu` / `silu` / `elu` / `leaky_relu` / `relu6` / `hard_swish`, `jnp.clip`, `jnp.exp`, or your own formula | `Sigmoid`, `Tanh`, `Gelu` (both), `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Elu`, `Clip`, `Exp` (no SiLU operator: `Mul(x, Sigmoid(x))` is refused) | `LOGISTIC`, `TANH`, `GELU`, `HARD_SWISH`, `LEAKY_RELU`, `ELU`, `EXP`, `RELU6`, `RELU_N1_TO_1`, and the fused `RELU6` / `RELU_N1_TO_1` / `TANH` |
 | Flatten, Dropout, Identity | yes; a leading `view`/`Unflatten` gives the input its image shape | yes | no-ops; `x.reshape(N, C, H, W)` of the input row gives its image shape, `y.reshape(N, -1)` flattens | `Flatten`, `Reshape`, `Dropout`, `Identity` | `RESHAPE` to (batch, features), or of the input to an image |
 | Argmax (last layer only) | `torch.argmax(x, -1)` | (use the class output) | `jnp.argmax(x, axis=-1)` | `ArgMax` | `ARG_MAX` |
+| Softmax (last layer, vector) | `nn.Softmax(dim=-1)`, `F.softmax` | `Softmax()`, `activation="softmax"` | `jax.nn.softmax(x)` | `Softmax` | `SOFTMAX` |
+| LayerNorm / RMSNorm (vector) | `nn.LayerNorm`, `nn.RMSNorm` | `LayerNormalization`, `RMSNormalization` | (not recognized) | `LayerNormalization`, `RMSNormalization` | (no builtin) |
+| BatchNorm (folded, no hardware) | `nn.BatchNorm1d/2d` after a Linear/Conv | `BatchNormalization` after a Dense/Conv | (not recognized) | `BatchNormalization` | (the converter folds it) |
+| LSTM / GRU (one layer, batch 1) | `nn.LSTM`, `nn.GRU` (`batch_first` or not, any number of layers, zero initial state; `h_n`, `out[:, -1]` or the whole `out`) | `LSTM`, `GRU` (`return_sequences`, `reset_after=True`) | (not recognized) | `LSTM`, `GRU` (forward, `linear_before_reset=1`, `layout` 0 or 1; `Y` or `Y_h`) | (no builtin) |
+| ConvTranspose1D / 2D | `nn.ConvTranspose1d/2d` (stride, padding, `output_padding`) | `Conv1DTranspose`, `Conv2DTranspose` (`valid`, `same`) | (not recognized) | `ConvTranspose` (symmetric `pads`, `output_padding`) | (not yet) |
+| Upsample (nearest, bilinear) | `nn.Upsample`, `F.interpolate` (`nearest`, `bilinear`, `align_corners`) | `UpSampling1D/2D` (`nearest`, `bilinear`) | (not recognized) | `Resize` (`nearest`, `linear`) | (not yet) |
 
 An image is flat in (channels, height, width) order; a 1-D signal is a Conv2D of height 1. Keras is channels-last, so its
 kernels are transposed and the Dense layer after a `Flatten` gets its columns reordered; a Keras image input must have one
@@ -71,7 +78,7 @@ code: if you trust the file, load it yourself with `torch.load(path, weights_onl
 **ONNX.** `ml.from_onnx(path_or_ModelProto, calib_x)` reads a float graph, or a QDQ graph from `onnxruntime.quantization`
 (a `DequantizeLinear` of a stored weight becomes the float weight, activation Quantize/Dequantize pairs are dropped). The
 integer model is *siliconize's* quantization of the graph's float function, not onnxruntime's integer kernels. A leading
-`Sub`/`Div` by constants (input standardization) is folded into the first layer. `Softmax`, `QLinearConv`, residual `Add` etc.
+`Sub`/`Div` by constants (input standardization) is folded into the first layer. `QLinearConv` etc.
 raise `UnsupportedLayer`. `examples/ml/train_onnx.py` trains Iris in PyTorch, exports `examples/ml/iris.onnx`, imports it, and
 produces the same 4 -> 8 -> 3 module as the direct import (test accuracy 0.933 float and int8, agreement 1.000).
 
@@ -87,7 +94,7 @@ kernels; the layer after a flatten gets its columns reordered). The converter's 
 `STRIDED_SLICE`, `PACK`) is skipped. *Quantization policy* (the same as ONNX QDQ): an int8/uint8/int16 model's weights and
 biases are dequantized to float (scale and zero point, per tensor or per channel), `QUANTIZE`/`DEQUANTIZE` on activations
 are dropped, and siliconize quantizes the float function again, so the integer model is *siliconize's*, not the TFLite kernels'; it
-agrees with the TFLite interpreter on the class, not bit for bit. `SOFTMAX` (also as the last op), `TANH`,
+agrees with the TFLite interpreter on the class, not bit for bit. `TANH`,
 `DEPTHWISE_CONV_2D`, `ADD`, `RELU6`, `SAME` pooling etc. raise `UnsupportedLayer` naming the operator. Tests:
 `tests/test_ml_tf.py`. Example: `examples/ml/train_tflite.py` (Keras Iris -> int8 `examples/ml/iris.tflite` -> `iris_tflite_fpga.py`, test accuracy 0.933 float and int8, agreement 1.000; the importer check differs by ~0.1 from the interpreter's logits because the interpreter runs int8 kernels).
 
@@ -97,8 +104,8 @@ first). The convolution's dimension numbers name each axis of the feature map, s
 channels-last map that is flattened gets the next Dense layer's columns reordered to the graph's (C, H, W) order, as for
 Keras. The input row itself is the hardware input and must be channels-first: one channel, or NCHW/NCW.
 
-**Anything else raises `siliconize.ml.UnsupportedLayer`** naming the layer or primitive: other activations (sigmoid, tanh, ...),
-BatchNorm, branches and skip connections (a layer may only consume the *latest* activation), several inputs or outputs.
+**Anything else raises `siliconize.ml.UnsupportedLayer`** naming the layer or primitive: activations that are not in the table above (Mish, Softplus, ...), `GroupNorm` /
+`InstanceNorm`, depthwise, grouped and dilated convolutions, several inputs or outputs.
 
 **Input normalization.** `normalize=(mean, std)` folds `(x - mean) / std` into the first
 Dense layer (`W' = W / std`, `b' = b - W' @ mean`). The hardware, `predict_int` and the
@@ -120,7 +127,7 @@ estimator type, so other families can be added there). `examples/ml/train_sklear
 
 For every classifier, `predict` is the argmax of its scores (one-vs-rest and multinomial alike), so the imported float graph
 reproduces `predict`. `tanh`/`logistic` MLPs, multilabel models, other Pipeline steps, and a scaler together with
-`normalize=` raise `UnsupportedLayer`; so does any other estimator (trees are not supported yet).
+`normalize=` raise `UnsupportedLayer`; so does any other estimator (tree models are read by `ml.from_trees`, below).
 
 **Binary classifiers** have one score `z` (the decision function; for `MLPClassifier` the single logistic output, class 1
 iff its logit is > 0). It becomes two logits `[-z/2, +z/2]`, so the first-maximum Argmax returns class 1 iff `z > 0`
@@ -128,6 +135,30 @@ and class 0 on a tie, exactly like `predict`. The logit scale is half the score 
 
 **Labels.** The hardware returns the class *index* into `estimator.classes_`. The labels are written to the generated module
 as `CLASS_NAMES` (`CLASS_NAMES[index]` is the label); `qm.predict_int(x)` also returns indices.
+
+### Nonlinearities: one lookup table (`QLut`)
+
+Sigmoid, tanh, GELU (the erf form and the tanh approximation), SiLU/Swish, HardSigmoid, HardSwish, LeakyReLU, ELU,
+Clip/ReLU6 and Exp are all the same layer, `siliconize.ml.Activation(op, alpha, beta)`; the quantizer turns it into one
+`QLut`. An int8 input has only 256 values, so the table is **exact**, not an approximation of the function:
+
+    table[q + 128] = clamp(floor(f(s_in * q) / s_out + 1/2), -128, 127)   for q = -128 .. 127
+
+`s_in` is the scale of the layer before (the Dense layer's calibrated output scale), `s_out = max |f(y_float)| / 127`
+from the calibration set, like every other layer. The generated module holds the 256 entries as a constant list and
+indexes it with the activation (`A0_TABLE[x + 128]`), which siliconize compiles to a ROM (block RAM or LUTs, the tool's
+choice): there is no per-op hardware, so every op costs the same and a new op is only a new float function.
+The Dense layer in front of a table is requantized to int8 first (its own scale), so the error of the pair is the int8
+rounding of the pre-activation plus the int8 rounding of the output. Where the framework has a native op, that is what
+the import reads; the constants (`alpha` of LeakyReLU/ELU, the bounds of Clip, the `approximate` flavour of GELU) come
+from the model. In JAX, which has no layer objects, any elementwise function of the activation (a run of primitives such as
+`mul`, `tanh`, `logistic`, `erf`, `max`, `select_n`, hand-written or from `jax.nn`) becomes one table of the whole function.
+
+Limits: a table after the last Dense layer is allowed (that Dense is then requantized to int8 like a hidden layer, and
+the module returns the table's int8 output; a sigmoid or tanh on the logits therefore costs int8 resolution); an int8 output has one step of `max / 127` over the whole range, so `exp` of a wide input (three decades) keeps only
+its top values: scale the input or the model so the pre-activation stays within a few units. Softmax and LayerNorm are not
+tables (they need a reduction); a SiLU written as `x * sigmoid(x)` is a table in JAX (one function of x), but ONNX and TFLite
+store it as a `Mul` of two activations (a branch), which the table layer does not read: ONNX and TFLite refuse it.
 
 ## Quantization (integer-only inference)
 
@@ -141,6 +172,7 @@ integer `q` times a scale `s`, symmetric (zero point 0): `r ≈ s·q`.
 | Bias | int32 `q_b = round(b / (s_in·s_w))` | Already on the accumulator's scale. |
 | Accumulate | `acc[j] = q_b[j] + Σ_i q_w[j,i]·q_x[i]` | Exact: siliconize sizes every adder from the value ranges. |
 | Requantize | `y = (acc·M0 + (1 << (n−1))) >> n` | `M = s_in·s_w[j] / s_out = M0·2⁻ⁿ`, with a 15-bit `M0` (`multiplier_bits`). |
+| Nonlinearity | `table[q + 128]`, 256 entries | `f` of the dequantized input, requantized to `s_out` (see *Nonlinearities*). |
 | ReLU and clamp | `min(max(y, lo), hi)` | `[0, 127]` after a ReLU (the ReLU *is* the lower clamp), otherwise `[−128, 127]`. |
 | Output | logits = output-layer accumulators; class = first index of the maximum | `LOGIT_SCALE = s_in·s_w`. Every logit has the same scale, so the argmax compares like with like. |
 
@@ -296,6 +328,35 @@ that cost becomes a multi-cycle unit, and a recomputed (rematerialised) ROM oper
 after it. Effect on the other shared-multiplier designs (compiler estimate): systolic4 unchanged; matmul8_loop, mlp_m1 same latency;
 fft32_loop 25 -> 26, mlp (fit) 4 -> 5, mlp (4 multipliers) 14 -> 15 cycles.
 
+## Graph ops: residual connections, attention pieces, embeddings
+
+`ModelGraph` is a list of layers in topological order over *numbered tensors* (0 is the input, `k + 1` the output of
+layer `k`). A layer reads the previous tensor unless `layer.src` names its inputs, so a tensor may feed several layers
+(a residual connection) and a layer may take several tensors. Every tensor is a flat list with a shape (batch axis
+dropped); a `Dense` on a `(rows, features)` tensor is applied to every row (the weights are one table, the sums are
+unrolled per row). The ops, all integer-only, one mechanism each:
+
+| Op | Integer form |
+|---|---|
+| `Add(a, b)` | `(a * Ma + b * Mb + half) >> n`, `Ma = s_a / s_out`, `Mb = s_b / s_out` over one shared shift `n`, clamped to int8 |
+| `Mul(a, b)` | `(a * b * M + half) >> n`, `M = s_a * s_b / s_out` |
+| `Add` / `Mul` with a constant | the constant (broadcast to the tensor's shape) is quantized to int8 with its own scale and is the second operand |
+| `MatMul(a, b)` | `(..., M, K) @ (..., K, N)`, int8 x int8 summed in int32, requantized with `M = s_a * s_b / s_out` (batched for heads; `q @ k.T` is a `Transpose` then a `MatMul`) |
+| `Transpose`, `Reshape`, `Slice`, `Concat` (a Split is several Slices) | wiring or addressing: `out[j] = inputs[index[j]]`; a Concat first rescales inputs whose scale is not the largest one |
+| `Gather(table)` | the int8 table (scale `max|table| / 127`) as a ROM padded to the id port's range; the model input is then integer token ids (`UInt` ports), and `quantize_input` is the identity |
+
+`s_out` of a new tensor comes from the calibration set like a layer output (`max|y| / 127`). Value ranges are tracked
+exactly per element (interval arithmetic, also through the wiring), so the compiler sizes every adder and register
+from them. Chain models (Dense / Conv / Pool / ReLU) take the same code path and generate byte-identical modules
+(checked on the committed examples' front ends: torch, Keras, TFLite, JAX and ONNX, MLP and CNN).
+
+Verified (`tests/test_ml_graph_ops.py`): six small programs (a residual block, gating with `Mul` and constants, a
+single-head attention, wiring with Transpose / Slice / Concat, Split and an embedding) are rendered by each front end's
+own framework (ONNX, PyTorch, Keras, TFLite, JAX; Keras has no Split layer). For each, the framework's float output
+equals the imported float graph, the int8 model agrees with the float one (`evaluate`: agreement >= 0.9, logits within 15%
+of the largest), and the generated Python equals the siliconize IR (and the Verilator RTL simulation, bit-exact, for
+the attention and embedding programs and a NumPy-only graph with batched `MatMul` and a Concat of two scales).
+
 ## Decision trees and ensembles
 
 A tree is a set of comparators and a leaf select, which maps well to an FPGA: no multipliers, no DSP blocks.
@@ -385,7 +446,345 @@ The hardware is combinational per tree (a comparator tree plus a leaf mux), so t
 `classes * trees` (score adders); the compiler's pipelining adds stages for the clock. Deep trees on many classes are the
 limit, not the number of features.
 
+## Softmax, LayerNorm, RMSNorm and BatchNorm
+
+All integer only, written as short helpers in the generated module (readable Python, compiled like the rest; `tests/test_ml_norm.py`).
+
+* **Softmax** (over one axis of any tensor; the last layer or attention scores in the middle of a model, see "Attention" below): `k = max(x) - x_i` (0..255) indexes a 256-entry table of `round(65535 * exp(-s * k))`
+  (`s` = real value of one int8 step; exact for every int8 difference), then `p_i = (255 * e_i + sum // 2) // sum`, a uint8
+  probability (`LOGIT_SCALE` = 1/255). The layer before it is requantized to int8 like a hidden layer. The *class* output is the
+  argmax of the int8 values going into the softmax, so `argmax(softmax(x)) == argmax(x)` always holds, also where two uint8
+  probabilities round to the same value (`QuantizedModel.predict_int` and the generated `class` output do this; the host
+  `predict` of `outputs="logits"` takes the argmax of the probabilities and can tie).
+* **LayerNorm / RMSNorm** (every row of a vector or of a `(rows, features)` tensor): `d = n * x - sum(x)` (LayerNorm) or `d = x` (RMSNorm), `root = isqrt(sum(d * d) + E)`
+  (a digit-by-digit integer square root; `E` is the layer's `eps` on the integer scale), one division `inv = C // root`, then
+  `z = d * inv >> L` (`z` has 8 fractional bits, `|z| <= sqrt(n)`), and `y = (z * gain + offset) >> 16` clamped to int8. The learned scale
+  and bias are quantized like weights: an integer gain with 8 fractional bits and an integer offset, on the calibrated output
+  scale. Per-layer constants (`E`, `C`, `L`, the root width) come from the layer size and the input range, no flags.
+* **BatchNorm** has no hardware: at import it is folded into the Dense/Conv2D right before it (`W' = W * g / sqrt(var + eps)`,
+  `b' = (b - mean) * g / sqrt(var + eps) + beta`). After a ReLU or a pooling layer it cannot be folded and is refused.
+
+Measured (400 random inputs, 4 -> 8 -> 3 models from the same parameters in PyTorch, Keras and ONNX; the importer check
+reproduces each framework's float output to 3e-6): argmax agreement of the int8 model with the framework 0.9875 (softmax), 0.990
+(LayerNorm), 0.9825 (RMSNorm), 1.000 (BatchNorm); the largest softmax probability error 0.071 (the int8 step of the logits;
+one uint8 step is 0.004). The layers alone on int8 inputs: softmax within 0.50 uint8 steps of the float function, LayerNorm
+0.60 and RMSNorm 0.87 int8 steps. TFLite (`SOFTMAX`) and JAX (`jax.nn.softmax`) give the same softmax model. Python = IR = Verilator RTL
+simulation is bit-exact for every op. Not supported: LayerNorm/BatchNorm written by hand in JAX, `GroupNorm`/`InstanceNorm`.
+
+## Attention and a tiny transformer
+
+Multi-head attention is built from the pieces above, with no new mechanism for the arithmetic:
+`softmax(Q K^T * c + mask) V` is `Dense` (Q, K, V projections on every row) -> `Reshape` / `Transpose` (heads first) ->
+`MatMul` of two activations -> `Softmax` -> `MatMul` -> `Transpose` / `Reshape` (heads concatenated) -> `Dense` (output
+projection). What this milestone adds to make that exact and cheap:
+
+* **Softmax over any axis of any tensor, per row.** `Softmax(axis, mask)` on a `(heads, T, T)` score tensor is one row per
+  `(head, query)`: the exp table (`round(65535 * exp(-s * k))`, `k = max - x`, exact for every int8 difference), the integer sum
+  and the division are the helper of the last-layer Softmax, applied to every row (`_softmax(xs, table, width, mask)` in the
+  generated module). The probabilities are uint8 with scale 1/255 and feed the second `MatMul` as they are (no requantization:
+  the ranges of the stage sizing keep the product 0..255 x int8 exact). A softmax over an axis that is not the last one is
+  the same stage between two wiring stages (the axis moved last and back; no arithmetic).
+* **The scale is folded into the requantization.** A constant scalar `Mul` right before or after a `MatMul` (the
+  `1 / sqrt(d)` of the scores, or `d**-0.25` on each of Q and K as `nn.MultiheadAttention` exports it) becomes `MatMul.alpha`: the
+  requantization multiplier is `alpha * s_a * s_b / s_out`, so the scale costs no layer and no multiplier.
+* **Masks are exact, not a big negative number.** A constant additive mask before a `Softmax` (0 where kept, `-inf`, the float
+  minimum, `-1e9`, `-1e4`, ... where excluded: causal and padding masks, `attn_mask`, `is_causal`) is folded into
+  `Softmax.mask` (it takes entries `<= -1e4` as excluded and refuses any other bias). An excluded score takes no part in the
+  maximum, its exp is exactly 0 and its probability exactly 0, as for `-inf` in float. The mask is a constant list in the generated
+  module (`N0_MASK`); only the rows that differ are stored (the tensor repeats them: `(T, T)` for any number of heads).
+* **LayerNorm / RMSNorm of every row** of a sequence `(T, d)`: one isqrt and one division per row, the same stage.
+
+Recognised exports (all become the layers above, so the float graph equals the framework to 1e-6 and the int8 model is the
+same integer program):
+
+| Source | What is read |
+|---|---|
+| PyTorch `nn.MultiheadAttention` (`batch_first` or not, `attn_mask`, `need_weights` either way), `F.scaled_dot_product_attention` (`attn_mask`, `is_causal`, `scale`), hand-written attention (`@`, `transpose`, `softmax`) | `torch.export` graph; the batch axis of 1 that `MultiheadAttention` moves around, and the unit axes of its `unsqueeze` / `squeeze` / `select` / `chunk`, do not exist in the graph (only axes with data are tracked); the unused attention weights of `need_weights=True` are not built |
+| ONNX from `torch.onnx.export` of the same modules (MatMul / Transpose / Reshape / Softmax / Gather pattern), and the opset-23 `Attention` operator (3-D inputs with `q_num_heads`, or 4-D; `is_causal`, constant mask, `scale`) | the importer first folds the exporter's shape arithmetic (`Shape`, `Slice`, `Mod`, `Cast`, `Sqrt`, ... on constants) with shape inference and the ONNX reference evaluator |
+
+Not supported: Keras `MultiHeadAttention` and the TFLite / JAX attention patterns (the MatMul / Softmax pieces import where the
+front end reads them, but there is no recogniser for the layer), grouped-query attention, dropout, a cache (`past_key`),
+`softcap`, a mask that depends on the input, and an additive attention bias other than a mask (alibi, relative positions).
+An ONNX GELU exported at opset < 20 is the `Erf` formula, which is not read: export with `opset_version=20` (the `Gelu` operator).
+
+### Example: a tiny transformer (`examples/ml/train_tiny_transformer.py`)
+
+Task: 8 tokens from a vocabulary of 8; the class is how often the first token appears again later (never, once, twice or
+more), so every position has to look at every other one. Model: `Embedding(8, 16)` + learned position -> `nn.MultiheadAttention`
+(2 heads) -> residual -> `LayerNorm` -> `Linear(16, 32)` -> GELU -> `Linear(32, 16)` -> residual -> `LayerNorm` -> flatten ->
+`Linear(128, 3)`. Trained in PyTorch (seeded, one thread: about a minute), exported with `torch.onnx.export(...,
+opset_version=20)`, imported from the `.onnx` file by `ml.from_onnx`, written to `examples/ml/tiny_transformer_fpga.py`:
+
+| Split | n | float (ONNX runtime) | int8 | agreement |
+|---|---|---|---|---|
+| train | 6000 | 1.000 | 1.000 | 1.000 |
+| test | 1000 | 0.997 | 0.997 | 1.000 |
+
+The importer reproduces the ONNX runtime's logits to 2.6e-5. **Size: it does not fit a mid-size FPGA yet; what was done
+and what is still needed is in "Transformer capacity" below.** The generated module now uses the loop layout (every Dense, MatMul,
+Softmax and LayerNorm stage a hardware loop, the weights in block RAM) and is verified at full size: Python = IR = Verilator RTL,
+bit for bit (tests/test_ml_attention.py, `slow`), with a proven latency of 19,502 cycles (0.39 ms at 50 MHz).
+
+Verified (`tests/test_ml_attention.py`): `nn.MultiheadAttention` (with and without `need_weights`), `scaled_dot_product_attention`
+and the `Attention` operator on a small configuration (4 tokens, d = 8, 2 heads, causal): the framework's float output equals the
+imported float graph (1e-4), the int8 model agrees with the float one (`evaluate`: agreement >= 0.9, logits within 15% of
+the largest), and the generated Python equals the siliconize IR (and the Verilator RTL simulation, bit-exact, for the torch
+`MultiheadAttention` and the `Attention` operator); the Softmax over every axis with a mask is within one uint8 step of the float
+function with exact zeros at the masked entries.
+
+## Capacity: weights in block RAM (`siliconize/ml/layout.py`)
+
+An unrolled Dense layer makes every weight a constant multiplier (shifts and adds): about `terms x accumulator width` LUTs per
+output, where `terms` is the number of non-zero signed digits of the row's weights. A few hundred weights fill a small FPGA's LUTs
+while its block RAM stays empty. So each Dense layer has a second layout, `folded._dense_rom` (copied into the generated module
+like the conv loops): **one multiply-accumulate per cycle over a flat weight ROM** (`n_in * n_out` iterations, the weight read at
+the loop counter), the accumulator restarting at the next row's bias, requantization once per row. Yosys, XST and Quartus map the
+ROM to block RAM (verified: iCE40 `SB_RAM40_4K`, ECP5 `DP16KD`); the LUT cost no longer depends on the weight count, only on
+the activation vectors (input read through a multiplexer, output a register file) and on the one requantization multiplier.
+
+The choice is one function, `layout.choose_layout(model, device)`, and general (no per-design setting): a layer stays unrolled
+unless the model's estimated LUTs exceed the device's; then the layers that save most move to RAM until it fits, as far as the
+device's block RAM allows (`ram_blocks` x `ram_block_bits` in `scheduling.DEVICES`, whole blocks per layer; `layout.device_ram_bits`
+is the one on-chip capacity, which the SDRAM decision reads too). The result says
+`Layout.fits` ("on chip"): a model whose weights exceed the block RAM (or whose activations exceed the LUTs) does not fit and
+needs external memory. `device=` goes to `QuantizedModel.write` / `to_siliconize_source`
+(`qm.write("m.py", device="ice40up5k")`); without it the largest known device (`layout.DEFAULT_DEVICE`: the ECP5-85F, 83,640 LUTs) is assumed, so existing
+models keep the unrolled layout (byte-identical modules) unless no known device holds them. The generated module's docstring records the layout.
+Pick the board's device: a model that fits the Mojo's XC6SLX9 unrolled may need the RAM layout on an iCE40 UP5K.
+
+The estimates are Yosys cell counts fitted per family (`layout.FAMILY_COST`: unrolled model x 1.15 / 0.65 / 0.60 for iCE40 /
+ECP5 / Spartan-6; RAM layer 1236 / 378 / 231 LUTs + 15 / 8 / 4 per input and output); they are upper bounds within about
+1.5x, not guarantees (the vendor map decides, `siliconize.fit`). iCE40 is dearest because Yosys' default `synth_ice40` builds
+the multipliers from LUTs; ECP5 and Xilinx use DSP blocks. Conv2D weights stay in logic ROMs, and
+activation vectors always live in registers (a 64-wide hidden layer costs about 1,000 LUTs of multiplexer and registers).
+Also placed: per-row Dense, MatMul of two activations, row-wise LayerNorm / RMSNorm and Softmax (below).
+
+Compiler support this needed (general): a counted loop with more than 1,024 iterations gets its register ranges from widening, and
+an accumulator that *restarts* every row (`acc = bias` under a condition) is bounded by its restart values plus the trip count's
+increments (`sequential._delta`), a clamped register that depends on an accumulator is bounded by its own clamp, and the loop
+counters are written with both-sided clamps (`max(min(i + 1, n - 1), 0)`) because widening cannot use a branch condition.
+
+**int8 weights that fit** (a `32 -> h -> 10` MLP, largest `h`; unrolled = estimated LUTs of constants within the device,
+RAM layout = `layout.choose_layout(...).fits`; the Mojo column is an estimate, Yosys-calibrated, not ISE):
+
+| device | LUTs | block RAM | unrolled constants | with RAM layout | RAM bound (weights) |
+|---|---|---|---|---|---|
+| iCE40 UP5K (iCEBreaker) | 5,280 | 30 x 4 kbit | 84 | 2,940 | 15,360 |
+| ECP5-25F | 24,288 | 56 x 16 kbit | 714 | 29,148 | 114,688 |
+| XC6SLX9 (Mojo V3) | 5,720 | 32 x 16 kbit | 168 | 26,628 | 65,536 |
+
+The gap to the RAM bound is the activation vectors and the requantization multiplier in LUTs (wide layers cost
+`FAMILY_COST` per element), and a layer always takes whole RAM blocks.
+
+## Transformer capacity
+
+`layout.choose_layout` places four more kinds of stage, with the same rule (a stage stays unrolled unless the model's estimated
+LUTs exceed the device's; the ones that save most become loops first):
+
+* **per-row Dense** (`folded._dense_rom`, `rows` > 1): the same weights applied to every row of a (rows, n_in) tensor, one flat ROM
+  read again for every row; the input address walks the row again for every output and moves on after the last one.
+* **MatMul of two activations** (`folded._matmul_rom`): Q K^T and P V as one multiply-accumulate per cycle, both operands read at
+  counters (`ai`, `bi`), the same sum order as the unrolled `_matmul`.
+* **LayerNorm / RMSNorm and Softmax of every row** (`folded._norm_rows`, `_softmax_rows`): one row per iteration (the tensor
+  rotates through the loop like the conv maps), so the divider, square root and exp table are built once, not once per row.
+* The compiler needed two general fixes: the loop analysis visited a node once per path (`sequential._depends_on_input`: minutes
+  for a 256-entry table fed to a loop), and `range(max(trips, 1025))` in the long loops (the exact range analysis re-lowers the
+  body once per trip below 1,025: 56 s for a 1,024-trip MatMul; the loop still ends at its `break`). Long `?:` and `||` chains of
+  the scheduler's operand multiplexers are cut into 128-term wires (`scheduling._select`): Yosys' Verilog front end (WebAssembly)
+  overflows its stack near 300 nested operators. In a graph model a tensor's variable is reused after its last reader
+  (`codegen._reuse_names`), because every hardware loop latches every variable of the function around it.
+
+Measured with Yosys (the tiny transformer's own stages, no resource sharing, standalone: their input ports are latched too):
+
+| stage (loop form) | iCE40 LUT4 | ECP5 LUT4 / MULT18 | Spartan-6 LUT6 / DSP48 |
+|---|---|---|---|
+| LayerNorm, 8 rows x 16 | 19,696 | 3,818 / 45 | 4,110 / 45 |
+| Softmax, 16 rows x 8 | not measured | 4,273 / 0 | 3,689 / 0 |
+| MatMul, 2 x (8 x 8 @ 8 x 8) | not measured | not measured | 2,647 / 3 |
+| general 8 x 8 multiply-accumulate (16 of them) | 238 each | 39 each + DSP | DSP only |
+
+(`layout.OP_COST` and `FAMILY_COST` are fitted to these; an unrolled LayerNorm of 8 rows or the unrolled small attention
+(T = 4, d = 8) did not finish in Yosys within 30 minutes on ECP5 and Spartan-6.)
+
+**Result for `examples/ml/tiny_transformer_fpga.py`** (the default layout: all 10 Dense / MatMul / norm / Softmax stages are loops, the
+weights 81,920 RAM bits): *does not fit* any of the three devices; Yosys on the whole design, scheduled for the board
+(`--clock 50` and the device's DSP budget as `--board` does):
+
+| device | LUTs | Yosys: LUTs / flip-flops / DSP / RAM | verdict |
+|---|---|---|---|
+| XC6SLX9 (Mojo V3), `synth_xilinx` with `abc` (see below) | 5,720 LUT6, 11,440 FF | 67,497 / 55,095 / 12 DSP48A1 / 1 RAMB8 + 18 RAM64M | 12x too big; `fit.estimate` 69,800 |
+| ECP5-25F (ULX3S), `synth_ecp5` with `abc` | 24,288 LUT4, 24,288 FF | 94,216 / 50,630 / 42 MULT18X18D / 4 DP16KD + 48 DPR16X4 | 3.9x too big (and 1.1x the ECP5-85F's 83,640) |
+| iCE40 UP5K (iCEBreaker) | 5,280 LUT4, 5,280 FF | 112,671 LUT4 / 66,191 FF / 57 SB_RAM40_4K (+ 27,390 SB_CARRY) | 21x too big (RAM: 57 of 30 blocks too) |
+
+Yosys' `abc9` flow (the default of `synth_xilinx`, `synth_ecp5`, `synth_ice40`) crashes in its `XAIGER2` backend on this 6 MB
+netlist after 40-60 minutes (yowasp-yosys 0.71); the figures use the plain `abc` LUT mapping. `layout.choose_layout` estimates
+58k (Spartan-6), 91k (ECP5) and 154k (iCE40) LUTs and reports `fits = False` for all three, consistently (measured 67k, 94k and 113k:
+the estimate is 14% low, 3% low and 37% high; the element-wise constant `ELEMENT_ADD` was fitted to the first two).
+
+**Where the size is** (Spartan-6 netlist, register bits by source): the two LayerNorm loops 11.4k and 10.9k bits of phase registers
+each (one row is 16 elements of squares, products and a 26-bit division, scheduled over many states), Softmax 3.9k, the Dense loops
+2-3k each, the carried tensors 8k; and the stages that are still unrolled one copy per element: the 256-element GELU table
+(256 x a 256-entry ROM) and the three residual Adds (128 elements, two constant multiplications each). **Still needed to fit** (the roadmap):
+(1) element-wise stages (`_lut`, `_add`, `_mul`, `_rescale`) as one-element-per-cycle loops; (2) LayerNorm and Softmax one *element*
+per cycle (a pass for the sum, one for the squares, one for the result) instead of one row; (3) activation tensors in RAM instead of
+registers (today a loop reads its input through a 128-way multiplexer and writes its output into registers; the loop-carried RAM
+pass of `siliconize/memory.py` only takes lists that the *next* loop carries and writes in place, so a plain read-only input never
+qualifies); (4) the fused index maps of Transpose / Slice so that wiring stages need no copies.
+
+## Weights in external memory
+
+A model whose weight matrices do not fit the device's on-chip RAM runs with its weights in the board's SDRAM. **The
+decision is automatic**: `qm.to_siliconize_source(top, board=board)` (and `qm.write(path, top, board=board)`) streams the
+weights when `siliconize.ml.streamed.streams_weights(qm, board)` holds: the board has an SDR SDRAM with a controller
+(docs/BOARDS.md, "External memory"), the device's RAM is known (`layout.board_ram_bits(board)`: `scheduling.DEVICES`, the table `choose_layout` uses too), the model is a chain of Dense
+layers and the weights exceed `WEIGHT_RAM_SHARE` (half) of that RAM. Nothing is set per design; without a board, or when the
+weights fit, the module is the usual one, byte for byte. (That function is the one place the size decision lives.)
+
+The streamed module is a **stream design** (siliconize/stream.py), generated by `siliconize/ml/streamed.py`, with a module
+constant `WEIGHT_MEMORY = {inputs, bytes, crc16}` and an image file `<module>_weights.bin` that `qm.write` writes beside it:
+
+* input stream: the int8 input vector, then every weight of every Dense layer in the order they are used (layer by layer, row
+  by row), one element per handshake; output stream: the logits (the class is their argmax, on the host);
+* state: one rotating activation vector per layer (registers), a column and a row counter, the accumulator. One weight per
+  clock cycle: `acc = bias (first column) or acc, + weight * activation[0]`, the vector rotates, at the end of a row the
+  accumulator is requantized and pushed into the next layer's vector. Biases and requantization multipliers (one per output)
+  stay in on-chip tables; only the matrices stream;
+* in Python the same function takes `streamed.input_and_weights(qm, x)` (a list), so the golden model is unchanged:
+  Python generator = `qm.forward_int` = Verilator RTL, bit-exact (`tests/test_sdram.py`).
+
+In hardware `siliconize/hdl/weight_mem.v` (`siliconize_weight_mem`) sits in front of that stream input. It owns the SDRAM
+controller (`siliconize/hdl/sdram_ctrl.v`), reads the weights ahead in 8-word bursts into a 16-word FIFO and feeds them one
+byte per cycle after the host's `inputs` elements; the design's own valid/ready handshake makes it wait whenever the memory is
+slower (a refresh, a row change), so no timing assumption can make a result wrong. The host sends only the elements: with
+`siliconize.device` every target takes the elements alone (python, ir and sim targets add the weights from the image file, the
+board's memory adds them in hardware), `check_against_python` included. Two int8 weights per 16-bit word, earlier weight in
+the low byte; `streamed.image_bytes(qm)` is the image (padded to whole 16-byte bursts).
+
+**Loading the weights** is part of the link: `siliconize.host.Board.load_memory(image)` writes the image as LOAD frames and
+verifies it by read-back CRC (docs/BOARDS.md, "Weights in the board's external memory"), and `siliconize.device` calls it
+when it opens a board. `siliconize <model.py> --board ulx3s_85f` writes the board top with the SDRAM pins, constraints, the
+board-level testbench and the image (`<name>_weights.bin`, `<name>_image.hex`) next to it; the full ULX3S board design
+synthesizes in Yosys (ecp5) and lints clean.
+
+Verified in simulation only: Python = integer model = Verilator RTL without memory = Icarus RTL with the weights written into
+and read from the chip model (back-pressure on the results, gaps in the input; the chip model checks every protocol and timing
+rule on the ULX3S and MAX1000 chips), the board-level UART testbench (load, read-back status, inference), and the host's
+`load_memory` + `check_against_python` on the Verilator simulated board, also with a damaged frame. The 40-50-12 test model
+waited 24 of 8003 cycles for the SDRAM (with refreshes 100 times more frequent than a real chip needs). **Not run on silicon**
+(no SDRAM board here), the ISE/Yosys *netlist* simulations and a bitstream build are not done. Not streamed: convolutions
+(they reuse each weight many times; they keep their on-chip weights) and models with other operators.
+
+## 4-bit weights (`weight_bits=4`)
+
+Every import function (`from_torch`, `from_keras`, `from_jax`, `from_onnx`, `from_sklearn`, `from_tflite`, `from_graph`)
+takes `weight_bits=` (2 to 8, default 8; the default output is byte-identical to before). `weight_bits=4` stores the
+Dense and Conv weights as signed int4 in [-7, 7] with one scale per output channel (the output layer keeps one scale for
+all logits, as in int8). Activations stay int8, accumulators are exact, and requantization is the same multiply-and-shift.
+Below 8 bits the scale is not `max|w| / 7` but the clipping point (40% to 100% of the maximum, 31 candidates, per channel)
+that minimizes the squared rounding error: a few outliers would otherwise leave most of the 15 levels unused (digits CNN:
+test accuracy 0.861 with max scaling, 0.900 with the clipped scale).
+int4 is never chosen automatically: its accuracy cost is model dependent and a silent drop is not a decision the
+compiler can make for you. (An automatic choice, for example "the smallest width within a tolerance of int8 agreement on
+the calibration data", would be a policy to agree on with the layout choice, which picks the memory layout from the device.)
+
+Hardware: the compiler infers every width from ranges, so the 4-bit x 8-bit products and the narrower accumulators need no
+extra rule; the generated module's header says `int4 weights`. `report.finish` (the example scripts) prints, for
+`weight_bits != 8`, a second table with float, int8 and int4 accuracy and each one's agreement with float
+(`report.weight_bits_report`).
+
+Results (`tests/test_ml_int4.py`; held-out test sets, Iris 30 rows, digits 360 rows; the same numbers from both front ends):
+
+| model (front ends) | float | int8 | int4 | int4 agreement with float |
+|---|---|---|---|---|
+| Iris 4-8-3 MLP (scikit-learn, ONNX) | 0.967 | 0.967 | 0.900 | 0.933 |
+| digits CNN 8x8 (PyTorch, ONNX) | 0.933 | 0.933 | 0.900 | 0.956 |
+
+(Training sets: Iris 0.983 / 0.983 / 0.950, digits 0.963 / 0.963 / 0.947.) On 30 Iris rows one row is 0.033.
+Yosys `synth_xilinx` for Spartan-6, whole design: Iris 1630 LUT / 51 FF / 6 DSP (int8) -> 812 / 39 / 5 (int4); digits CNN
+2917 LUT / 2645 FF / 14 DSP -> 2555 / 2234 / 14. Python = IR = Verilator RTL simulation is bit-exact for all four cases.
+The ISE netlist simulation and the Mojo board were not run for int4.
+
+## Recurrent layers, transposed convolution and upsampling
+
+`LSTM` and `GRU` (one layer or a stack, unidirectional, batch 1, zero initial state, a fixed number of steps taken from the model's
+input shape) and the resampling layers of decoders. Input of a recurrent layer is the flat (time, feature) vector; the output is
+the last hidden state or, for a sequence, every hidden state (flat, time-major). `tests/test_ml_recurrent.py`.
+
+**Hardware.** One hardware loop over the time steps **and the hidden units** (`folded._lstm`, `_gru`; `steps * hid` iterations):
+`h` and `c` are loop-carried registers, written at the unit's index (a shift register is a copy chain too long for the range
+analysis of a long loop), and one unit's elementwise work is done per iteration: its table lookups (sigmoid x3 and tanh x2 for an
+LSTM), the products and the cell update (`_lstm_unit`, `_gru_unit`). The tables and multipliers exist once, whatever the
+hidden size; the elementwise part no longer scales with the layer (it was replicated per unit: hidden 4 took 87% of the
+Mojo's LUTs, hidden 8 186%). The gate pre-activations are one Dense over `[x_t, h]`: the weights absorb both input scales
+(`W * s_x`, `U / 128`), so one accumulator scale per row; the row is requantized to an int8 table index. Sigmoid and
+tanh are the exact 256-entry tables of the lookup-table layers, but with outputs on a fixed grid of 1/128 (sigmoid 0..128, tanh
+-127..127), so `h` is int8 with step 1/128 and the gate products are integers.
+
+The gate matrices have the two layouts of a Dense layer (`layout.choose_layout`, the same rule: logic while the model fits the
+device, else block RAM). In logic (`_lstm`) the gate rows are constant multipliers evaluated every iteration (h only changes
+at the end of a step). In RAM (`_lstm_rom`, `_gru_rom`) the four gate rows are four flat ROMs and one iteration is one input of
+`[x_t, h]` of one unit (`steps * hid * (feats + hid)` iterations): four multiply-accumulates per cycle, the accumulators restart at
+the unit's biases, and the last input requantizes them and runs the unit. No weight costs LUTs then; the cost is time.
+
+* LSTM (gate rows i, f, g, o): `c = ((f * c + 64) >> 7) + ((i * g + 8) >> 4)` with 10 fractional bits, clamped to twice the range
+  seen in calibration (at least +-1); `h = (o * tanh(c) + 64) >> 7`, `c` is requantized to the int8 index of the tanh table.
+* GRU (gate rows r, z, n-input, n-hidden; the reset applies after the hidden matmul, as in PyTorch and Keras 3):
+  `n = tanh(xn + ((r * hn + 64) >> 7))`, `h = ((128 - z) * n + z * h + 64) >> 7`. A GRU with the reset before the matmul
+  (ONNX `linear_before_reset=0`, Keras `reset_after=False`) is refused.
+* The table input step is the calibrated range of the pre-activation, limited to 6 (sigmoid) and 3 (tanh), where a 7-bit output
+  has saturated. Everything is calibrated on float runs of the whole sequence; there are no flags.
+
+**Upsample and transposed convolution** are re-indexing: `out[o] = (sum_k w_k * x[index_k] + half) >> 16` with constant indexes
+and 16-bit weights (nearest: one tap, weight 1; bilinear: up to four, products of the two axis weights; they sum to exactly
+65536), a few adders per output and no multipliers beyond constants. A transposed convolution is the same taps with weight 0 for
+the inserted and padding zeros, followed by an ordinary stride-1 Conv2D with the flipped, transposed kernel (the folded conv
+loop). The scale does not change.
+
+Not supported: bidirectional layers, initial state inputs, the cell state output, peepholes, other gate activations, dilation and
+groups in transposed convolutions, bicubic resizing, fractional nearest scales other than the PyTorch floor rule, TFLite and JAX
+(no recurrent / resampling recognition yet).
+
+Measured (`tests/test_ml_recurrent.py`; a 5-step, 3-feature, 4-unit layer and a Dense head, 200 random sequences; every
+model built in PyTorch, ONNX run by onnxruntime and Keras; the imported float graph reproduces each framework to 2e-4):
+
+| Model | class agreement int8 vs float | int8 logit rmse (of the logit std) |
+|---|---|---|
+| LSTM, last state / every state | 0.995 / 0.995 | 0.021 / 0.026 |
+| GRU, last state / every state | 0.990 / 1.000 | 0.025 / 0.022 |
+| ConvTranspose2d (stride 2, padding 1, output padding 1) -> ReLU -> Dense | 0.995 | 0.018 (Keras `same`: 0.013) |
+| ConvTranspose1d (stride 2) | 0.990 | 0.016 |
+| Conv -> nearest x2 -> Dense | 0.995 | 0.016 |
+| Conv -> bilinear x2 (half-pixel / align_corners) -> Dense | 0.990 / 0.995 | 0.024 / 0.024 |
+
+The three front ends give the same integer model. Python = NumPy integer reference = IR = Verilator RTL (lint clean) is
+bit-exact for the last-state models on all three front ends, the sequence output on PyTorch, and the resampling models on
+PyTorch and ONNX. The LSTM example `seq_lstm` also passes the ISE build and the Mojo V3 board regression (1512/1512 results; docs/HW_RESULTS.md); the GRU and the resampling layers were not run on a board.
+
+`examples/ml/train_seq_lstm.py` (noisy sine, 16 steps, LSTM 1 -> 8 -> 3 classes, PyTorch) writes
+`examples/ml/seq_lstm_fpga.py`: test accuracy 0.834 float, 0.836 int8, agreement 0.992 (train 0.873 / 0.873; hidden 4 gave
+0.804 / 0.806, hidden 12 / 16 / 24 0.810 / 0.812 / 0.826 on the test split: the noise limits what more units learn).
+The committed module was generated with `--board mojo_v3`, so that the layout is chosen for the XC6SLX9; `python examples/ml/train_seq_lstm.py --board <your-board>` chooses it for yours. With that layout (`--quick`): gate weights in block RAM (`_lstm_rom`), **latency 10,372 cycles (207 us at 50 MHz)**, fit estimate
+**3,197 of 5,720 LUTs (56%)**, RTL 1512/1512 and the board-level UART simulation 256/256 pass. Before (elementwise part per
+unit, gates in logic): hidden 4 took 4,978 LUTs (87%), 114 cycles; hidden 8 10,626 (186%), no fit.
+
+Size against hidden units H (this example, Yosys; latency is `steps * H * (1 + H)` iterations of about 8 cycles in the RAM
+layout, `steps * H` iterations of about 8 cycles with the gates in logic):
+
+| H | gates in logic, XC6SLX9 (fit estimate) | gate ROMs, XC6SLX9 (fit estimate, latency) | iCE40 UP5K, gates in logic / ROMs (Yosys, design only, scheduled) |
+|---|---|---|---|
+| 2 | | | 3,216 / |
+| 4 | 3,932 (69%), 514 cycles | 2,550 (45%), 2,562 cycles | 6,231 (118%) / **4,452 (84%)** |
+| 8 | 9,288 (162%) | 3,165 (55%), 10,372 cycles | / 6,054 (115%) |
+| 12 | | 3,930 (69%), 22,468 cycles | |
+| 16 | | 4,905 (86%), 39,172 cycles | |
+
+So the largest hidden size that fits the XC6SLX9 is about 19 (extrapolating +240 LUTs per unit from H = 16; H = 16 measured,
+86%), and the ROM layout's LUT cost grows by about 176 (Spartan-6) to 400 (iCE40) LUTs per input and hidden unit, the list
+multiplexers and gate ROMs (the multipliers, tables and cell update do not grow). On the iCE40 UP5K, which has no DSP
+blocks in Yosys' default flow (multipliers are LUTs), hidden 4 fits (4,452 of 5,280 LUTs before the board's UART wrapper;
+the `fit` check is not calibrated for iCE40) and hidden 8 does not. The H = 8 design was run on a board (docs/HW_RESULTS.md); the other sizes were not.
+
 ## Later
 
-* Depthwise/grouped/dilated convolutions, BatchNorm folding, residual connections.
+* Depthwise/grouped/dilated convolutions.
 * Fewer iterations per conv layer (skip the positions that are dropped) and RAM-friendly rotation.

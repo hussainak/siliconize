@@ -55,8 +55,10 @@ def load(bitstream: str | Path, port: str, flash: bool = False, progress=None) -
         raise LoaderError(f"{bitstream} is only {len(data)} bytes; not a Spartan-6 bitstream")
     with serial.Serial(port, 115200, timeout=10) as ser:
         # The AVR takes the command only in a short window after the reboot; on a busy host the window can
-        # be missed (seen under full CPU load: no answer at all). Nothing was sent yet, so the same documented
-        # sequence is simply repeated; any other failure is raised at once.
+        # be missed (seen under full CPU load: no answer at all). A design already in the FPGA that drives the
+        # serial line (a pin design) can also leave a stray byte in flight that arrives in place of the answer
+        # (seen: b'\x03' after i2c_probe). Nothing of the bitstream was sent yet, so in both cases the same
+        # documented sequence is simply repeated; any later failure is raised at once.
         for attempt in range(1, LOAD_ATTEMPTS + 1):
             _reboot(ser)
             ser.reset_input_buffer()
@@ -64,10 +66,11 @@ def load(bitstream: str | Path, port: str, flash: bool = False, progress=None) -
             got = ser.read(1)
             if got == b"R":
                 break
-            if got or attempt == LOAD_ATTEMPTS:
+            if attempt == LOAD_ATTEMPTS:
                 raise LoaderError(f"Mojo bootloader: expected b'R' after the load command, got {got!r}"
                                   f" (attempt {attempt} of {LOAD_ATTEMPTS})")
-            print(f"Mojo bootloader: no answer to the load command (attempt {attempt}), rebooting it again",
+            what = f"got {got!r} instead of b'R'" if got else "no answer"
+            print(f"Mojo bootloader: {what} after the load command (attempt {attempt}), rebooting it again",
                   file=sys.stderr)
         ser.write(struct.pack("<I", len(data)))
         _expect(ser, b"O", "the length")

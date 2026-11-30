@@ -91,14 +91,38 @@ from .sequential import SeqGraph, Transition, ready_function
 from .types import ceil_div, signed_width, type_for_range
 from .verilog import _SYMBOL, RESERVED_PORTS, Namer, VerilogEmitter, decl, is_mac_sum
 
-# Devices with a known budget for `fit=`: DSP blocks (the multiplier limit) and 6-input LUTs (the
-# siliconize.fit check of the whole design).
+# Devices with a known budget for `fit=`: DSP blocks (the multiplier limit), 6-input LUTs (the siliconize.fit
+# check of the whole design; 4-input LUTs for iCE40 and ECP5) and block RAM (`ram_blocks` of `ram_block_bits`
+# usable bits each, as 8-bit words: siliconize.ml.layout puts the weights of large models there).
 DEVICES = {
-    "xc6slx9": {"family": "spartan6", "dsp": 16, "luts": 5720},   # e.g. the Mojo V3 board
-    "xc6slx16": {"family": "spartan6", "dsp": 32, "luts": 9112},
-    "xc6slx25": {"family": "spartan6", "dsp": 38, "luts": 15032},
-    "xc7a35t": {"family": "xilinx7", "dsp": 90, "luts": 20800},
+    "xc6slx9": {"family": "spartan6", "dsp": 16, "luts": 5720,       # e.g. the Mojo V3 board
+                "ram_blocks": 32, "ram_block_bits": 16384},          # RAMB16BWER: 2048 x 9
+    "xc6slx16": {"family": "spartan6", "dsp": 32, "luts": 9112, "ram_blocks": 32, "ram_block_bits": 16384},
+    "xc6slx25": {"family": "spartan6", "dsp": 38, "luts": 15032, "ram_blocks": 52, "ram_block_bits": 16384},
+    "xc7a35t": {"family": "xilinx7", "dsp": 90, "luts": 20800,
+                "ram_blocks": 50, "ram_block_bits": 32768},          # RAMB36E1: 4096 x 9
+    "ice40up5k": {"family": "ice40", "dsp": 8, "luts": 5280,         # iCEBreaker (the 1 Mbit SPRAM is not inferred)
+                  "ram_blocks": 30, "ram_block_bits": 4096},         # SB_RAM40_4K: 512 x 8
+    "lfe5u-25f": {"family": "ecp5", "dsp": 56, "luts": 24288,        # ULX3S-25F, ECP5-EVN ...
+                  "ram_blocks": 56, "ram_block_bits": 16384},        # DP16KD: 2048 x 9
+    # ULX3S 12F / 45F / 85F and the MAX1000 (Intel MAX 10, M9K: 1024 x 8 usable): resources from the vendors' family
+    # data sheets, so that the board catalog needs no RAM figure of its own (ml.layout.board_ram_bits)
+    "lfe5u-12f": {"family": "ecp5", "dsp": 28, "luts": 12144, "ram_blocks": 32, "ram_block_bits": 16384},
+    "lfe5u-45f": {"family": "ecp5", "dsp": 80, "luts": 43848, "ram_blocks": 108, "ram_block_bits": 16384},
+    "lfe5u-85f": {"family": "ecp5", "dsp": 156, "luts": 83640, "ram_blocks": 208, "ram_block_bits": 16384},
+    "10m08": {"family": "max10", "dsp": 24, "luts": 8064, "ram_blocks": 42, "ram_block_bits": 8192},
 }
+
+SELECT_CHAIN = 128      # the longest `?:` chain, or `||` chain of state tests, written as one expression (_select, _in_states)
+
+
+def _in_states(states: list) -> str:
+    """`(state == a) || (state == b) || ...`; more than SELECT_CHAIN of them in groups, because Yosys' Verilog front end
+    recurses once per operator of a chain (see ScheduleEmitter._select)."""
+    tests = [f"(state == {s})" for s in states]
+    if len(tests) <= SELECT_CHAIN:
+        return " || ".join(tests)
+    return " || ".join("(" + " || ".join(tests[i:i + SELECT_CHAIN]) + ")" for i in range(0, len(tests), SELECT_CHAIN))
 
 _SOURCES = ("input", "const", "reg")
 _WIRING = ("input", "const", "reg", "assume", "cast")
@@ -1720,13 +1744,10 @@ class ScheduleEmitter(VerilogEmitter):
             ports = self.g.mem_ports[m]
             aw = m.aw
 
-            def pick(binds, f, default=None):
+            def pick(binds, f, default=None, decl="[0:0]"):
                 es = [(s, f(n)) for s, n in binds]
                 expr, rest = (default, es) if default is not None else (es[-1][1], es[:-1])
-                for s, e in reversed(rest):
-                    if e != expr:
-                        expr = f"(state == {s}) ? {e} : {expr}"
-                return expr
+                return self._select(out, f"{m.name}_{len(out)}", decl, [(f"(state == {s})", e) for s, e in rest], expr)
 
             def bit(n, i, invert):
                 a = n.args[i]
@@ -1741,21 +1762,22 @@ class ScheduleEmitter(VerilogEmitter):
             body = []
             if ports["wr"]:
                 wr = ports["wr"]
-                we = self._wire(out, f"{name}_we", 1, False, pick(wr, self._write_enable, "1'b0"))
-                wa = self._wire(out, f"{name}_wa", aw, False, pick(wr, lambda n: self.sop(n.args[0])))
-                wd = self._wire(out, f"{name}_wd", m.type.width, m.type.signed, pick(wr, lambda n: self.sop(n.args[1])))
+                we = self._wire(out, f"{name}_we", 1, False, pick(wr, self._write_enable, "1'b0", "[0:0]"))
+                wa = self._wire(out, f"{name}_wa", aw, False, pick(wr, lambda n: self.sop(n.args[0]), None, f"[{aw - 1}:0]"))
+                wd = self._wire(out, f"{name}_wd", m.type.width, m.type.signed, pick(wr, lambda n: self.sop(n.args[1]), None,
+                                                                                       f"{'signed ' if m.type.signed else ''}[{m.type.width - 1}:0]"))
                 index = wa
                 if m.banks == 2:
-                    wb = self._wire(out, f"{name}_wb", 1, False, pick(wr, lambda n: bit(n, 3, n.attrs["invert"])))
+                    wb = self._wire(out, f"{name}_wb", 1, False, pick(wr, lambda n: bit(n, 3, n.attrs["invert"]), None, "[0:0]"))
                     index = f"{{{wb}, {wa}}}"
                 body.append(f"    if ({we}) {arr}[{index}] <= {wd};"
                             + srcmap.note(arr, merge_src(*(n.src for _, n in wr))))
             if ports["rd"]:
                 rds = ports["rd"]
-                ra = self._wire(out, f"{name}_ra", aw, False, pick(rds, lambda n: self.sop(n.args[0])))
+                ra = self._wire(out, f"{name}_ra", aw, False, pick(rds, lambda n: self.sop(n.args[0]), None, f"[{aw - 1}:0]"))
                 index = ra
                 if m.banks == 2:
-                    rb = self._wire(out, f"{name}_rb", 1, False, pick(rds, lambda n: bit(n, 1, False)))
+                    rb = self._wire(out, f"{name}_rb", 1, False, pick(rds, lambda n: bit(n, 1, False), None, "[0:0]"))
                     index = f"{{{rb}, {ra}}}"
                 body.append(f"    {rd} <= {arr}[{index}];" + srcmap.note(rd, merge_src(*(n.src for _, n in rds))))
             out += ["always @(posedge clk) begin"] + body + ["end"]
@@ -1833,6 +1855,23 @@ class ScheduleEmitter(VerilogEmitter):
         t = n.type
         return f"{'signed ' if t.signed else ''}[{t.width - 1}:0]"
 
+    def _select(self, out, name, decl, terms, default):
+        """The expression `c1 ? e1 : c2 ? e2 : ... : default` for the (condition, value) pairs `terms` (a value equal to the
+        one after it is dropped). Yosys' Verilog front end recurses once per `?:`, and its stack overflows (the
+        WebAssembly build) near 300 nested ones, which a long schedule's shared operand reaches: every
+        SELECT_CHAIN terms the chain so far becomes a wire of its own (`decl` its type)."""
+        expr, n = default, 0
+        for cond, e in reversed(terms):
+            if e == expr:
+                continue
+            expr = f"{cond} ? {e} : {expr}"
+            n += 1
+            if n == SELECT_CHAIN:
+                seg = self.namer.fresh(f"{name}_c")
+                out.append(f"wire {decl} {seg} = {expr};")
+                expr, n = seg, 0
+        return expr
+
     def _operand_mux(self, out, name, bindings, pick, lo, hi):
         """A signed operand wire selecting, by FSM state, the operand of the bound operation."""
         if self.g.memories:
@@ -1842,16 +1881,14 @@ class ScheduleEmitter(VerilogEmitter):
             for s, n in bindings:
                 by_src.setdefault(self.wsrc(pick(n)), []).append(s)
             srcs = list(by_src.items())
-            expr = srcs[-1][0]
-            for e, states in reversed(srcs[:-1]):
-                expr = f"({' || '.join(f'(state == {s})' for s in states)}) ? {e} : {expr}"
+            terms = [(f"({_in_states(states)})", e) for e, states in srcs[:-1]]
+            default = srcs[-1][0]
         else:
             exprs = [(s, self.sop(pick(n))) for s, n in bindings]
-            expr = exprs[-1][1]
-            for s, e in reversed(exprs[:-1]):
-                if e != expr:
-                    expr = f"(state == {s}) ? {e} : {expr}"
+            terms = [(f"(state == {s})", e) for s, e in exprs[:-1]]
+            default = exprs[-1][1]
         w = signed_width(lo, hi)
+        expr = self._select(out, name, f"signed [{w - 1}:0]", terms, default)
         out.append(f"wire signed [{w - 1}:0] {name} = {expr};")
         return name
 
@@ -1903,7 +1940,7 @@ class ScheduleEmitter(VerilogEmitter):
         kind = "multiplier" if u.kind == "mul" else "divider"
         out.append(f"// multi-cycle {kind} {u.index} ({geo['L']} cycles, {geo['what']}): starts in "
                    + ", ".join(firsts))
-        first = self._wire(out, base + "_first", 1, False, " || ".join(f"(state == {s})" for s in firsts))
+        first = self._wire(out, base + "_first", 1, False, _in_states(firsts))
         if u.kind == "div":
             self._mc_div(u, out, base, first)
         else:

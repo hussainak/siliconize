@@ -658,13 +658,13 @@ $ python examples/ml/train_torch.py      # also train_keras.py, train_jax.py, tr
 $ python -m siliconize examples/ml/iris_torch_fpga.py --top iris_torch --board <your-board>
 ```
 
-Supported: chains of Dense, Conv1D/2D, MaxPool/AvgPool, Flatten, ReLU and a final argmax from PyTorch
+Supported: Dense, Conv1D/2D, transposed convolution, upsampling, pooling, LSTM/GRU, lookup-table activations, Softmax, LayerNorm/RMSNorm/BatchNorm, residual connections and attention pieces (see ML.md), and a final argmax from PyTorch
 (`torch.export`, a module, a `.pt2` file, or an `nn.Module` with `.safetensors` / `.pt` weights), Keras
 `Sequential` (or its `.keras` / `.h5` file), TFLite (`.tflite`, int8 too), ONNX files (float or QDQ),
 `jax.make_jaxpr` (dense, `lax.conv_general_dilated`, `reduce_window` pooling) and scikit-learn (MLPs, linear models, scaler
 pipelines). Decision trees, random forests, gradient boosting, XGBoost and LightGBM go through `ml.from_trees` (also reached by
 `from_sklearn`): nested if/else per tree with exact integer thresholds. Convolutions become one
-hardware loop per layer with shared multipliers (`examples/ml/ocr8_cnn_fpga.py`: 8x8 digits, about 3.5k LUTs, 50 MHz met, docs/ML.md). Anything else (other activations, branches) raises
+hardware loop per layer with shared multipliers (`examples/ml/ocr8_cnn_fpga.py`: 8x8 digits, about 3.5k LUTs, 50 MHz met, docs/ML.md). Anything else raises
 `UnsupportedLayer`. The three Iris 4 to 8 to 3 examples agree with their framework's float
 model on 30/30 held-out samples (Keras: 119/120 on the training set) and use about 1.5-1.9k
 LUTs and 5-8 DSP48A1 on the XC6SLX9 (the compiler turns each constant weight into shifts and adds) with ISE timing met at 50 MHz. Details, the quantization math and

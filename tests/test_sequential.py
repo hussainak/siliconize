@@ -303,3 +303,37 @@ def test_gap_program_from_the_dataflow_benchmarks(tmp_path):
                                        "        if i == n - 1:\n            break\n    return acc\n\n"
                                        "def f(x: Array[UInt[8], 4]) -> UInt[10]:\n    return total(x, 4)\n"))
     assert g.stages and g.run(1, 2, 3, 4)[0] == 10
+
+
+_ROWS = '''def sums(x, n_in, n_out, lo, hi):
+    out = [0] * n_out
+    acc = 5
+    i = 0
+    j = 0
+    for t in range(n_in * n_out):
+        acc += x[max(min(i, n_in - 1), 0)] * (t % 7 - 3)
+        last = i >= n_in - 1
+        if last:
+            out[max(min(j, n_out - 1), 0)] = min(max(acc, lo), hi)
+        i = 0 if last else max(min(i + 1, n_in - 1), 0)
+        j = max(min(j + (1 if last else 0), n_out - 1), 0)
+        if last:
+            acc = 5 - j
+        if t == n_in * n_out - 1:
+            break
+    return out
+
+def f(x: Array[SInt[8], 40]) -> Array[SInt[13], 30]:
+    return sums(x, 40, 30, -3000, 3000)
+'''
+
+
+def test_restarting_accumulator_over_a_long_counted_loop(tmp_path):
+    """1200 iterations (beyond the exact-range limit): `acc += ...` restarting at a bias every row is bounded by its
+    restart values plus the trip count's increments, and a register that is a clamp of it (the result list written once
+    per row) by its own range, although it depends on the accumulator. Bit-exact with Python."""
+    g, compiler = compile_file(_src(tmp_path, _ROWS))
+    assert g.stages and g.warnings == []
+    inputs, _ = generate_inputs(g, 12, seed=2)
+    for args, exp in zip(inputs, golden_outputs(compiler.module.f, g, inputs)):
+        assert g.run(*args)[0] == tuple(exp)

@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Hussain Khan and contributors
+"""siliconize.ml multi-head attention (M13.4): Softmax over any axis of a mid-graph tensor (with a mask), LayerNorm on
+every row of a sequence, scaled dot-product attention recognised in ONNX and PyTorch exports, and the tiny transformer.
+
+The chain under test, as in tests/test_ml_graph_ops.py: the framework's float model (its own runtime) -> imported
+ModelGraph (float, must agree with the framework) -> QuantizedModel (int8, must agree with the float model in
+accuracy-report terms) -> generated module (Python) = siliconize IR = RTL simulation (bit-exact, the shared
+helpers of tests/test_ml.py).
+"""
+
+import numpy as np
+import pytest
+
+import siliconize.ml as ml
+from siliconize.frontend import compile_file
+from siliconize.ml.quantize import SOFTMAX_OUT
+from siliconize.ml.report import evaluate
+from siliconize.testbench import generate_inputs, golden_outputs
+
+from .test_ml import _check_module_matches, _generate, _simulate_module
+
+T, D, HEADS, CLASSES = 4, 8, 2, 3                 # a small configuration: the RTL simulation stays short
+
+
+def _weights(seed=0):
+    r = np.random.RandomState(seed)
+    w = lambda *s: (1.5 * r.randn(*s) / np.sqrt(s[-1])).round(4)               # noqa: E731
+    return dict(w_in=w(3 * D, D), b_in=0.2 * r.randn(3 * D), w_out=w(D, D), b_out=0.2 * r.randn(D),
+                gamma=0.5 + r.rand(D), beta=0.2 * r.randn(D), w_head=w(CLASSES, T * D), b_head=0.2 * r.randn(CLASSES))
+
+
+def _data(n=300, seed=3):
+    return np.random.RandomState(seed).randn(n, T * D)
+
+
+def _agree(qm, run, x, agree=0.9):
+    """The imported float graph equals the framework, the int8 model is close to it (accuracy-report terms)."""
+    framework = run(x)
+    assert np.allclose(qm.float_graph.forward(x), framework, atol=1e-4), "the imported float graph differs"
+    result = evaluate(qm, x, np.argmax(framework, axis=-1), framework)
+    assert result["agreement"] >= agree, result
+    assert np.abs(qm.logits_float(x) - framework).max() / np.abs(framework).max() < 0.15
+    return result
+
+
+def _rtl(qm, tmp_path, rtl=True, n=200):
+    """Generated module (Python) = integer reference = IR (= RTL simulation)."""
+    path, mod = _generate(tmp_path, qm, outputs="both")
+    _check_module_matches(qm, mod, "net", n=n)
+    hw, _ = compile_file(path)
+    assert hw.warnings == [] and hw.name == "net"
+    inputs, _ = generate_inputs(hw, 100, seed=5)
+    for args, exp in zip(inputs, golden_outputs(mod.net, hw, inputs)):
+        got = hw.interpret(*args)
+        assert (got if isinstance(got, tuple) else (got,)) == exp
+    if rtl:
+        _simulate_module(tmp_path, path, vectors=100)
+
+
+# -- no framework: Softmax over any axis, the mask, the scale, LayerNorm on rows ---------------------------------
+def _softmax_graph(axis, mask):
+    rng = np.random.RandomState(1)
+    return ml.ModelGraph([ml.Reshape((T, D)), ml.Softmax(axis, mask), ml.Flatten(),
+                          ml.Dense(rng.randn(CLASSES, T * D), rng.randn(CLASSES))], T * D)
+
+
+@pytest.mark.parametrize("axis", [-1, 1, 0, -2])
+def test_softmax_over_any_axis_with_a_mask(axis):
+    """Mid-graph Softmax of a (T, D) tensor: within one uint8 step of the float function, masked entries exactly 0."""
+    mask = np.zeros((T, D), dtype=bool)
+    mask[:, ::3] = True
+    mask[0, :] = mask[:, 0] = False                  # no row or column is wholly masked
+    graph = _softmax_graph(axis, mask)
+    x = np.random.RandomState(2).randn(100, T * D) * 3
+    qm = ml.from_graph(graph, x)
+    q = np.random.RandomState(4).randint(-128, 128, size=(50, T * D))
+    vals = {0: q}
+    for stage in qm.stages:
+        vals[stage.out] = stage.forward(*[vals[v] for v in stage.src])
+    probs = vals[qm.stages[-1].src[0]]               # the Softmax output, in the model's own layout
+    ref = 255 * graph.layers[1].forward(q * qm.input_scale)
+    assert np.abs(probs - ref).max() <= 1.0
+    assert np.all(probs.reshape(len(q), T, D)[:, mask] == 0)
+    assert np.mean(qm.predict_int(x) == graph.predict(x)) > 0.8
+
+
+def test_layernorm_on_every_row_of_a_sequence():
+    """LayerNorm / RMSNorm of a (rows, features) tensor: each row on its own, within one output step of the float."""
+    from siliconize.ml.quantize import _quantize_norm
+
+    rng = np.random.RandomState(0)
+    q = rng.randint(-128, 128, size=(100, T * D))
+    for layer in (ml.LayerNorm(0.5 + rng.rand(D), rng.randn(D) * 0.2, 1e-5), ml.RMSNorm(0.5 + rng.rand(D), 1e-6)):
+        exact = layer.forward(q * 0.05)
+        out_scale = np.abs(exact).max() / 127
+        stage = _quantize_norm(layer, 0.05, [(-128, 127)] * (T * D), out_scale)
+        assert np.abs(stage.forward(q) - exact / out_scale).max() <= 1.0
+        assert len(stage.out_ranges) == T * D
+
+
+def test_scale_and_mask_fold_into_the_matmul_and_softmax():
+    """``Q K^T * c + mask -> Softmax``: no layer remains for the scale or the mask (requantization / the Softmax)."""
+    r = np.random.RandomState(0)
+    causal = np.where(np.triu(np.ones((T, T)), 1) > 0, -1e9, 0.0)
+    layers = [ml.Reshape((T, D)), ml.Dense(r.randn(D, D), r.randn(D)), ml.Dense(r.randn(D, D), r.randn(D)),
+              ml.Transpose((1, 0)), ml.MatMul(), ml.Mul(np.float64(0.25)), ml.Add(causal), ml.Softmax(), ml.Flatten(),
+              ml.Dense(r.randn(CLASSES, T * T), r.randn(CLASSES))]
+    layers[2].src, layers[4].src = (1,), (2, 4)                    # K reads the input too: (T, D) @ (D, T)
+    graph = ml.ModelGraph(layers, T * D)
+    assert [l.kind for l in graph.layers] == ["Reshape", "Dense", "Dense", "Transpose", "MatMul", "Softmax", "Flatten", "Dense"]
+    matmul, softmax = graph.layers[4], graph.layers[5]
+    assert matmul.alpha == 0.25 and softmax.mask.shape == (T, T) and softmax.mask.sum() == T * (T - 1) // 2
+    x = _data()
+    qm = ml.from_graph(graph, x)
+    probs = next(s for s in qm.stages if type(s).__name__ == "QSoftmax")
+    assert probs.mask == [int(m) for m in np.triu(np.ones((T, T)), 1).reshape(-1)] and probs.width == T
+    assert np.mean(qm.predict_int(x) == graph.predict(x)) > 0.8
+
+
+def test_a_bias_that_is_not_a_mask_is_not_folded_into_the_softmax():
+    graph = ml.ModelGraph([ml.Reshape((T, D)), ml.Add(np.random.RandomState(0).randn(T, D)), ml.Softmax(), ml.Flatten(),
+                           ml.Dense(np.ones((2, T * D)))], T * D)
+    assert [l.kind for l in graph.layers] == ["Reshape", "Add", "Softmax", "Flatten", "Dense"]
+
+
+# -- PyTorch: nn.MultiheadAttention and scaled_dot_product_attention ------------------------------------------------
+def _torch_model(kind):
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+
+    w = {k: torch.tensor(v, dtype=torch.float32) for k, v in _weights().items()}
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            if kind == "sdpa":
+                self.qkv, self.out = nn.Linear(D, 3 * D), nn.Linear(D, D)
+                self.qkv.weight.data, self.qkv.bias.data = w["w_in"], w["b_in"]
+                self.out.weight.data, self.out.bias.data = w["w_out"], w["b_out"]
+            else:
+                self.mha = nn.MultiheadAttention(D, HEADS, batch_first=True)
+                self.mha.in_proj_weight.data, self.mha.in_proj_bias.data = w["w_in"], w["b_in"]
+                self.mha.out_proj.weight.data, self.mha.out_proj.bias.data = w["w_out"], w["b_out"]
+            self.norm = nn.LayerNorm(D)
+            self.norm.weight.data, self.norm.bias.data = w["gamma"], w["beta"]
+            self.head = nn.Linear(T * D, CLASSES)
+            self.head.weight.data, self.head.bias.data = w["w_head"], w["b_head"]
+
+        def forward(self, x):
+            x = x.view(1, T, D)
+            if kind == "sdpa":
+                q, k, v = (t.view(1, T, HEADS, D // HEADS).transpose(1, 2) for t in self.qkv(x).chunk(3, dim=-1))
+                a = self.out(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(1, T, D))
+            else:
+                mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
+                a = self.mha(x, x, x, attn_mask=mask, need_weights=kind == "mha_weights")[0]
+            return self.head(self.norm(x + a).reshape(1, -1))
+
+    return Block().eval()
+
+
+def _torch_run(model):
+    import torch
+
+    def run(x):
+        with torch.no_grad():
+            return np.concatenate([model(torch.tensor(row[None], dtype=torch.float32)).double().numpy() for row in x])
+    return run
+
+
+@pytest.mark.parametrize("kind", ["mha", "mha_weights", "sdpa"])
+def test_torch_attention(kind, tmp_path):
+    pytest.importorskip("torch")
+    model, x = _torch_model(kind), _data()
+    qm = ml.from_torch(model, x)
+    soft = next(l for l in qm.float_graph.layers if type(l).__name__ == "Softmax")
+    assert soft.mask is not None and np.broadcast_to(soft.mask, (HEADS, T, T)).sum() == HEADS * T * (T - 1) // 2
+    assert sum(type(l).__name__ == "MatMul" for l in qm.float_graph.layers) == 2           # Q K^T and probabilities V
+    _agree(qm, _torch_run(model), x)
+    _rtl(qm, tmp_path, rtl=kind == "mha")
+
+
+# -- ONNX: the exporter's MatMul / Transpose / Softmax pattern, and the Attention operator ---------------------------
+def _onnx_runner(model):
+    ort = pytest.importorskip("onnxruntime")
+    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    return lambda x: np.concatenate([sess.run(None, {"x": row[None].astype(np.float32)})[0] for row in x])
+
+
+@pytest.mark.parametrize("kind", ["mha", "mha_weights"])
+def test_onnx_export_of_torch_multihead_attention(kind, tmp_path):
+    """torch.onnx.export of nn.MultiheadAttention: reshape / transpose / gather around the attention, with shape
+    arithmetic (Shape, Slice, Mod, Sqrt, ...) folded by the importer."""
+    torch, onnx = pytest.importorskip("torch"), pytest.importorskip("onnx")
+    model, x = _torch_model(kind), _data()
+    path = tmp_path / "attn.onnx"
+    torch.onnx.export(model, (torch.zeros(1, T * D),), str(path), input_names=["x"], output_names=["y"],
+                      dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}}, dynamo=False, opset_version=17)
+    qm = ml.from_onnx(path, x)
+    _agree(qm, _onnx_runner(onnx.load(str(path))), x)
+    _rtl(qm, tmp_path, rtl=False)
+
+
+def _attention_op_model(causal, masked):
+    """x (1, T, D) -> Q, K, V projections -> the opset-23 Attention operator -> output projection -> head."""
+    from onnx import TensorProto as TP
+    from onnx import helper as h
+    from onnx import numpy_helper as nh
+
+    p, inits = _weights(), []
+
+    def const(name, value, dtype=np.float32):
+        inits.append(nh.from_array(np.asarray(value).astype(dtype), name))
+        return name
+
+    nodes = [h.make_node("Reshape", ["x", const("shape", [1, T, D], np.int64)], ["xr"])]
+    for i, name in enumerate("qkv"):
+        nodes += [h.make_node("MatMul", ["xr", const(f"w{name}", p["w_in"][i * D:(i + 1) * D].T)], [f"{name}_m"]),
+                  h.make_node("Add", [f"{name}_m", const(f"b{name}", p["b_in"][i * D:(i + 1) * D])], [name])]
+    attrs = dict(q_num_heads=HEADS, kv_num_heads=HEADS, is_causal=int(causal))
+    ins = ["q", "k", "v"] + ([const("mask", np.where(np.arange(T)[None] > np.arange(T)[:, None] + 1, -np.inf, 0.0))]
+                             if masked else [])
+    nodes += [h.make_node("Attention", ins, ["att"], **attrs),
+              h.make_node("MatMul", ["att", const("wo", p["w_out"].T)], ["o_m"]),
+              h.make_node("Add", ["o_m", const("bo", p["b_out"])], ["o"]), h.make_node("Add", ["xr", "o"], ["res"]),
+              h.make_node("LayerNormalization", ["res", const("g", p["gamma"]), const("b", p["beta"])], ["ln"], axis=-1),
+              h.make_node("Reshape", ["ln", const("flat", [1, -1], np.int64)], ["f"]),
+              h.make_node("Gemm", ["f", const("wh", p["w_head"]), const("bh", p["b_head"])], ["y"], transB=1)]
+    graph = h.make_graph(nodes, "attention", [h.make_tensor_value_info("x", TP.FLOAT, [1, T * D])],
+                         [h.make_tensor_value_info("y", TP.FLOAT, [1, CLASSES])], inits)
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 23)])
+    model.ir_version = 10
+    return model
+
+
+@pytest.mark.parametrize("causal, masked", [(True, False), (False, True)])
+def test_onnx_attention_operator(causal, masked, tmp_path):
+    """The opset-23 ``Attention`` operator (heads packed in the last axis), with is_causal or an additive mask."""
+    pytest.importorskip("onnx")
+    model, x = _attention_op_model(causal, masked), _data()
+    qm = ml.from_onnx(model, x)
+    soft = next(l for l in qm.float_graph.layers if type(l).__name__ == "Softmax")
+    assert soft.mask is not None and soft.mask.shape == (HEADS, T, T)
+    _agree(qm, _onnx_runner(model), x)
+    _rtl(qm, tmp_path, rtl=causal)
+
+
+def test_unsupported_attention_forms_are_refused():
+    import torch
+
+    class Bias(torch.nn.Module):
+        def forward(self, x):
+            q = x.view(1, 1, T, D)
+            return torch.nn.functional.scaled_dot_product_attention(q, q, q, attn_mask=torch.randn(T, T)).reshape(1, -1)
+
+    with pytest.raises(ml.UnsupportedLayer, match="additive attention mask"):
+        ml.from_torch(Bias(), _data())
+
+
+# -- the tiny transformer example ------------------------------------------------------------------------------
+@pytest.mark.slow
+def test_tiny_transformer_example(tmp_path):
+    """Train, export to ONNX, import and quantize: accuracy of the int8 model against the float model."""
+    pytest.importorskip("torch")
+    pytest.importorskip("onnxruntime")
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("train_tiny_transformer",
+                                                  Path(__file__).resolve().parents[1] / "examples/ml/train_tiny_transformer.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    results = mod.main(str(tmp_path / "tiny_transformer_fpga.py"))
+    assert results["test"]["float_accuracy"] > 0.95 and results["test"]["agreement"] > 0.97
+    assert results["importer_max_abs_diff"] < 1e-3
+    assert (tmp_path / "tiny_transformer_fpga.py").exists()
+
+
+def test_committed_tiny_transformer_runs_as_python():
+    """The committed module (examples/ml/tiny_transformer_fpga.py) runs with no framework and is accurate."""
+    from pathlib import Path
+
+    from .test_ml import _load
+
+    mod = _load(Path(__file__).resolve().parents[1] / "examples/ml/tiny_transformer_fpga.py")
+    hits = [mod.predict(f) == y for f, y in mod.EXAMPLES]
+    assert len(hits) >= 100 and np.mean(hits) > 0.95
+
+
+@pytest.mark.slow
+def test_committed_tiny_transformer_is_the_loop_layout_and_matches_in_rtl(tmp_path):
+    """The full-size example (M13.9a): the layout decision put every Dense / MatMul / norm / Softmax stage in a loop (with the
+    weights in block RAM), and Python = IR = Verilator RTL, bit for bit, on random token sequences."""
+    from pathlib import Path
+
+    from .test_ml import _load, _simulate_module
+
+    path = Path(__file__).resolve().parents[1] / "examples/ml/tiny_transformer_fpga.py"
+    src = path.read_text()
+    assert src.count("= _dense_rom(") == 5 and src.count("= _matmul_rom(") == 2
+    assert src.count("= _softmax_rows(") == 1 and src.count("= _norm_rows(") == 2
+    assert "_matmul(" not in src.replace("_matmul_rom(", "")        # no unrolled MatMul left
+    mod = _load(path)
+    hw = _simulate_module(tmp_path, path, vectors=12)             # RTL against the Python function (golden outputs)
+    inputs = generate_inputs(hw, 2, seed=5)[0][:2]                 # (the IR interpreter takes minutes per sequence)
+    for args, exp in zip(inputs, golden_outputs(mod.tiny_transformer, hw, inputs)):
+        got = hw.interpret(*args)                                  # the IR
+        assert (got if isinstance(got, tuple) else (got,)) == exp

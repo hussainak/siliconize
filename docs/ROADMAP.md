@@ -1,7 +1,25 @@
 # Roadmap
 
-siliconize is early software (version 0.1). This page lists what is known to be missing and what
+siliconize is early software (version 0.2). This page lists what is known to be missing and what
 would make the project more useful. It is a list of intentions, not a promise of dates.
+
+## Model import: what 0.2.0 delivered and what is next
+
+Version 0.2.0 reads graph models: residual blocks, attention (PyTorch, ONNX), embeddings, LSTM and GRU, lookup-table
+activations, Softmax, LayerNorm, RMSNorm, BatchNorm folding, transposed convolution, upsampling and `int4` weights. The weight
+layout is chosen from the device (block RAM ROMs when the unrolled model would not fit), and weights can stream from SDR SDRAM.
+Python, IR and RTL simulation agree bit for bit on all of these, and the LSTM, activation, Softmax, LayerNorm and `int4`
+designs pass on a board ([HW_RESULTS.md](HW_RESULTS.md)). Next:
+
+* **Transformers that fit mid-size FPGAs.** The tiny transformer example simulates bit-exactly but needs about 67,000 LUTs
+  on a Spartan-6 (5,720 available) and 94,000 on an ECP5-25F ([ML.md](ML.md), "Transformer capacity"). The planned changes:
+  activation tensors in RAM instead of registers; elementwise stages (tables, Add, Mul, requantization) as loops that do one
+  element per cycle; LayerNorm and Softmax one element per cycle instead of one row; Transpose and Slice as index maps
+  without copies.
+* **SDRAM on silicon.** The SDR SDRAM weight streaming (ULX3S, MAX1000) is verified in simulation only.
+* **Keras `MultiHeadAttention`** and the TFLite and JAX attention patterns.
+* **DDR3 and PSRAM controllers**, for boards that have no SDR SDRAM.
+* **Other layers:** depthwise, grouped and dilated convolutions, bidirectional recurrent layers, `GroupNorm`.
 
 ## Compiler: modulo scheduling limits
 
@@ -46,5 +64,5 @@ It is a thin client: all analysis stays in the Python package and is available a
 * **Formal equivalence** between the IR and the generated Verilog for designs too large to simulate
   exhaustively (today: exhaustive vectors up to 2^16 input values, otherwise corner cases plus
   random vectors, plus netlist and board checks).
-* **Weights in RAM** for imported models, so one bitstream could serve any weights of the same
-  network shape (today weights are compile-time constants).
+* **Weights loadable at run time** for imported models, so one bitstream could serve any weights of the same
+  network shape (today weights are compile-time constants or a fixed SDRAM image).

@@ -195,7 +195,7 @@ SYNTH_TARGETS = {
 }
 
 # Primitives worth reporting (everything else, e.g. IBUF/OBUF, is plumbing).
-_RESOURCE_RE = re.compile(r"^\s+(\d+)\s+(LUT\d|CARRY\d|MUXF\d|FD\w*|DSP\w*|RAMB\w*|SB_\w+|TRELLIS_\w+|LUT4|MULT\w*|INV|\$_\w+_)\s*$")
+_RESOURCE_RE = re.compile(r"^\s+(\d+)\s+(LUT\d|CARRY\d|MUXF\d|FD\w*|DSP\w*|RAMB\w*|DP16KD|PDPW16KD|SB_\w+|TRELLIS_\w+|LUT4|MULT\w*|INV|\$_\w+_)\s*$")
 
 
 def cell_counts(summary: str) -> dict[str, int]:

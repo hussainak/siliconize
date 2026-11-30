@@ -113,7 +113,7 @@ from the integer model), `qm.write(path, top_name=...)` (the generated module), 
 
 Install: `pip install torch` (CPU is enough), plus `safetensors` for `.safetensors` weights.
 
-**A live `nn.Module`.** The model is exported with `torch.export`, so it must be a chain of the layers in
+**A live `nn.Module`.** The model is exported with `torch.export`, so it must be made of the layers in
 [section 3](#3-supported-layers-and-what-is-refused).
 
 ```python
@@ -392,8 +392,8 @@ Accuracy (Keras vs int8):
 the .keras and .h5 imports are identical to the live model
 ```
 
-Only `keras.Sequential` models are supported (a functional or subclassed model has branches or code the importer cannot
-read). Keras is channels-last: the importer transposes the kernels and reorders the columns of the dense layer after a
+`keras.Sequential` and functional `keras.Model` models with one input and one output are supported (a subclassed model
+has code the importer cannot read; a layer used twice is refused). Keras is channels-last: the importer transposes the kernels and reorders the columns of the dense layer after a
 `Flatten`, and a Keras image input must have one channel.
 
 ### TensorFlow Lite
@@ -659,7 +659,8 @@ missing values.
 
 ## 3. Supported layers and what is refused
 
-The supported models are straight chains of layers on a flat feature vector or an image `(channels, height, width)`.
+The supported models are graphs of layers on a flat feature vector, an image `(channels, height, width)` or integer
+token ids: a tensor may feed several layers (a residual connection) and the transformer ops below are supported too.
 
 | Layer | PyTorch (`torch.export`) | Keras (`Sequential`) | JAX (`make_jaxpr`) | ONNX | TFLite |
 |---|---|---|---|---|---|
@@ -667,60 +668,126 @@ The supported models are straight chains of layers on a flat feature vector or a
 | Conv1D / Conv2D | `nn.Conv1d/2d` (stride, padding; no dilation, groups) | `Conv1D/2D` (`valid`, or `same` with stride 1 and an odd kernel) | `lax.conv_general_dilated` in any layout (stride, symmetric padding; no dilation, groups) | `Conv` (symmetric pads, `SAME_*` as for Keras) | `CONV_2D` (`VALID`, or `SAME` as for Keras; no `DEPTHWISE_CONV_2D`) |
 | MaxPool / AvgPool | `nn.MaxPool1d/2d`, `nn.AvgPool1d/2d` (no padding, no `ceil_mode`) | `MaxPooling/AveragePooling 1D/2D` (`valid`) | `lax.reduce_window` with `lax.max`, or `lax.add` then `/ window size` (no padding) | `MaxPool`, `AveragePool` | `MAX_POOL_2D`, `AVERAGE_POOL_2D` (`VALID`) |
 | ReLU | `nn.ReLU`, `torch.relu`, `F.relu` | `activation="relu"`, `ReLU()` | `jax.nn.relu`, `jnp.maximum(x, 0)` | `Relu` | `RELU`, fused `RELU` |
+| Nonlinearities (lookup table, see below) | `nn.Sigmoid`, `Tanh`, `GELU` (both forms), `SiLU`, `Hardsigmoid`, `Hardswish`, `LeakyReLU`, `ELU`, `ReLU6` / `Hardtanh`, `torch.clamp`, `torch.exp` | `Activation("sigmoid" / "tanh" / "gelu" / "silu" / "swish" / "hard_sigmoid" / "hard_silu" / "elu" / "leaky_relu" / "relu6" / "exponential")` (also as a `Dense` activation), `LeakyReLU`, `ELU`, `ReLU(max_value=6)`, `gelu(approximate=True)` | any elementwise function of the primitives `tanh`, `logistic`, `exp`, `erf`, `+ - * /`, `max`, `min`, `select`, ... : `jnp.tanh`, `jax.nn.sigmoid` / `gelu` / `silu` / `elu` / `leaky_relu` / `relu6` / `hard_swish`, `jnp.clip`, `jnp.exp`, or your own formula | `Sigmoid`, `Tanh`, `Gelu` (both), `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Elu`, `Clip`, `Exp` (no SiLU operator: `Mul(x, Sigmoid(x))` is refused) | `LOGISTIC`, `TANH`, `GELU`, `HARD_SWISH`, `LEAKY_RELU`, `ELU`, `EXP`, `RELU6`, `RELU_N1_TO_1`, and the fused `RELU6` / `RELU_N1_TO_1` / `TANH` |
 | Flatten, Dropout, Identity | yes; a leading `view`/`Unflatten` gives the input its image shape | yes | no-ops; reshapes of the input row to an image and of a feature map to a vector | `Flatten`, `Reshape`, `Dropout`, `Identity` | `RESHAPE` to (batch, features), or of the input to an image |
 | Argmax (last layer only) | `torch.argmax(x, -1)` | (use the class output) | `jnp.argmax(x, axis=-1)` | `ArgMax` | `ARG_MAX` |
+| Softmax (any axis of any tensor, with a mask; see below) | `nn.Softmax(dim=-1)`, `F.softmax` | `Softmax()`, `activation="softmax"` | `jax.nn.softmax(x)` | `Softmax` | `SOFTMAX` |
+| LayerNorm / RMSNorm (every row of a vector or a sequence) | `nn.LayerNorm`, `nn.RMSNorm` | `LayerNormalization`, `RMSNormalization` | (not recognized) | `LayerNormalization`, `RMSNormalization` | (no builtin) |
+| BatchNorm (folded, no hardware) | `nn.BatchNorm1d/2d` after a Linear/Conv | `BatchNormalization` after a Dense/Conv | (not recognized) | `BatchNormalization` | (the converter folds it) |
+| LSTM / GRU (one layer or a stack, batch 1) | `nn.LSTM`, `nn.GRU` (`h_n`, `out[:, -1]` or `out`) | `LSTM`, `GRU` (`return_sequences`, `reset_after=True`) | (not recognized) | `LSTM`, `GRU` (forward, `linear_before_reset=1`; `Y` or `Y_h`) | (no builtin) |
+| ConvTranspose1D / 2D | `nn.ConvTranspose1d/2d` | `Conv1DTranspose`, `Conv2DTranspose` (`valid`, `same`) | (not recognized) | `ConvTranspose` | (not yet) |
+| Upsample (nearest, bilinear) | `nn.Upsample`, `F.interpolate` | `UpSampling1D/2D` | (not recognized) | `Resize` | (not yet) |
 
 An image is flat in (channels, height, width) order; a 1-D signal is a Conv2D of height 1.
+
+**Graph ops** (residual blocks, attention and embeddings; docs/ML.md, "Graph ops"). Every tensor is a flat list with a
+shape, the batch axis (of 1) is dropped, and the ops are integer-only: `Add` / `Mul` requantize to a common scale
+(a constant operand is quantized to int8 and broadcast), `MatMul` of two activations accumulates int8 x int8 into int32
+and requantizes, `Transpose` / `Reshape` / `Concat` / `Slice` / `Split` are wiring, and a `Gather` on a constant table
+is an int8 ROM indexed by the integer model input (the model then takes token ids). A `Dense` / `Linear` on a
+`(rows, features)` tensor is applied to every row.
+
+| Op | PyTorch | Keras (functional) | JAX | ONNX | TFLite |
+|---|---|---|---|---|---|
+| Residual (a tensor used twice) | any | any | any | any | any |
+| Add / Mul of two activations | `a + b`, `a * b` | `Add`, `Multiply` | `a + b`, `a * b` | `Add`, `Mul` | `ADD`, `MUL` |
+| Add / Mul of a constant (broadcast) | `a + c`, `a * c` | `Rescaling` (scale, offset) | `a + c`, `a * c`, `a / c` | `Add`, `Mul`, `Sub` | `ADD`, `MUL` |
+| MatMul of two activations | `torch.matmul`, `@`, `bmm` | `Dot(axes=(2, 1) or (2, 2))` | `a @ b`, `a @ b.T`, `einsum` forms of `dot_general` | `MatMul` | `BATCH_MATMUL` (`adj_y`) |
+| Transpose | `permute`, `transpose` | `Permute` | `jnp.transpose` | `Transpose` | `TRANSPOSE` |
+| Reshape | `view`, `reshape`, `flatten` | `Reshape`, `Flatten` | `reshape` | `Reshape`, `Flatten` | `RESHAPE` |
+| Concat | `torch.cat` | `Concatenate` | `jnp.concatenate` | `Concat` | `CONCATENATION` |
+| Split / Slice | `torch.split`, `x[:, a:b]` | `Cropping1D` | `jnp.split`, `x[:, a:b]` | `Split`, `Slice` | `SPLIT`, `SPLIT_V`, `SLICE`, `STRIDED_SLICE` |
+| Gather (embedding) | `nn.Embedding` | `Embedding` | `table[ids]`, `jnp.take` | `Gather` | `GATHER` |
+
+The batch axis stays first and untouched (a transpose that moves it, a concatenation or slice along it, a reshape that
+changes it are refused). Not supported: `Sub` of two activations, broadcasting between two activations of different shapes, `Gather` of anything
+but the model input (or one element along an axis). A size-1 axis (the batch axis of 1 that a transformer moves with a
+transpose) is not tracked, so a transpose or reshape that only moves it is a no-op.
+
+**Attention** (docs/ML.md, "Attention and a tiny transformer"): `nn.MultiheadAttention`, `F.scaled_dot_product_attention` and
+hand-written attention in PyTorch, the same modules exported to ONNX, and the opset-23 `Attention` operator are read as
+Q/K/V `Dense` layers, `Transpose` / `Reshape` to heads, `MatMul`, `Softmax` over the keys and `MatMul`: the `1 / sqrt(d)` scale is
+folded into the requantization of the score `MatMul`, a causal or padding mask (`is_causal`, `attn_mask`, a constant
+additive mask of 0 and `-inf` / `-1e9`) into the `Softmax` (excluded entries get probability exactly 0). A `Softmax` over
+any axis of any tensor works in the middle of a model; `LayerNorm` / `RMSNorm` work on every row of a `(rows, features)` tensor.
+Not supported: Keras `MultiHeadAttention`, grouped-query attention, attention dropout, a key/value cache, `softcap`, and an
+additive attention bias other than a mask. Export GELU at ONNX opset 20 or newer (the `Gelu` operator).
+
+```python
+import torch
+from torch import nn
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(16, 2, batch_first=True)
+        self.norm = nn.LayerNorm(16)
+        self.head = nn.Linear(8 * 16, 3)
+
+    def forward(self, x):                                   # x: one flat row of 8 * 16 features
+        x = x.view(1, 8, 16)
+        mask = torch.triu(torch.ones(8, 8, dtype=torch.bool), 1)       # causal
+        return self.head(self.norm(x + self.attn(x, x, x, attn_mask=mask, need_weights=False)[0]).reshape(1, -1))
+
+qm = ml.from_torch(Block().eval(), calib_x)        # or export to ONNX (opset_version=17 or 20) and ml.from_onnx(path, calib_x)
+```
+
+A complete model, trained and compared against the float one: `examples/ml/train_tiny_transformer.py` (token embedding,
+attention, LayerNorm, GELU MLP, residuals; test accuracy 0.997 float = int8). This example does not fit a small FPGA yet
+(about 67,000 LUTs on a Spartan-6 even with the weights in block RAM; docs/ML.md, "Transformer capacity").
+
+**Nonlinearities** (sigmoid, tanh, GELU in both forms, SiLU/Swish, HardSigmoid, HardSwish, LeakyReLU, ELU, Clip/ReLU6, Exp)
+are one lookup-table layer: 256 int8 entries computed exactly from the float function, in the generated module a constant
+list indexed by the activation (`A0_TABLE[x + 128]`), compiled to a ROM. A table may follow any Dense layer, also the
+last one (`Dense -> Sigmoid`: the module then returns int8 values on the sigmoid's scale), and a Softmax may follow a table.
+Details and limits: [ML.md](ML.md), *Nonlinearities*.
+
+**Sequence models and decoders** (LSTM, GRU, transposed convolution, upsampling; arithmetic in [ML.md](ML.md)). A recurrent layer
+takes the flat (time, feature) input with a fixed number of steps (read from the model's input shape: PyTorch `x.view(1, T, F)` or a
+`(1, T, F)` input with `input_shape=(T, F)`, Keras `Input((T, F))`, ONNX input `(T, 1, F)` or, with `layout=1`, `(1, T, F)`),
+starts from a zero state and returns its last hidden state or every step. The generated module has one hardware loop over the
+steps whose gate matrices are the same multipliers every step. Not supported: bidirectional layers, initial or cell state,
+`linear_before_reset=0` / `reset_after=False` GRUs, non-default gate activations (all refused with a message).
+
+```python
+class Net(nn.Module):                                   # LSTM(1 -> 4) -> Linear(4 -> 3), 16 time steps
+    def __init__(self):
+        super().__init__(); self.rnn = nn.LSTM(1, 4, batch_first=True); self.fc = nn.Linear(4, 3)
+    def forward(self, x):
+        _, (h, _) = self.rnn(x.reshape(-1, 16, 1)); return self.fc(h[0])
+qm = ml.from_torch(Net().eval(), calib_x)               # hidden size 8 as in examples/ml/train_seq_lstm.py: test 0.834 float, 0.836 int8, agreement 0.992
+```
 
 **Anything else raises `siliconize.ml.UnsupportedLayer`**, and the message names the layer or operation. These were run:
 
 | Model contains | Message (shortened) |
 |---|---|
-| PyTorch `Sigmoid`, `Tanh`, `GELU`, `Softmax` | `PyTorch operation aten.sigmoid.default is not supported (supported: Linear, ReLU, Dropout/Identity, Flatten of a vector, argmax)` |
-| PyTorch `BatchNorm1d` | `PyTorch operation aten.batch_norm.default is not supported (supported: ...)` |
-| PyTorch residual connection (`v + self.a(v)`) | `v is used after a later layer was applied: only straight chains of layers (no branches or skip connections) are supported` |
-| PyTorch `MultiheadAttention` | `PyTorch operation aten.unsqueeze.default is not supported (supported: ...)` (the first operation it cannot read) |
-| Keras `Dense(activation="tanh")` | `Keras layer 'dense': activation 'tanh' is not supported (use 'relu' or 'linear')` |
-| Keras `BatchNormalization` | `Keras layer 'batch_normalization' (BatchNormalization) is not supported (supported: Dense, Conv1D/2D, pooling, ReLU, Activation, Dropout, Flatten)` |
-| JAX `jnp.tanh` | `JAX primitive 'tanh' is not supported on the activation (supported: x @ W, + b, jax.nn.relu / max(x, 0), argmax, ...)` |
+| PyTorch `Mish`, `Softplus`, `GroupNorm` | `PyTorch operation aten.softplus.default is not supported (supported: Linear, Conv, pooling, ReLU, sigmoid, tanh, GELU, SiLU, ..., BatchNorm, LayerNorm, RMSNorm, Softmax, ...)` |
+| PyTorch `BatchNorm1d` after a ReLU | `BatchNorm can only be folded into the Dense/Conv layer right before it (it follows ReLU: put it before the activation)` |
+| An additive attention bias that is not a mask (alibi, relative positions) | `an additive attention mask must hold 0 (kept) or a large negative number (excluded), not other biases` |
+| Keras `Dense(activation="softplus")` (also `selu`) | `Keras layer 'dense': activation 'softplus' is not supported (use 'relu', 'softmax', 'linear' or one of elu, exponential, ...)` |
+| Keras `GlobalAveragePooling2D` | `Keras layer 'global_average_pooling2d' (GlobalAveragePooling2D) is not supported` |
+| JAX `jnp.sort`, `lax.reduce_max` on the activation | `JAX primitive 'reduce_max' is not supported on the activation (supported: x @ W, + b, jax.nn.relu / max(x, 0) and other elementwise functions (tanh, sigmoid, gelu, ...), argmax, ...)` |
 | scikit-learn `MLPClassifier(activation="tanh")` | `MLPClassifier: activation 'tanh' is not supported (use 'relu' or 'identity')` |
 
-Also refused: a softmax or sigmoid on the output (drop it: the argmax of the logits is the same class), dilated and
-grouped convolutions, depthwise convolutions, padded pooling, several inputs or outputs, TFLite `ADD`, `RELU6` and `TANH`,
-ONNX `Softmax`, `QLinearConv` and residual `Add`. Trees: multi-output trees, `HistGradientBoosting`, AdaBoost, bagging,
+Also refused: dilated and grouped convolutions, depthwise convolutions, padded pooling, several inputs or outputs,
+TFLite `SUB`, ONNX `QLinearConv` and `Softplus`, `Sub` of two activations. Trees: multi-output trees, `HistGradientBoosting`, AdaBoost, bagging,
 categorical splits, linear trees and XGBoost `dart` / `gblinear` raise `UnsupportedModel` (a subclass of
 `UnsupportedLayer`).
 
-**BatchNorm is not folded automatically.** Fold it into the layer before it, before the import. For PyTorch, this works
-and the imported graph reproduces the original to 7e-8:
+**Softmax, LayerNorm, RMSNorm and BatchNorm** (docs/ML.md has the arithmetic). A `Softmax` that is the last layer (optionally
+followed by `Argmax`) makes the module return uint8 probabilities (scale 1/255) and the class, which is the argmax of the int8 values going
+into the softmax, so it always equals the argmax of the logits; in the middle of a model (attention scores, any axis) its uint8 probabilities feed the next layer. `LayerNorm` / `RMSNorm` work on every row of the last axis with their learned scale and bias quantized like weights. `BatchNorm` (inference mode) is folded into the
+Dense/Conv layer right before it at import and costs no hardware; put it before the activation (`Linear -> BatchNorm -> ReLU`),
+after a ReLU or pooling layer it is refused. All four work in PyTorch, Keras and ONNX; Softmax also in TFLite and JAX
+(`jax.nn.softmax`). The torch, Keras and ONNX importers reproduce the framework's float output to 3e-6 and the int8 models agree with it
+on 0.98 to 1.00 of the inputs (`tests/test_ml_norm.py`):
 
 ```python
-import numpy as np
-import torch
-from torch.nn.utils.fusion import fuse_linear_bn_eval
-
-import siliconize.ml as ml
-
-nn = torch.nn
-torch.manual_seed(0)
-x = np.random.default_rng(0).normal(size=(200, 4))
-model = nn.Sequential(nn.Linear(4, 8), nn.BatchNorm1d(8), nn.ReLU(), nn.Linear(8, 3))
-model(torch.tensor(x, dtype=torch.float32))                     # give BatchNorm some statistics (training mode)
-model.eval()
-
-# Fold the BatchNorm into the Linear layer before it, then import.
-folded = nn.Sequential(fuse_linear_bn_eval(model[0], model[1]), nn.ReLU(), model[3]).eval()
-qm = ml.from_torch(folded, x)
-with torch.no_grad():
-    ref = model(torch.tensor(x, dtype=torch.float32)).double().numpy()
-print("importer check, max |logit difference| =", float(np.max(np.abs(qm.float_graph.forward(x) - ref))))
+model = nn.Sequential(nn.Linear(4, 8), nn.BatchNorm1d(8), nn.LayerNorm(8), nn.ReLU(), nn.Linear(8, 3), nn.Softmax(dim=-1)).eval()
+qm = ml.from_torch(model, x)           # BatchNorm folded; LayerNorm and Softmax become integer helpers
+qm.write("net_fpga.py", "net")         # outputs: 3 uint8 probabilities, then the class
 ```
-
-```text
-importer check, max |logit difference| = 6.984500799944726e-08
-```
-
-For a convolution use `torch.nn.utils.fusion.fuse_conv_bn_eval` (the same idea; not run in this guide).
 
 ---
 
@@ -742,6 +809,17 @@ quantization (zero point 0), the scheme of TFLite `int8` and of most FPGA infere
 "Multiply and shift" is how a hardware multiplier does `acc × (a real number less than 1)` without a divider: multiply
 by the integer `M0`, add half, and shift right by `n`. Rounding is round-half-up, also for negative values, and the
 hardware implements Python's `>>` exactly, so the Python model and the FPGA agree on negative numbers too.
+
+### 4-bit weights
+
+`weight_bits=4` on any import function (`ml.from_onnx(model, calib_x, weight_bits=4)`, and the same for the other front
+ends) quantizes Dense and Conv weights to signed int4 in [-7, 7], per output channel, with the clipping point chosen to
+minimize the weight rounding error. Activations stay int8 and the accumulator exact, so only the weights shrink: the
+products are 4 x 8 bits and the weight tables and multipliers get smaller. The default is 8 and its output is unchanged;
+int4 is never chosen for you, because it costs accuracy that depends on the model (docs/ML.md has the figures: the digits
+CNN goes from 0.933 to 0.900, Iris from 0.967 to 0.900 on the held-out sets). The example scripts' report then adds a table
+of float / int8 / int4 accuracy and agreement. A QDQ ONNX file whose weights are stored as int4 is read as float weights,
+like any QDQ model, and quantized again with the `weight_bits` you give.
 
 ### Calibration data
 
@@ -1084,11 +1162,8 @@ likelihood:
 
 **I get `UnsupportedLayer`.**
 The message names the layer or operation (section 3). Replace it with a supported one and retrain or fine-tune: use ReLU
-instead of tanh, sigmoid or GELU; fold BatchNorm into the previous layer; remove a softmax at the end (the argmax is the
-same); remove skip connections. For a residual or attention model there is currently no supported form.
-
-**`UnsupportedLayer: ... is used after a later layer was applied`.**
-The graph branches. Only straight chains are supported.
+instead of tanh, sigmoid or GELU; put BatchNorm right after the Dense/Conv it normalizes (before the activation). Residual connections, attention pieces (MatMul of two activations, Transpose, Concat, Slice) and embeddings are
+supported (section 3); Softmax and LayerNorm of every row of a sequence are supported too.
 
 **The import works but the output file is wrong or the shapes do not match.**
 For image models, check `input_shape` (channels first for PyTorch and ONNX, channels-last for TFLite) and that

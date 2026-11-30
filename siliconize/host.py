@@ -549,6 +549,63 @@ class Board:
                             f"last chunk")
         return outputs
 
+    # -- external memory -----------------------------------------------------------
+    def load_memory(self, image: bytes):
+        """Write the weight image of a design whose weights live in the board's external memory and check it.
+
+        One LOAD frame (an ordinary link frame, CRC and tag as every frame; the stream element's bit layout plus the layout's
+        ``load_bit``) per byte, in chunks of `window` frames each ended by a PING, then a COMMIT frame; the board then reads the
+        image back and compares its CRC-16 with the one compiled into the design, which IDENTIFY reports (status bit 3 verified,
+        bit 4 mismatch).  A link fault restarts the load from the first byte (the COMMIT frame that opens every attempt ends
+        a load that was left half done).  The board's CRC error counter must stay put: a dropped frame is a missing byte."""
+        m = self.lay.get("memory")
+        if m is None:
+            raise TypeError(f"{self.lay.get('top')} has no external memory")
+        if len(image) % 16 or len(image) < m["bytes"]:
+            raise ValueError(f"the weight image must be {m['bytes']} bytes padded to a multiple of 16, got {len(image)}")
+        if protocol.crc16(bytes(image)) != m["crc16"]:
+            raise ValueError("the weight image is not the one this design was compiled for (CRC-16 differs)")
+        self._with_retries(lambda: self._load_once(bytes(image)), lambda: 0)
+
+    MEM_OK, MEM_BAD = 1 << 3, 1 << 4        # status bits of the identity record
+
+    def _load_once(self, image: bytes):
+        lay, m = self.lay, self.lay["memory"]
+        nin = lay["in_bytes"]
+        load, commit = 1 << m["load_bit"], 1 << (m["commit_bit"])
+        before = self.identify()["crc_errors"]        # a barrier, too
+        frames = [protocol.frame(0x80, (load | commit).to_bytes(nin, "little"))]      # ends a load left half done
+        frames += [protocol.frame(0x80 | (i % protocol.MAX_TAGS), (load | b).to_bytes(nin, "little"))
+                   for i, b in enumerate(image)]
+        frames.append(protocol.frame(0x80, (load | commit).to_bytes(nin, "little")))
+        window = max(1, self.window)
+        for i in range(0, len(frames), window):
+            self.ser.write(b"".join(frames[i:i + window]) + bytes([protocol.CMD_PING]))
+            self._await_pong()
+        ident = self.identify()                       # answered once the read-back check is done
+        if ident["crc_errors"] != before:
+            raise LinkCrcError(f"the board dropped {ident['crc_errors'] - before} frame(s) of the weight image for a bad "
+                               "CRC: the load is repeated")
+        if ident["status"] & self.MEM_BAD or not ident["status"] & self.MEM_OK:
+            raise LinkError("the board's external memory does not hold the weight image: the read-back CRC differs "
+                            f"(identity status {ident['status']:#04x}; is the SDRAM wired and initialised?)")
+
+    def _await_pong(self):
+        """Wait for the answer to one PING (a barrier: the frames before it were consumed), skipping stale ones."""
+        budget = max(self._silence_budget(), 1.0)
+        deadline = time.monotonic() + budget * 5
+        while True:
+            data = self.ser.read(1)
+            if data == bytes([protocol.CMD_PING]):
+                if self._stray_pongs:
+                    self._stray_pongs -= 1
+                    continue
+                return
+            if data:
+                raise LinkError(f"unexpected byte {data[0]:#04x} while loading the weight image")
+            if time.monotonic() > deadline:
+                raise LinkTimeout("the board did not answer a PING while loading the weight image")
+
     def _call_many_v1(self, arg_list) -> list[tuple[int, ...]]:
         """Protocol 1 (raw frames, older bitstreams): flush with an extra call of the design."""
         lay = self.lay
@@ -662,7 +719,7 @@ def _is_port_error(exc: BaseException) -> bool:
 
 
 def open_board(port: str, lay: dict, graph=None, verilog: str | None = None, timeout: float = 1.0,
-               window: int | None = None, verify: bool = True) -> Board:
+               window: int | None = None, verify: bool = True, board=None) -> Board:
     """A Board on a serial port, or on a Verilator-simulated board when port == "sim".
 
     The simulated board is built from `graph` (and `verilog`, default: the generated design)
@@ -674,7 +731,7 @@ def open_board(port: str, lay: dict, graph=None, verilog: str | None = None, tim
         if graph is None:
             raise ValueError("port 'sim' needs the compiled graph")
         transport = board_sim.SimulatedBoard(graph, verilog=verilog, fifo_depth=lay.get("fifo_depth"),
-                                            board=lay["board"])
+                                            board=board or lay["board"])
         return Board(None, lay, transport=transport, window=window, verify=verify)
     return Board(port, lay, timeout=timeout, window=window, verify=verify)
 

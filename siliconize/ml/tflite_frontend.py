@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Hussain Khan and contributors
-"""TensorFlow Lite -> ModelGraph, by reading the ``.tflite`` flatbuffer of a straight chain of layers.
+"""TensorFlow Lite -> ModelGraph, by reading the ``.tflite`` flatbuffer of layers (a tensor may be used several times).
 
-Supported operators: ``FULLY_CONNECTED``, ``CONV_2D`` (``VALID``, or ``SAME`` with stride 1 and an odd kernel; no
-dilation), ``MAX_POOL_2D`` / ``AVERAGE_POOL_2D`` (``VALID``), ``RELU``, ``RESHAPE`` (to ``(batch, features)``, or a
-leading one to an image), a last ``ARG_MAX``, and the fused activations ``NONE`` / ``RELU`` of the layers. A
+Supported operators: ``FULLY_CONNECTED`` (on a rank 3 tensor with ``keep_num_dims``: applied to every row),
+``CONV_2D`` (``VALID``, or ``SAME`` with stride 1 and an odd kernel; no dilation), ``MAX_POOL_2D`` /
+``AVERAGE_POOL_2D`` (``VALID``), ``RELU``, the lookup-table nonlinearities ``LOGISTIC``, ``TANH``, ``GELU``, ``HARD_SWISH``, ``LEAKY_RELU``, ``ELU``,
+``EXP``, ``RELU6`` and ``RELU_N1_TO_1`` (:class:`Activation`), a last ``SOFTMAX`` (beta 1), ``ADD`` / ``MUL`` (of two activations, or of an activation and a constant),
+``BATCH_MATMUL`` (of two activations, or by a constant), ``TRANSPOSE``, ``CONCATENATION``, ``SPLIT`` / ``SPLIT_V`` /
+``STRIDED_SLICE`` / ``SLICE`` (the batch axis stays whole), ``GATHER`` (a constant embedding table indexed by the
+integer model input), ``RESHAPE`` (to ``(batch, features)``, a leading one to an image, any other keeping a batch
+axis of 1 first), a last ``ARG_MAX``, and the fused activations ``NONE`` / ``RELU`` of the layers. A
 ``QUANTIZE`` / ``DEQUANTIZE`` on an activation is dropped; on a stored weight it is folded. The shape arithmetic
 the converter emits around a ``Flatten`` (``SHAPE``, ``STRIDED_SLICE``, ``PACK``) is skipped. Anything else
-(``SOFTMAX``, ``TANH``, ``DEPTHWISE_CONV_2D``, ``ADD`` ...) raises :class:`UnsupportedLayer` naming the operator.
+(``SOFTMAX``, ``TANH``, ``DEPTHWISE_CONV_2D``, ``SUB`` ...) raises :class:`UnsupportedLayer` naming the operator.
 
 An int8 / uint8 / int16 model keeps its weights as integers with a scale and zero point (per tensor or per
 channel). They are dequantized to float, and the activation scales are ignored: siliconize.ml quantizes the float
@@ -27,10 +32,11 @@ import os
 
 import numpy as np
 
-from .graph import Argmax, AvgPool, Conv2D, Dense, Identity, MaxPool, ModelGraph, ReLU, UnsupportedLayer
+from .graph import (Activation, Add, Argmax, AvgPool, Concat, Conv2D, Dense, Gather, Identity, MatMul, MaxPool, ModelGraph,
+                    Mul, ReLU, Reshape, Slice, Softmax, Transpose, UnsupportedLayer)
 from .keras_frontend import ChannelsLast, symmetric_padding
 
-_SHAPE_OPS = {"SHAPE", "STRIDED_SLICE", "PACK"}            # converter-generated shape arithmetic around a Flatten
+_SHAPE_OPS = {"SHAPE", "STRIDED_SLICE", "PACK"}            # converter-generated shape arithmetic (on no activation)
 _FUSED = {0: "NONE", 1: "RELU", 2: "RELU_N1_TO_1", 3: "RELU6", 4: "TANH", 5: "SIGN_BIT"}
 _PADDING = {0: "same", 1: "valid"}
 _NUMPY = {"FLOAT32": np.float32, "FLOAT16": np.float16, "FLOAT64": np.float64, "INT32": np.int32, "INT64": np.int64,
@@ -84,13 +90,25 @@ class _Model:
         return (value - zero) * scale
 
 
+_TABLES = {                          # operator or fused activation -> Activation (from the operator's options)
+    "LOGISTIC": lambda o: Activation("sigmoid"), "TANH": lambda o: Activation("tanh"),
+    "GELU": lambda o: Activation("gelu_tanh" if o.approximate else "gelu"),
+    "HARD_SWISH": lambda o: Activation("hardswish", 1 / 6, 0.5),
+    "LEAKY_RELU": lambda o: Activation("leaky_relu", o.alpha), "ELU": lambda o: Activation("elu", 1.0),
+    "EXP": lambda o: Activation("exp"), "RELU6": lambda o: Activation("clip", 0.0, 6.0),
+    "RELU_N1_TO_1": lambda o: Activation("clip", -1.0, 1.0),
+}
+
+
 def _activation(op_name, fused):
     name = _FUSED.get(fused, str(fused))
     if name == "NONE":
         return []
     if name == "RELU":
         return [ReLU()]
-    raise UnsupportedLayer(f"TFLite {op_name}: fused activation {name} is not supported (use RELU or none)")
+    if name in _TABLES:
+        return [_TABLES[name](None)]
+    raise UnsupportedLayer(f"TFLite {op_name}: fused activation {name} is not supported")
 
 
 def graph_from_tflite(model, input_shape=None) -> ModelGraph:
@@ -113,39 +131,138 @@ def graph_from_tflite(model, input_shape=None) -> ModelGraph:
         raise UnsupportedLayer(f"input shape {dims} is not supported: give input_shape=(height, width, 1) or (features,)")
     track = ChannelsLast(dims)
     layers: list = []
-    version = {x_in: 0}                       # activation tensor -> number of layers applied when it was produced
+    version = {x_in: 0}                       # activation tensor -> its tensor number in the graph (0 = the input)
     folded: dict = {}                         # DEQUANTIZE of a stored weight
 
     def const(i):
         return folded[i] if i in folded else m.constant(i)
 
+    def push(layer, *tensors):
+        """Append a layer reading the activations ``tensors``."""
+        srcs = tuple(version[t] for t in tensors)
+        layer.src = None if srcs == (len(layers),) else srcs
+        layers.append(layer)
+
+    def batch_axis(name, axis, tensor):
+        """An axis of a TFLite tensor (batch first) as an axis of the graph tensor (which has no batch axis)."""
+        rank = len(g.tensors[tensor].shape)
+        axis %= rank
+        if axis == 0:
+            raise UnsupportedLayer(f"TFLite {name}: the batch axis (the first) cannot be changed")
+        return axis - 1
+
     for op in g.operators:
         name = m.op_name(op)
         ins, outs = [int(i) for i in op.inputs], [int(o) for o in op.outputs]
-        if name in _SHAPE_OPS:
-            continue
         acts = [i for i in ins if i in version]
+        if name == "SHAPE" or name in _SHAPE_OPS and not acts:
+            continue
+
         if not acts:                          # constants only: a stored weight's dequantization
             if name != "DEQUANTIZE" or const(ins[0]) is None:
                 raise UnsupportedLayer(f"TFLite operator {name} on constants is not supported")
             folded[outs[0]] = const(ins[0])
             continue
-        if any(version[i] != len(layers) for i in acts):
-            raise UnsupportedLayer("a tensor is used after a later layer was applied: only straight chains of "
-                                   "layers (no branches or skip connections) are supported")
         out, opts = outs[0], op.builtinOptions
         if name in ("QUANTIZE", "DEQUANTIZE"):
-            pass                              # activations: fake quantization is dropped (see the docstring)
-        elif name == "FULLY_CONNECTED":
+            version[out] = version[acts[0]]   # activations: fake quantization is dropped (see the docstring)
+            continue
+        if name == "FULLY_CONNECTED":
             w = const(ins[1]) if len(ins) > 1 else None
             if w is None or w.ndim != 2:
                 raise UnsupportedLayer("FULLY_CONNECTED: the weight must be a constant (out, in) matrix")
-            if opts.weightsFormat != 0 or opts.keepNumDims:
-                raise UnsupportedLayer("FULLY_CONNECTED: only the default weights format, without keep_num_dims, "
-                                       "is supported")
+            rows = track.image is None and len(g.tensors[ins[0]].shape) > 2
+            if opts.weightsFormat != 0 or (opts.keepNumDims != rows):
+                raise UnsupportedLayer("FULLY_CONNECTED: only the default weights format is supported, with "
+                                       "keep_num_dims on a tensor of rank above 2 (and without it below)")
             track.flatten()                   # a feature map is flattened implicitly
-            layers.append(Dense(track.dense(w), const(ins[2]) if len(ins) > 2 else None))
+            push(Dense(track.dense(w), const(ins[2]) if len(ins) > 2 else None), ins[0])
             layers += _activation(name, opts.fusedActivationFunction)
+        elif name in ("ADD", "MUL"):
+            c = [const(i) for i in ins if i not in version]
+            if len(acts) == 2:
+                push(Add() if name == "ADD" else Mul(), *acts)
+            elif len(acts) == 1 and len(c) == 1 and c[0] is not None:
+                c = np.asarray(c[0], dtype=np.float64)
+                c = c[0] if c.ndim > 1 and c.shape[0] == 1 else c                      # drop the batch axis
+                push(Add(c) if name == "ADD" else Mul(c), acts[0])
+            else:
+                raise UnsupportedLayer(f"TFLite {name}: supported are activation {name} activation and activation "
+                                       f"{name} constant")
+            layers += _activation(name, opts.fusedActivationFunction)
+        elif name == "BATCH_MATMUL":
+            sources = [i for i in ins if i in version]
+            if len(sources) == 2:
+                if opts.adjX:
+                    raise UnsupportedLayer("BATCH_MATMUL: only a transposed right operand (adj_y) is supported")
+                if opts.adjY:                 # (.., N, K): transpose its last two axes first
+                    perm = list(range(len(g.tensors[sources[1]].shape) - 1))
+                    perm[-2:] = perm[-1], perm[-2]
+                    push(Transpose(perm), sources[1])
+                    layers.append(MatMul())
+                    layers[-1].src = (version[sources[0]], len(layers) - 1)
+                else:
+                    push(MatMul(), *sources)
+            else:
+                w = const(ins[1]) if len(ins) > 1 else None
+                if w is None or opts.adjX or w.ndim not in (2, 3) or (w.ndim == 3 and w.shape[0] != 1):
+                    raise UnsupportedLayer("BATCH_MATMUL: expected activation @ activation, or activation @ a constant "
+                                           "matrix")
+                w = w[0] if w.ndim == 3 else w
+                push(Dense(w if opts.adjY else w.T, None), ins[0])
+        elif name == "TRANSPOSE":
+            perm = const(ins[1]) if len(ins) > 1 else None
+            if perm is None or int(perm[0]) != 0:
+                raise UnsupportedLayer("TRANSPOSE: the batch axis (the first) cannot be moved")
+            push(Transpose([int(q) - 1 for q in perm[1:]]), ins[0])
+        elif name == "CONCATENATION":
+            if len(acts) != len(ins):
+                raise UnsupportedLayer("CONCATENATION: every input must be an activation")
+            push(Concat(batch_axis(name, int(opts.axis), out)), *acts)
+            layers += _activation(name, opts.fusedActivationFunction)
+        elif name in ("SPLIT", "SPLIT_V", "SLICE", "STRIDED_SLICE"):
+            x = acts[0]
+            shape = [int(d) for d in g.tensors[x].shape]
+            cuts = []                          # (axis, start, stop) per output
+            if name in ("SPLIT", "SPLIT_V"):
+                axis = const(ins[0] if name == "SPLIT" else ins[2])
+                sizes = [int(g.tensors[o].shape[int(axis) % len(shape)]) for o in outs]
+                start = 0
+                for o, size in zip(outs, sizes):
+                    cuts.append((o, int(axis), start, start + size))
+                    start += size
+            else:
+                begin, end = const(ins[1]), const(ins[2])
+                if name == "SLICE":
+                    end = np.where(end < 0, shape, begin + end)
+                    strides, bmask, emask = np.ones(len(shape)), 0, 0
+                else:
+                    strides = const(ins[3])
+                    bmask, emask = int(opts.beginMask), int(opts.endMask)
+                    if opts.ellipsisMask or opts.newAxisMask or opts.shrinkAxisMask or np.any(strides != 1):
+                        raise UnsupportedLayer("STRIDED_SLICE: only plain x[a:b] slices (step 1) are supported")
+                for a_, (b_, e_, n_) in enumerate(zip(begin, end, shape)):
+                    b_, e_ = (0 if bmask >> a_ & 1 else int(b_)), (n_ if emask >> a_ & 1 else int(e_))
+                    b_, e_ = (b_ + n_ if b_ < 0 else b_), (min(e_ + n_ if e_ < 0 else e_, n_))
+                    if (b_, e_) != (0, n_):
+                        cuts.append((outs[0], a_, b_, e_))
+            tensor, count = x, 0
+            for o, axis, lo, hi in cuts:
+                push(Slice(batch_axis(name, axis, x), lo, hi), tensor)
+                if name in ("SPLIT", "SPLIT_V"):
+                    version[o] = len(layers)
+                else:                          # several cut axes: one Slice after the other
+                    version[outs[0]] = len(layers)
+                    tensor = outs[0]
+            if not cuts:                       # the whole tensor
+                version[out] = version[x]
+            continue
+        elif name == "GATHER":
+            table = const(ins[0])
+            if table is None or table.ndim != 2 or len(acts) != 1 or opts.axis != 0 or opts.batchDims != 0:
+                raise UnsupportedLayer("GATHER: only a constant 2-D table indexed by the integer model input (a token "
+                                       "embedding) is supported")
+            push(Gather(table), acts[0])
         elif name == "CONV_2D":
             w = const(ins[1]) if len(ins) > 1 else None          # (out, kh, kw, in)
             if w is None or w.ndim != 4:
@@ -155,7 +272,7 @@ def graph_from_tflite(model, input_shape=None) -> ModelGraph:
                 raise UnsupportedLayer("CONV_2D: dilation is not supported")
             strides = (int(opts.strideH), int(opts.strideW))
             pad = symmetric_padding("TFLite CONV_2D", _PADDING[opts.padding], w.shape[1:3], strides)
-            layers.append(Conv2D(w.transpose(0, 3, 1, 2), const(ins[2]) if len(ins) > 2 else None, strides, pad))
+            push(Conv2D(w.transpose(0, 3, 1, 2), const(ins[2]) if len(ins) > 2 else None, strides, pad), ins[0])
             track.feature(layers[-1])
             layers += _activation(name, opts.fusedActivationFunction)
         elif name in ("MAX_POOL_2D", "AVERAGE_POOL_2D"):
@@ -163,31 +280,42 @@ def graph_from_tflite(model, input_shape=None) -> ModelGraph:
             if _PADDING[opts.padding] != "valid":
                 raise UnsupportedLayer(f"TFLite {name}: only VALID pooling is supported")
             size, strides = (int(opts.filterHeight), int(opts.filterWidth)), (int(opts.strideH), int(opts.strideW))
-            layers.append((MaxPool if name == "MAX_POOL_2D" else AvgPool)(size, strides))
+            push((MaxPool if name == "MAX_POOL_2D" else AvgPool)(size, strides), ins[0])
             track.feature(layers[-1])
             layers += _activation(name, opts.fusedActivationFunction)
         elif name == "RELU":
-            layers.append(ReLU())
+            push(ReLU(), ins[0])
+        elif name in _TABLES:
+            push(_TABLES[name](opts), ins[0])
+        elif name == "SOFTMAX":
+            if opts.beta != 1.0:
+                raise UnsupportedLayer(f"SOFTMAX: only beta = 1 is supported (beta = {opts.beta})")
+            push(Softmax(), ins[0])
         elif name == "RESHAPE":
             shape = [int(d) for d in g.tensors[out].shape]
             if len(shape) == 2:
                 track.flatten()
-                layers.append(Identity())
+                push(Identity(flatten=True), ins[0])
             elif not layers and track.image is None and len(shape) in (3, 4) and shape[-1] == 1 \
                     and int(np.prod(shape[1:])) == track.n_in:
                 track = ChannelsLast(shape[1:])      # a leading reshape of the flat input to an image
+                push(Identity(), ins[0])
+            elif len(shape) > 2 and shape[0] == 1:
+                push(Reshape(shape[1:]), ins[0])
             else:
-                raise UnsupportedLayer(f"RESHAPE to {shape}: only a reshape to (batch, features), or of the input "
-                                       "to an image with one channel, is supported")
+                raise UnsupportedLayer(f"RESHAPE to {shape}: only a reshape to (batch, features), of the input to an "
+                                       "image with one channel, or to a shape with a batch axis of 1 first, is supported")
         elif name == "ARG_MAX":
             axis = const(ins[1]) if len(ins) > 1 else None
             if axis is None or int(axis) not in (-1, 1):
                 raise UnsupportedLayer("ARG_MAX: only over the class axis")
-            layers.append(Argmax())
+            push(Argmax(), ins[0])
         else:
             raise UnsupportedLayer(f"TFLite operator {name} is not supported (supported: FULLY_CONNECTED, CONV_2D, "
-                                   "MAX_POOL_2D, AVERAGE_POOL_2D, RELU, RESHAPE, ARG_MAX; QUANTIZE/DEQUANTIZE "
-                                   "pairs are folded)")
+                                   "MAX_POOL_2D, AVERAGE_POOL_2D, RELU, LOGISTIC, TANH, GELU, HARD_SWISH, LEAKY_RELU, ELU, EXP, RELU6, "
+                                   "RELU_N1_TO_1, SOFTMAX, ADD, MUL, BATCH_MATMUL, TRANSPOSE, "
+                                   "CONCATENATION, SPLIT, SLICE, STRIDED_SLICE, GATHER, RESHAPE, ARG_MAX; "
+                                   "QUANTIZE/DEQUANTIZE pairs are folded)")
         version[out] = len(layers)
     if int(g.outputs[0]) not in version or version[int(g.outputs[0])] != len(layers):
         raise UnsupportedLayer("the model must return exactly one tensor computed from its input")

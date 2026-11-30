@@ -21,15 +21,18 @@ from __future__ import annotations
 
 import numpy as np
 
-from .graph import (Argmax, AvgPool, Conv1D, Conv2D, Dense, Flatten, Identity, Layer, MaxPool, ModelGraph, ReLU,
-                    UnsupportedLayer)
-from .quantize import QDense, QReLU, QuantizedModel, quantize, quantize_multiplier, requantize
+from .graph import (ACTIVATION_OPS, GRU, LSTM, Activation, Add, Argmax, AvgPool, Concat, Conv1D, Conv2D, ConvTranspose1D,
+                    ConvTranspose2D, Dense, Flatten, Gather, Identity, Layer, LayerNorm, MatMul, MaxPool, ModelGraph, Mul,
+                    ReLU, Reshape, RMSNorm, Slice, Softmax, Transpose, UnsupportedLayer, Upsample, ZeroStuff)
+from .quantize import QDense, QGather, QLut, QRecurrent, QReLU, QuantizedModel, quantize, quantize_multiplier, requantize
 from .report import agreement_report, evaluate
 from .trees import QuantizedTrees, TreeEnsemble, UnsupportedModel, from_trees
 
 __all__ = [
-    "Argmax", "AvgPool", "Conv1D", "Conv2D", "Dense", "Flatten", "Identity", "Layer", "MaxPool", "ModelGraph",
-    "ReLU", "UnsupportedLayer", "QDense", "QReLU", "QuantizedModel", "quantize", "quantize_multiplier",
+    "ACTIVATION_OPS", "Activation", "Add", "Argmax", "AvgPool", "Concat", "Conv1D", "Conv2D", "Dense", "Flatten", "Gather",
+    "Identity", "Layer", "LayerNorm", "MatMul", "MaxPool", "ModelGraph", "Mul", "ReLU", "Reshape", "RMSNorm", "Slice",
+    "Softmax", "Transpose", "UnsupportedLayer", "QDense", "QLut", "QReLU", "QuantizedModel", "quantize", "quantize_multiplier",
+    "GRU", "LSTM", "Upsample", "ZeroStuff", "ConvTranspose1D", "ConvTranspose2D", "QGather", "QRecurrent",
     "requantize", "from_graph", "from_torch", "from_keras", "from_jax", "from_onnx", "from_sklearn", "from_tflite",
     "evaluate",
     "agreement_report", "from_trees", "QuantizedTrees", "TreeEnsemble", "UnsupportedModel",
@@ -37,15 +40,19 @@ __all__ = [
 
 
 def from_graph(graph: ModelGraph, calib_x, normalize=None, multiplier_bits: int = 15,
-               per_channel: bool = True) -> QuantizedModel:
-    """Quantize an already-built :class:`ModelGraph` with calibration inputs ``calib_x``."""
+               per_channel: bool = True, weight_bits: int = 8) -> QuantizedModel:
+    """Quantize an already-built :class:`ModelGraph` with calibration inputs ``calib_x``.
+
+    ``weight_bits=4`` stores Dense/Conv weights as signed int4 (activations stay int8); every ``from_*`` takes it.
+    """
     if normalize is not None:
         graph = graph.fold_input_normalization(*normalize)
-    return quantize(graph, calib_x, multiplier_bits=multiplier_bits, per_channel=per_channel)
+    return quantize(graph, calib_x, multiplier_bits=multiplier_bits, per_channel=per_channel, weight_bits=weight_bits)
 
 
 def _example(calib_x, normalize):
-    x = np.atleast_2d(np.asarray(calib_x, dtype=np.float64))[:1]
+    x = np.atleast_2d(np.asarray(calib_x))[:1]
+    x = x if x.dtype.kind in "iu" else x.astype(np.float64)       # integer token ids stay integers
     if normalize is not None:
         x = (x - np.asarray(normalize[0])) / np.asarray(normalize[1])
     return x
@@ -68,14 +75,14 @@ def from_torch(model, calib_x, normalize=None, input_shape=None, weights=None, *
 
 
 def from_keras(model, calib_x, normalize=None, **kwargs) -> QuantizedModel:
-    """Trained ``keras.Sequential`` (Dense, Conv, pooling, ReLU) or the path of its ``.keras`` / ``.h5`` file."""
+    """Trained ``keras.Sequential`` or functional ``keras.Model`` (Dense, Conv, pooling, ReLU, Add, Concatenate, Embedding, ...) or the path of its ``.keras`` / ``.h5`` file."""
     from .keras_frontend import graph_from_keras
 
     return from_graph(graph_from_keras(model), calib_x, normalize, **kwargs)
 
 
 def from_jax(fn, params, calib_x, normalize=None, example_x=None, **kwargs) -> QuantizedModel:
-    """Pure function ``fn(params, x)`` built from ``@``, ``+`` and ``jax.nn.relu`` -> :class:`QuantizedModel`.
+    """Pure function ``fn(params, x)`` built from ``@``, ``+``, ``*`` and ``jax.nn.relu`` -> :class:`QuantizedModel`.
 
     ``fn`` is traced on ``example_x`` (only its shape matters), by default a batch of one row
     of ``calib_x``; pass a single vector of shape ``(in,)`` when ``fn`` is written for one
@@ -88,7 +95,7 @@ def from_jax(fn, params, calib_x, normalize=None, example_x=None, **kwargs) -> Q
 
 
 def from_onnx(model, calib_x, normalize=None, input_shape=None, **kwargs) -> QuantizedModel:
-    """``onnx.ModelProto`` or ``.onnx`` path (Gemm/MatMul, Conv, pooling, ReLU, ArgMax; QDQ graphs too)."""
+    """``onnx.ModelProto`` or ``.onnx`` path (Gemm/MatMul, Add/Mul, Conv, pooling, ReLU, Transpose, Concat, Gather, ArgMax; QDQ graphs too)."""
     from .onnx_frontend import graph_from_onnx
 
     return from_graph(graph_from_onnx(model, input_shape), calib_x, normalize, **kwargs)
