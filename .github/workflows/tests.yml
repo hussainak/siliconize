@@ -60,7 +60,7 @@ jobs:
       - name: Install Icarus Verilog
         run: sudo apt-get update && sudo apt-get install -y iverilog
       - name: Install siliconize with the test tools
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,place]"
       - name: Test (fast tier)
         run: pytest -m "not slow"
 
@@ -84,6 +84,6 @@ jobs:
       - name: Install Icarus Verilog
         run: sudo apt-get update && sudo apt-get install -y iverilog
       - name: Install siliconize with the test tools
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,place]"
       - name: Test (shard ${{ matrix.group }} of 6)
         run: pytest --splits 6 --group ${{ matrix.group }} --durations-path tests/data/.test_durations

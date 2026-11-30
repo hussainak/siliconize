@@ -717,7 +717,7 @@ class Server:
             out = {**out, "timing": self.build_timing(d, board) or out.get("timing")}
         return {"inputHash": d.hash, "tool": self.tool_info("yosys", *([f"nextpnr-{target.family}"] if target else [])), **out}
 
-    def board_for(self, d: Design, p: dict):
+    def board_for(self, d: Design, p: dict, kinds=("dataflow",)):
         name = p.get("board") or d.options.get("board")
         if not name:
             raise ServiceError("invalidParams", "this method needs a board: pass `board` or compile with options.board")
@@ -725,7 +725,7 @@ class Server:
             raise ServiceError("invalidParams", f"unknown board {name!r}")
         if d.options.get("board") != name:      # the board's clock decides the generated Verilog
             raise ServiceError("invalidParams", f"compile the design with options.board = {name!r} first")
-        if d.c.kind != "dataflow":
+        if d.c.kind not in kinds:
             raise ServiceError("invalidParams", f"{d.c.kind} designs are not supported by this method yet")
         return boards.get(name)
 
@@ -739,6 +739,17 @@ class Server:
                 gen = self.write_files(d, out, 1000, 1)
                 _, files = steps.write_board(board.name, out, d.c.graph, gen.design, gen.inputs, gen.expected, False)
                 listing.write_text(json.dumps(files))
+        return out, json.loads(listing.read_text())
+
+    def pins_board_files(self, d: Design, board):
+        """(directory, build flows) of the pin-level wrapper of a cycle-level design (written once)."""
+        out = d.dir / f"board_{board.name}"
+        listing = out / "flows.json"
+        with _PY_LOCK:
+            if not listing.exists():
+                gen = self.write_files(d, out, 1000, 1)
+                _, files, _ = steps.write_cycle_board(d.c, out, gen.design, None)
+                listing.write_text(json.dumps({"flows": files["flows"]}))
         return out, json.loads(listing.read_text())
 
     def m_fit(self, req, p):
@@ -877,6 +888,8 @@ class Server:
                 "log": "" if r.ok else r.output[-3000:]}
 
     def verify_board(self, req, d, p, work, gen, vectors, seed):
+        if d.c.kind == "cycle":
+            return {"state": "notRun", "detail": "not run: a design on pins has no vectors to exchange; its pins are the result"}
         if not p.get("port"):
             return {"state": "notRun", "detail": "not run: no port given (the extension asks before using a serial port)"}
         try:
@@ -905,12 +918,7 @@ class Server:
         port = p.get("port")
         if not port or not isinstance(port, str):
             raise ServiceError("invalidParams", "this method needs `port` (a serial port, or 'sim' for the simulated board)")
-        with self.pending_lock:
-            if port in self.busy_ports and port != "sim":
-                raise ServiceError("boardBusy", f"port {port} is in use by another request")
-            if port != "sim":
-                self.busy_ports.add(port)
-        try:
+        with self.port_claim(port):
             out, files = self.board_files(d, board)
             lay = json.loads((out / files["layout"]).read_text())
             req.check()
@@ -929,6 +937,17 @@ class Server:
                 stats = getattr(exc, "link_stats", None)
                 raise ServiceError("boardError", " ".join(str(exc).split()),
                                    {"link": self.link(stats) if stats else None, "exception": type(exc).__name__}) from None
+
+    @contextlib.contextmanager
+    def port_claim(self, port: str):
+        """One request at a time on a serial port (``sim`` is not one)."""
+        with self.pending_lock:
+            if port in self.busy_ports and port != "sim":
+                raise ServiceError("boardBusy", f"port {port} is in use by another request")
+            if port != "sim":
+                self.busy_ports.add(port)
+        try:
+            yield
         finally:
             with self.pending_lock:
                 self.busy_ports.discard(port)
@@ -946,9 +965,12 @@ class Server:
                             "log": "\n".join(r.log[-3000:] for _, r in results)})
 
     def run_board(self, req: Request, d: Design, p: dict) -> dict:
-        """Run the golden vectors through the board and report. Never cancelled once the board is open."""
+        """Run the golden vectors through the board and report. Never cancelled once the board is open. A cycle-level
+        design has no vectors on the link: its pins are the result, so it is only built and loaded."""
         from . import host
 
+        if d.c.kind == "cycle":
+            return self.load_pins(req, d, p)
         with self.board_session(req, d, p) as (board, b, lay, out):
             r = host.check_golden(b, lay, out, int(p.get("limit", 2000)))
             stats, ident, window = b.stats, b.identity, b.window
@@ -958,6 +980,33 @@ class Server:
                 "timing": self.build_timing(d, board),
                 "identity": None if ident is None else {"top": ident["top"], "designHash": ident["design_hash"],
                                                         "matches": ident["design_hash"] == lay.get("design_hash")}}
+
+    def load_pins(self, req: Request, d: Design, p: dict) -> dict:
+        """Build and load the pin-level board design of a cycle-level design (``sim``: nothing is built or loaded)."""
+        from . import host
+
+        board = self.board_for(d, p, ("cycle",))
+        port = p.get("port")
+        if not port or not isinstance(port, str):
+            raise ServiceError("invalidParams", "this method needs `port` (a serial port, or 'sim' for the simulated board)")
+        sim = port == "sim"
+        if not sim and not (p.get("build") or p.get("bitstream")):
+            raise ServiceError("invalidParams", "a design on pins is loaded from a bitstream: pass `build` or `bitstream`")
+        if not sim:
+            with self.port_claim(port):
+                bitstream = p.get("bitstream")
+                if p.get("build") and not bitstream:
+                    out, files = self.pins_board_files(d, board)
+                    bitstream = self.build_bitstream(req, board, out, files)
+                req.check()
+                try:
+                    boards.load_bitstream(board, bitstream, port, flash=bool(p.get("flash")))
+                except (host.LoaderError, OSError) as exc:
+                    raise ServiceError("boardError", " ".join(str(exc).split()), {"link": None, "exception": type(exc).__name__}) from None
+        message = ("Loaded. The design's pins are the observable result (e.g. the LED)." if not sim else
+                   "Simulated board: nothing was built or loaded. The design's pins are the observable result on a real board.")
+        return {"board": board.name, "port": port, "loaded": not sim, "check": "pins", "message": message,
+                "timing": None if sim else self.build_timing(d, board)}
 
     # try it
     def m_try_call(self, req, p):

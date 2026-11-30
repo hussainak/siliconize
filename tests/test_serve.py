@@ -625,6 +625,39 @@ def test_run_board_builds_and_loads_the_bitstream_when_asked(tmp_path, src, monk
     assert not server.busy_ports
 
 
+BLINKY = (ROOT / "examples" / "blinky.py").read_text()
+
+
+def test_run_board_of_a_design_on_pins_returns_the_pins_result(svc, src):
+    """A cycle-level design has no vector exchange: on the simulated board nothing is built or loaded."""
+    h = svc.call("compile", file=src(BLINKY, "blinky.py"), options={"board": "icebreaker"})["inputHash"]
+    r = svc.call("run_board", inputHash=h, port="sim", build=True)
+    assert (r["check"], r["loaded"], r["board"], r["port"]) == ("pins", False, "icebreaker", "sim")
+    assert "pins are the observable result" in r["message"] and "matched" not in r
+    assert svc.fail("run_board", inputHash=h, port="/dev/null")["data"]["kind"] == "invalidParams"    # nothing to load
+    v = svc.call("verify", inputHash=h, steps=["board"], port="sim")
+    assert v["steps"][0]["state"] == "notRun"
+
+
+def test_run_board_builds_and_loads_a_design_on_pins(tmp_path, src, monkeypatch):
+    from siliconize import boards, placement
+    from siliconize.tools import _find
+
+    if placement._json_cmd("ice40") is None or not (_find("icepack") or _find("yowasp-icepack")):
+        pytest.skip("the iCE40 flow is not installed")
+    server = serve.Server(io.BytesIO(), io.BytesIO(), tmp_path / "cache", workers=1)
+    req = serve.Request(server, 1, "run_board", {})
+    d = server.designs[server.compile(req, {"file": src(BLINKY, "blinky.py"), "options": {"board": "icebreaker"}})["inputHash"]]
+    loaded = []
+    monkeypatch.setattr(boards, "load_bitstream", lambda board, bit, port, flash=False: loaded.append((board.name, bit, port, flash)))
+    r = server.run_board(req, d, {"port": "not-a-port", "build": True})
+    assert (r["check"], r["loaded"], r["port"]) == ("pins", True, "not-a-port") and r["message"].startswith("Loaded.")
+    (name, bit, port, flash), = loaded
+    assert (name, port, flash) == ("icebreaker", "not-a-port", False) and Path(bit).stat().st_size > 1000
+    assert r["timing"]["estimated"] is False
+    assert not server.busy_ports
+
+
 def test_board_runs_need_a_board_compile(svc, src):
     h = svc.call("compile", file=src(ADD))["inputHash"]
     assert svc.fail("run_board", inputHash=h, port="sim")["data"]["kind"] == "invalidParams"
@@ -790,7 +823,7 @@ def test_doctor_with_no_tools(monkeypatch, tmp_path):
 
 
 def test_extras_metadata():
-    import tomllib
+    tomllib = pytest.importorskip("tomllib")      # Python 3.11+
 
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text())
     extras = meta["project"]["optional-dependencies"]
@@ -824,6 +857,11 @@ def test_summary_counts_match_board_flow(svc, src, board):
     s = r["summary"]
     if board == "icebreaker":
         assert s["dsp"] > 0 and "-dsp" in s["resourceSource"]
-    p = svc.call("placement", inputHash=r["inputHash"])
+    try:
+        p = svc.call("placement", inputHash=r["inputHash"])
+    except ServiceFailure as exc:
+        if exc.args[0]["data"]["kind"] != "toolMissing":
+            raise
+        pytest.skip(exc.args[0]["message"])       # the place tools (siliconize[place]) are not installed
     if p["kind"] == "placed":
         assert s["dsp"] == p["utilization"]["dsp"][0]

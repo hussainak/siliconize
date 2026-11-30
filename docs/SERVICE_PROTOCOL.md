@@ -350,8 +350,22 @@ writes the SPI flash. Then the golden vectors run through the board, after check
 ```
 
 A nonzero `link.retries` is a finding worth showing (CRC errors, timeouts and out-of-step count what was damaged
-or lost). Errors: `boardBusy`, `boardError` (design mismatch, link fault, loader failure; `data.link`). Only
-dataflow designs are supported; others are `invalidParams`.
+or lost). Errors: `boardBusy`, `boardError` (design mismatch, link fault, loader failure; `data.link`). Dataflow
+designs are checked with the golden vectors as above; stream designs are `invalidParams`.
+
+A cycle-level design (a program on pins, such as a blinking LED) has no vector exchange: its pins are the result.
+With `build` (or `bitstream`) the service builds the design inside the board's pin-level wrapper and loads the
+bitstream (RAM; the flash only with `flash`), and answers:
+
+```jsonc
+{"check": "pins", "board": "icebreaker", "port": "…", "loaded": true,
+ "message": "Loaded. The design's pins are the observable result (e.g. the LED).",
+ "timing": null}            // the build's timing report, as above
+```
+
+On `port: "sim"` nothing is built or loaded: `loaded` is false and `message` says so. Without `build` or `bitstream`
+a real port is `invalidParams` (there would be nothing to load). The `board` step of `verify` is `notRun` for these
+designs, and so is its `ir` step: a client asks for `["rtl", "netlist"]`.
 
 The extension sends `run_board` from one place only: the *Load onto FPGA* button of the hardware view, after the
 build and every verification step passed (`{"inputHash", "port", "build": true}`).

@@ -216,7 +216,8 @@ def synthesize(build_dir: Path, design: str, top: str, target: str = "spartan6",
     if not yosys:
         return ToolResult(False, "none", "", "yosys not found (install yosys, or `pip install yowasp-yosys`)")
     log_name = f"{top}_synth_{target}{'_flow' if command else ''}.log"
-    script = f"read_verilog {design}; {f"{command} -top {top}" if command else SYNTH_TARGETS[target].format(top=top)}; stat"
+    synth = f"{command} -top {top}" if command else SYNTH_TARGETS[target].format(top=top)
+    script = f"read_verilog {design}; {synth}; stat"
     if json_out:
         script += f"; write_json {json_out}"
     code, out = _run([*yosys, "-q", "-l", log_name, "-p", script], build_dir)
