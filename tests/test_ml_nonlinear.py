@@ -318,8 +318,7 @@ def test_onnx_qdq(op):
 
 
 def test_onnx_unsupported_ops_keep_refusing():
-    import onnx
-
+    onnx = pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     model = _onnx_model("sigmoid")
     for node in model.graph.node:

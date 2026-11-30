@@ -248,7 +248,7 @@ def test_onnx_attention_operator(causal, masked, tmp_path):
 
 
 def test_unsupported_attention_forms_are_refused():
-    import torch
+    torch = pytest.importorskip("torch")
 
     class Bias(torch.nn.Module):
         def forward(self, x):

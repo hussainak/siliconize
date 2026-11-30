@@ -541,6 +541,7 @@ def test_embedding_ids_are_not_features():
 
 
 def test_unsupported_operators_still_refuse_at_import():
+    pytest.importorskip("onnx")
     from onnx import TensorProto as TP
     from onnx import helper as h
 

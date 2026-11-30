@@ -506,9 +506,10 @@ def test_placement_estimate_knows_the_device_of_a_part_number(svc, src):
     assert u["luts"] == [p["counts"]["luts"], 20800] and u["dsp"] == [p["counts"]["dsp"], 90]
     assert sum(c["luts"] for c in p["columns"]) == u["luts"][0]
     assert [b["device"] for b in svc.call("boards") if b["name"] in ("arty_a7_35", "basys3")] == ["xc7a35t"] * 2
-    # a board whose device has no known totals: the part is named, the totals are not invented
-    other = svc.call("placement", inputHash=svc.call("compile", file=src(MAC, "mac.py"))["inputHash"], board="max1000")
-    assert other["device"]["name"] == "10M08SAU169C8G" and other["utilization"]["luts"] is None and other["counts"]["luts"] > 0
+    plain = svc.call("compile", file=src(MAC, "mac.py"))["inputHash"]
+    # a MAX 10 part number resolves to its device in the device table and counts against its totals
+    m10 = svc.call("placement", inputHash=plain, board="max1000")
+    assert m10["device"]["name"] == "10m08" and m10["utilization"]["luts"] == [m10["counts"]["luts"], 8064]
 
 
 def test_gowin_design_with_more_ports_than_pins_is_refused_in_words():
