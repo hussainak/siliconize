@@ -1,0 +1,41 @@
+siliconize
+Copyright 2026 Hussain Khan and contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party material
+--------------------
+
+No source code from other projects is copied into siliconize. The following
+data and specification-derived material is included; none of it is subject to
+a licence that restricts redistribution under Apache-2.0:
+
+* siliconize/ml/data/iris.csv, examples/ml/iris.onnx and examples/ml/iris.tflite:
+  the Iris flower data set (R. A. Fisher, 1936; UCI Machine Learning Repository),
+  as distributed with scikit-learn (BSD-3-Clause), and models trained on it.
+* Pin assignments in siliconize/boards/ are facts about the boards (package pin
+  numbers), written in siliconize's own format; no constraint-file text is
+  copied. Each board description cites its sources in its `sources` field. With
+  thanks to their authors:
+  - Digilent digilent-xdc (Arty A7-35T, Basys 3): MIT License,
+    Copyright (c) 2017 Digilent.
+  - Radiona/EMARD ULX3S constraints (ULX3S): MIT-style licence,
+    Copyright (c) 2016-2018 EMARD.
+  - Embedded Micro mojo-base-project (Mojo V3): MIT License,
+    Copyright (c) 2015 Embedded Micro.
+  - LiteX-Boards platform files (iCEBreaker, Arty A7, Tang Nano 9K, MAX1000):
+    BSD-2-Clause, Copyright (c) 2012-2026 Enjoy-Digital and the LiteX-Hub community.
+  - 1BitSquared iCEBreaker examples (iCEBreaker pin cross-check; no licence
+    stated by that repository) and the Sipeed Tang Nano 9K wiki (UART pins).
+  - gralco/FPGA-Elevator-Project (GPL-2.0): the pin numbers of the Mojo IO
+    Shield's header I/O were cross-checked against its constraint file. Only
+    the pin numbers (facts) are used; no code or text from that project is
+    included.
+* Constants and tables in benchmarks/ (the AES S-box and the SHA-256 constants)
+  come from the public standards FIPS 197 and FIPS 180-4; the RV32I encodings
+  come from the RISC-V instruction set specification.
+* tests/data contains small excerpts of reports printed by vendor tools
+  (timing and mapping reports) used as parser test input.
+
+External tools and libraries are not bundled or redistributed; see
+DISCLAIMER.md for the list and their licences.

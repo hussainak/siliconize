@@ -1,0 +1,101 @@
+--------------------------------------------------------------------------------
+Release 14.7 Trace  (lin64)
+(vendor copyright banner removed)
+
+/opt/Xilinx/14.7/ISE_DS/ISE/bin/lin64/unwrapped/trce -v 3 -s 2 -n 3 -fastpaths
+-o timing.twr timing.ncd timing.pcf
+
+Design file:              timing.ncd
+Physical constraint file: timing.pcf
+Device,package,speed:     xc6slx9,tqg144,C,-2 (PRODUCTION 1.23 2013-10-13)
+Report level:             verbose report
+
+Environment Variable      Effect 
+--------------------      ------ 
+NONE                      No environment variables were set
+--------------------------------------------------------------------------------
+
+INFO:Timing:3412 - To improve timing, see the Timing Closure User Guide (UG612).
+INFO:Timing:2752 - To get complete path coverage, use the unconstrained paths 
+   option. All paths that are not constrained will be reported in the 
+   unconstrained paths section(s) of the report.
+INFO:Timing:3339 - The clock-to-out numbers in this timing report are based on 
+   a 50 Ohm transmission line loading model.  For the details of this model, 
+   and for more information on accounting for different loading conditions, 
+   please see the device datasheet.
+
+================================================================================
+Timing constraint: TS_clk = PERIOD TIMEGRP "clk" 10 ns HIGH 50%;
+For more information, see Period Analysis in the Timing Closure User Guide (UG612).
+
+ 527 paths analyzed, 204 endpoints analyzed, 0 failing endpoints
+ 0 timing errors detected. (0 setup errors, 0 hold errors, 0 component switching limit errors)
+ Minimum period is   2.666ns.
+--------------------------------------------------------------------------------
+
+Paths for end point u_dut/result_16 (SLICE_X10Y16.CIN), 48 paths
+--------------------------------------------------------------------------------
+Slack (setup path):     7.422ns (requirement - (data path - clock path skew + uncertainty))
+  Source:               sin_10 (FF)
+  Destination:          u_dut/result_16 (FF)
+  Requirement:          10.000ns
+  Data Path Delay:      2.455ns (Levels of Logic = 3)
+  Clock Path Skew:      -0.088ns (0.628 - 0.716)
+  Source Clock:         clk_BUFGP rising at 0.000ns
+  Destination Clock:    clk_BUFGP rising at 10.000ns
+  Clock Uncertainty:    0.035ns
+
+  Clock Uncertainty:          0.035ns  ((TSJ^2 + TIJ^2)^1/2 + DJ) / 2 + PE
+    Total System Jitter (TSJ):  0.070ns
+    Total Input Jitter (TIJ):   0.000ns
+    Discrete Jitter (DJ):       0.000ns
+    Phase Error (PE):           0.000ns
+
+  Maximum Data Path at Slow Process Corner: sin_10 to u_dut/result_16
+    Location             Delay type         Delay(ns)  Physical Resource
+                                                       Logical Resource(s)
+    -------------------------------------------------  -------------------
+    SLICE_X11Y15.CQ      Tcko                  0.430   sin<11>
+                                                       sin_10
+    SLICE_X10Y14.BX      net (fanout=3)        1.491   sin<10>
+    SLICE_X10Y14.COUT    Tbxcy                 0.197   u_dut/result<11>
+                                                       u_dut/u_comb/Madd_result_w_cy<11>
+    SLICE_X10Y15.CIN     net (fanout=1)        0.003   u_dut/u_comb/Madd_result_w_cy<11>
+    SLICE_X10Y15.COUT    Tbyp                  0.091   u_dut/result<15>
+                                                       u_dut/u_comb/Madd_result_w_cy<15>
+    SLICE_X10Y16.CIN     net (fanout=1)        0.003   u_dut/u_comb/Madd_result_w_cy<15>
+    SLICE_X10Y16.CLK     Tcinck                0.240   u_dut/result<16>
+                                                       PhysOnlyBuf
+                                                       u_dut/result_16
+    -------------------------------------------------  ---------------------------
+    Total                                      2.455ns (0.958ns logic, 1.497ns route)
+                                                       (39.0% logic, 61.0% route)
+
+--------------------------------------------------------------------------------
+================================================================================
+
+Timing summary:
+---------------
+
+Timing errors: 0  Score: 0  (Setup/Max: 0, Hold: 0)
+
+Constraints cover 527 paths, 0 nets, and 155 connections
+
+Design statistics:
+   Minimum period:   2.666ns{1}   (Maximum frequency: 375.094MHz)
+
+
+------------------------------------Footnotes-----------------------------------
+1)  The minimum period statistic assumes all single cycle delays.
+
+Analysis completed Wed Nov 25 12:07:56 2026 
+--------------------------------------------------------------------------------
+
+Trace Settings:
+-------------------------
+Trace Settings 
+
+Peak Memory Usage: 390 MB
+
+
+

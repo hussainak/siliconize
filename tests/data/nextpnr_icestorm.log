@@ -1,0 +1,19 @@
+Info: Max frequency for clock 'early': 1.00 MHz (FAIL at 99.00 MHz)
+Info: Device utilisation:
+Info: 	         ICESTORM_LC:     687/   5280    13%
+Info: 	        ICESTORM_RAM:       2/     30     6%
+Info: 	               SB_IO:       5/     39    12%
+Info: 	               SB_GB:       2/      8    25%
+Info: 	        ICESTORM_PLL:       0/      1     0%
+Info: 	         SB_WARMBOOT:       0/      1     0%
+Info: 	        ICESTORM_DSP:       0/      8     0%
+Info: 	      ICESTORM_HFOSC:       0/      1     0%
+Info: 	      ICESTORM_LFOSC:       0/      1     0%
+Info: 	              SB_I2C:       0/      2     0%
+Info: 	              SB_SPI:       0/      2     0%
+Info: 	              IO_I3C:       0/      2     0%
+Info: 	         SB_LEDDA_IP:       0/      1     0%
+Info: 	         SB_RGBA_DRV:       0/      1     0%
+Info: 	      ICESTORM_SPRAM:       0/      4     0%
+
+Info: Max frequency for clock 'CLK$SB_IO_IN_$glb_clk': 35.17 MHz (PASS at 12.00 MHz)

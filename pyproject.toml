@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "siliconize"
+version = "0.1.0"
+description = "Compile Python functions into portable, self-verifying Verilog for any FPGA"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Hussain Khan" }]
+keywords = ["fpga", "verilog", "hls", "compiler", "python", "hardware", "machine-learning"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: System :: Hardware",
+]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/hussainak/siliconize"
+Documentation = "https://github.com/hussainak/siliconize/tree/main/docs"
+Source = "https://github.com/hussainak/siliconize"
+Issues = "https://github.com/hussainak/siliconize/issues"
+
+[project.optional-dependencies]
+# What the editor extension installs for each feature (`siliconize doctor` says which is missing). Verilator and
+# openFPGALoader ship binary wheels for Linux x86-64, macOS arm64 and Windows x86-64 only, hence the markers.
+sim = ["verilator; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and platform_machine == 'AMD64')"]
+synth = ["yowasp-yosys"]
+# nextpnr for iCE40, ECP5 and Gowin (the iCE40 and ECP5 packages also carry icepack and ecppack), apycula for Gowin
+place = ["yowasp-yosys", "yowasp-nextpnr-ice40", "yowasp-nextpnr-ecp5", "yowasp-nextpnr-himbaechel-gowin", "apycula"]
+boards = ["pyserial", "openfpgaloader; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and platform_machine == 'AMD64')"]
+all = ["siliconize[sim,synth,place,boards]"]
+tools = ["verilator", "yowasp-yosys", "pyserial"]
+numpy = ["numpy>=2.0"]  # NumPy types in programs (NEP 50 semantics); siliconize itself never needs it
+bench = ["pycryptodome"]  # independent AES reference for tests/test_bench_crypto.py
+# siliconize.ml front ends (each is optional; siliconize.ml itself needs only numpy). For CPU-only
+# PyTorch: pip install torch --index-url https://download.pytorch.org/whl/cpu
+ml = ["numpy>=2.0", "torch", "safetensors", "tensorflow-cpu", "jax[cpu]", "onnx", "onnxruntime", "scikit-learn", "xgboost", "lightgbm"]
+dev = ["pytest", "pytest-xdist", "pytest-split", "pytest-testmon", "verilator", "yowasp-yosys", "pyserial", "numpy>=2.0", "pycryptodome"]
+
+[project.scripts]
+siliconize = "siliconize.cli:main"
+
+# pytest picks up the plugin automatically: --siliconize-target {python,ir,sim,fpga}, siliconize_device fixture
+[project.entry-points.pytest11]
+"siliconize.pytest_plugin" = "siliconize.pytest_plugin"
+
+[tool.setuptools]
+packages = ["siliconize", "siliconize.boards", "siliconize.ml", "siliconize.vendors"]
+
+[tool.setuptools.package-data]
+"siliconize" = ["hdl/*.v"]
+"siliconize.ml" = ["data/*.csv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Parallel by default: a serial full run takes hours. `-n 0` runs serially, e.g. to debug one test.
+# worksteal: an idle worker takes queued tests from a busy one, so slow ISE tests don't pile up on one
+# `hardware` tests are deselected unless -m names them (tests/conftest.py), so `-m "not slow"` keeps them out too
+addopts = "-n auto --dist worksteal"
+markers = ["slow: expensive (netlist/board simulations, tests over ~10 s; see tests/conftest.py); `pytest -m \"not slow\"` is the fast tier",
+           "heavy: multi-minute tool run (runs first so the workers stay busy)",
+           "hardware: needs a vendor tool (for example Xilinx ISE in Docker) or a board; deselected by default, `pytest -m hardware` runs it"]

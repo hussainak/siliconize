@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1014 190" role="img" aria-label="Verification chain: Python equals IR equals RTL equals netlist equals board"><style>
+  .box{fill:#eaf1fb;stroke:#4a6fa5;stroke-width:1.5}
+  .hl{fill:#e3f4e8;stroke:#3d8a5a;stroke-width:1.5}
+  .out{fill:#fdf1dc;stroke:#b27a1c;stroke-width:1.5}
+  .t{fill:#1b2a41;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:14px;font-weight:600}
+  .s{fill:#41536b;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:11.5px}
+  .a{stroke:#4a6fa5;stroke-width:1.8;fill:none}
+  .ah{fill:#4a6fa5}
+  .eq{fill:#fff;stroke:#3d8a5a;stroke-width:1.5}
+  .eqt{fill:#3d8a5a;font-family:system-ui,sans-serif;font-size:20px;font-weight:700}
+  @media (prefers-color-scheme: dark){
+    .box{fill:#1f2b3d;stroke:#7fa3d6}.hl{fill:#1d3327;stroke:#5fbf86}.out{fill:#3a2e17;stroke:#d9a441}
+    .t{fill:#e8eef7}.s{fill:#a9b8cc}.a{stroke:#7fa3d6}.ah{fill:#7fa3d6}
+    .eq{fill:#0f1722;stroke:#5fbf86}.eqt{fill:#5fbf86}
+  }
+</style><rect class="hl" x="20" y="26" width="150" height="74" rx="8"/><text class="t" x="95.0" y="52" text-anchor="middle">Python function</text><text class="s" x="95.0" y="72" text-anchor="middle">the golden model</text><path class="a" d="M170 63.0 H226"/><circle class="eq" cx="198.0" cy="63.0" r="15"/><text class="eqt" x="198.0" y="70.0" text-anchor="middle">=</text><rect class="box" x="226" y="26" width="150" height="74" rx="8"/><text class="t" x="301.0" y="52" text-anchor="middle">IR</text><text class="s" x="301.0" y="72" text-anchor="middle">reference</text><text class="s" x="301.0" y="87" text-anchor="middle">interpreter</text><path class="a" d="M376 63.0 H432"/><circle class="eq" cx="404.0" cy="63.0" r="15"/><text class="eqt" x="404.0" y="70.0" text-anchor="middle">=</text><rect class="box" x="432" y="26" width="150" height="74" rx="8"/><text class="t" x="507.0" y="52" text-anchor="middle">RTL simulation</text><text class="s" x="507.0" y="72" text-anchor="middle">Verilator / Icarus</text><text class="s" x="507.0" y="87" text-anchor="middle">+ testbench</text><path class="a" d="M582 63.0 H638"/><circle class="eq" cx="610.0" cy="63.0" r="15"/><text class="eqt" x="610.0" y="70.0" text-anchor="middle">=</text><rect class="box" x="638" y="26" width="150" height="74" rx="8"/><text class="t" x="713.0" y="52" text-anchor="middle">Netlist simulation</text><text class="s" x="713.0" y="72" text-anchor="middle">Yosys or vendor</text><text class="s" x="713.0" y="87" text-anchor="middle">synthesis output</text><path class="a" d="M788 63.0 H844"/><circle class="eq" cx="816.0" cy="63.0" r="15"/><text class="eqt" x="816.0" y="70.0" text-anchor="middle">=</text><rect class="out" x="844" y="26" width="150" height="74" rx="8"/><text class="t" x="919.0" y="52" text-anchor="middle">Real FPGA</text><text class="s" x="919.0" y="72" text-anchor="middle">USB link,</text><text class="s" x="919.0" y="87" text-anchor="middle">CRC-checked</text><text class="s" x="507.0" y="150" text-anchor="middle">Every result of every stage must equal what the Python function returns for the same inputs.</text><text class="s" x="507.0" y="170" text-anchor="middle">Exhaustive when the input space is at most 2^16 values; corner cases plus random vectors otherwise.</text></svg>

@@ -1,0 +1,431 @@
+--------------------------------------------------------------------------------
+Release 14.7 Trace  (lin64)
+(vendor copyright banner removed)
+
+/opt/Xilinx/14.7/ISE_DS/ISE/bin/lin64/unwrapped/trce -v 3 -s 2 -n 3 -fastpaths
+-o timing.twr timing.ncd timing.pcf
+
+Design file:              timing.ncd
+Physical constraint file: timing.pcf
+Device,package,speed:     xc6slx9,tqg144,C,-2 (PRODUCTION 1.23 2013-10-13)
+Report level:             verbose report
+
+Environment Variable      Effect 
+--------------------      ------ 
+NONE                      No environment variables were set
+--------------------------------------------------------------------------------
+
+INFO:Timing:3412 - To improve timing, see the Timing Closure User Guide (UG612).
+INFO:Timing:2752 - To get complete path coverage, use the unconstrained paths 
+   option. All paths that are not constrained will be reported in the 
+   unconstrained paths section(s) of the report.
+INFO:Timing:3339 - The clock-to-out numbers in this timing report are based on 
+   a 50 Ohm transmission line loading model.  For the details of this model, 
+   and for more information on accounting for different loading conditions, 
+   please see the device datasheet.
+
+================================================================================
+Timing constraint: TS_clk = PERIOD TIMEGRP "clk" 10 ns HIGH 50%;
+For more information, see Period Analysis in the Timing Closure User Guide (UG612).
+
+ 14138803208689139991634901024309034090496 paths analyzed, 375 endpoints analyzed, 109 failing endpoints
+ 109 timing errors detected. (109 setup errors, 0 hold errors, 0 component switching limit errors)
+ Minimum period is  72.720ns.
+--------------------------------------------------------------------------------
+
+Paths for end point u_dut/result_1_8 (SLICE_X11Y17.B5), 1188100616247077522996381477215095750656 paths
+--------------------------------------------------------------------------------
+Slack (setup path):     -62.720ns (requirement - (data path - clock path skew + uncertainty))
+  Source:               sin_18 (FF)
+  Destination:          u_dut/result_1_8 (FF)
+  Requirement:          10.000ns
+  Data Path Delay:      72.691ns (Levels of Logic = 112)(Component delays alone exceeds constraint)
+  Clock Path Skew:      0.006ns (0.627 - 0.621)
+  Source Clock:         clk_BUFGP rising at 0.000ns
+  Destination Clock:    clk_BUFGP rising at 10.000ns
+  Clock Uncertainty:    0.035ns
+
+  Clock Uncertainty:          0.035ns  ((TSJ^2 + TIJ^2)^1/2 + DJ) / 2 + PE
+    Total System Jitter (TSJ):  0.070ns
+    Total Input Jitter (TIJ):   0.000ns
+    Discrete Jitter (DJ):       0.000ns
+    Phase Error (PE):           0.000ns
+
+  Maximum Data Path at Slow Process Corner: sin_18 to u_dut/result_1_8
+    Location             Delay type         Delay(ns)  Physical Resource
+                                                       Logical Resource(s)
+    -------------------------------------------------  -------------------
+    SLICE_X19Y27.CQ      Tcko                  0.430   sin<31>
+                                                       sin_18
+    SLICE_X22Y21.B5      net (fanout=5)        1.071   sin<18>
+    SLICE_X22Y21.COUT    Topcyb                0.448   u_dut/u_comb/Msub_a[23]_unary_minus_2_OUT_cy<19>
+                                                       u_dut/u_comb/Msub_a[23]_unary_minus_2_OUT_lut<17>_INV_0
+                                                       u_dut/u_comb/Msub_a[23]_unary_minus_2_OUT_cy<19>
+    SLICE_X22Y22.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_a[23]_unary_minus_2_OUT_cy<19>
+    SLICE_X22Y22.DMUX    Tcind                 0.289   u_dut/u_comb/div4_a_s<23>_mand
+                                                       u_dut/u_comb/Msub_a[23]_unary_minus_2_OUT_xor<23>
+    SLICE_X23Y29.A6      net (fanout=4)        0.823   u_dut/u_comb/div4_a_s<23>_mand
+    SLICE_X23Y29.A       Tilo                  0.259   u_dut/u_comb/div4_r23<0>
+                                                       u_dut/u_comb/div4_a_s<23>1
+    SLICE_X20Y29.AX      net (fanout=2)        0.514   u_dut/u_comb/div4_a_s<23>
+    SLICE_X20Y29.COUT    Taxcy                 0.248   u_dut/u_comb/Msub_div4_d23_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d23_cy<3>
+    SLICE_X20Y30.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d23_cy<3>
+    SLICE_X20Y30.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d23_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d23_cy<7>
+    SLICE_X20Y31.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d23_cy<7>
+    SLICE_X20Y31.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d23_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d23_cy<11>
+    SLICE_X20Y32.CIN     net (fanout=1)        0.135   u_dut/u_comb/Msub_div4_d23_cy<11>
+    SLICE_X20Y32.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_d23<13>
+                                                       u_dut/u_comb/Msub_div4_d23_xor<13>
+    SLICE_X20Y28.D6      net (fanout=44)       0.878   u_dut/u_comb/div4_d23<13>
+    SLICE_X20Y28.D       Tilo                  0.254   u_dut/u_comb/div4_r23<4>
+                                                       u_dut/u_comb/div4_r23<4>1
+    SLICE_X22Y32.BX      net (fanout=2)        0.973   u_dut/u_comb/div4_r23<4>
+    SLICE_X22Y32.COUT    Tbxcy                 0.197   u_dut/u_comb/Msub_div4_d22_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d22_cy<7>
+    SLICE_X22Y33.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d22_cy<7>
+    SLICE_X22Y33.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d22_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d22_cy<11>
+    SLICE_X22Y34.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d22_cy<11>
+    SLICE_X22Y34.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_d22<13>
+                                                       u_dut/u_comb/Msub_div4_d22_xor<13>
+    SLICE_X21Y27.C6      net (fanout=35)       1.212   u_dut/u_comb/div4_d22<13>
+    SLICE_X21Y27.C       Tilo                  0.259   u_dut/u_comb/div4_r21<2>
+                                                       u_dut/u_comb/Mmux_div4_r2241
+    SLICE_X22Y27.CX      net (fanout=4)        0.686   u_dut/u_comb/div4_r22<1>
+    SLICE_X22Y27.COUT    Tcxcy                 0.134   u_dut/u_comb/Msub_div4_d21_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d21_cy<3>
+    SLICE_X22Y28.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d21_cy<3>
+    SLICE_X22Y28.DMUX    Tcind                 0.289   u_dut/u_comb/Msub_div4_d21_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d21_cy<7>
+    SLICE_X13Y31.A4      net (fanout=2)        1.362   u_dut/u_comb/div4_d21<7>
+    SLICE_X13Y31.A       Tilo                  0.259   u_dut/u_comb/div4_b_s<2>
+                                                       u_dut/u_comb/Mmux_div4_r21101
+    SLICE_X20Y27.AX      net (fanout=4)        1.315   u_dut/u_comb/div4_r21<7>
+    SLICE_X20Y27.COUT    Taxcy                 0.248   u_dut/u_comb/Msub_div4_d20_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d20_cy<11>
+    SLICE_X20Y28.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d20_cy<11>
+    SLICE_X20Y28.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_r23<4>
+                                                       u_dut/u_comb/Msub_div4_d20_xor<13>
+    SLICE_X19Y27.B6      net (fanout=30)       0.898   u_dut/u_comb/div4_d20<13>
+    SLICE_X19Y27.B       Tilo                  0.259   sin<31>
+                                                       u_dut/u_comb/Mmux_div4_r2041
+    SLICE_X10Y27.CX      net (fanout=4)        1.094   u_dut/u_comb/div4_r20<1>
+    SLICE_X10Y27.COUT    Tcxcy                 0.134   u_dut/u_comb/Msub_div4_d19_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d19_cy<3>
+    SLICE_X10Y28.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d19_cy<3>
+    SLICE_X10Y28.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d19_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d19_cy<7>
+    SLICE_X10Y29.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d19_cy<7>
+    SLICE_X10Y29.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d19_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d19_cy<11>
+    SLICE_X10Y30.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d19_cy<11>
+    SLICE_X10Y30.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r19<4>
+                                                       u_dut/u_comb/Msub_div4_d19_xor<13>
+    SLICE_X15Y27.A3      net (fanout=30)       1.055   u_dut/u_comb/div4_d19<13>
+    SLICE_X15Y27.A       Tilo                  0.259   u_dut/u_comb/div4_r15<4>
+                                                       u_dut/u_comb/Mmux_div4_r1941
+    SLICE_X14Y31.CX      net (fanout=4)        0.847   u_dut/u_comb/div4_r19<1>
+    SLICE_X14Y31.COUT    Tcxcy                 0.134   u_dut/u_comb/Msub_div4_d18_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d18_cy<3>
+    SLICE_X14Y32.CIN     net (fanout=1)        0.135   u_dut/u_comb/Msub_div4_d18_cy<3>
+    SLICE_X14Y32.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d18_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d18_cy<7>
+    SLICE_X14Y33.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d18_cy<7>
+    SLICE_X14Y33.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d18_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d18_cy<11>
+    SLICE_X14Y34.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d18_cy<11>
+    SLICE_X14Y34.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_d18<13>
+                                                       u_dut/u_comb/Msub_div4_d18_xor<13>
+    SLICE_X16Y26.D6      net (fanout=30)       1.126   u_dut/u_comb/div4_d18<13>
+    SLICE_X16Y26.D       Tilo                  0.254   sin_26_1
+                                                       u_dut/u_comb/Mmux_div4_r1813
+    SLICE_X12Y29.BX      net (fanout=2)        0.972   u_dut/u_comb/div4_r18<0>
+    SLICE_X12Y29.COUT    Tbxcy                 0.156   u_dut/u_comb/Msub_div4_d17_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d17_cy<3>
+    SLICE_X12Y30.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d17_cy<3>
+    SLICE_X12Y30.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d17_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d17_cy<7>
+    SLICE_X12Y31.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d17_cy<7>
+    SLICE_X12Y31.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d17_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d17_cy<11>
+    SLICE_X12Y32.CIN     net (fanout=1)        0.135   u_dut/u_comb/Msub_div4_d17_cy<11>
+    SLICE_X12Y32.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_d17<13>
+                                                       u_dut/u_comb/Msub_div4_d17_xor<13>
+    SLICE_X19Y27.D6      net (fanout=30)       0.985   u_dut/u_comb/div4_d17<13>
+    SLICE_X19Y27.D       Tilo                  0.259   sin<31>
+                                                       u_dut/u_comb/Mmux_div4_r1713
+    SLICE_X16Y28.BX      net (fanout=2)        0.754   u_dut/u_comb/div4_r17<0>
+    SLICE_X16Y28.COUT    Tbxcy                 0.156   u_dut/u_comb/Msub_div4_d16_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d16_cy<3>
+    SLICE_X16Y29.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d16_cy<3>
+    SLICE_X16Y29.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d16_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d16_cy<7>
+    SLICE_X16Y30.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d16_cy<7>
+    SLICE_X16Y30.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d16_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d16_cy<11>
+    SLICE_X16Y31.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d16_cy<11>
+    SLICE_X16Y31.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_r15<9>
+                                                       u_dut/u_comb/Msub_div4_d16_xor<13>
+    SLICE_X13Y27.A6      net (fanout=30)       0.891   u_dut/u_comb/div4_d16<13>
+    SLICE_X13Y27.A       Tilo                  0.259   u_dut/u_comb/div4_r14<9>
+                                                       u_dut/u_comb/Mmux_div4_r1661
+    SLICE_X18Y30.AX      net (fanout=4)        1.041   u_dut/u_comb/div4_r16<3>
+    SLICE_X18Y30.COUT    Taxcy                 0.281   u_dut/u_comb/Msub_div4_d15_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d15_cy<7>
+    SLICE_X18Y31.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d15_cy<7>
+    SLICE_X18Y31.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d15_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d15_cy<11>
+    SLICE_X18Y32.CIN     net (fanout=1)        0.135   u_dut/u_comb/Msub_div4_d15_cy<11>
+    SLICE_X18Y32.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_d15<13>
+                                                       u_dut/u_comb/Msub_div4_d15_xor<13>
+    SLICE_X19Y25.A6      net (fanout=30)       1.159   u_dut/u_comb/div4_d15<13>
+    SLICE_X19Y25.A       Tilo                  0.259   sin<19>
+                                                       u_dut/u_comb/Mmux_div4_r1541
+    SLICE_X12Y25.CX      net (fanout=4)        1.004   u_dut/u_comb/div4_r15<1>
+    SLICE_X12Y25.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d14_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d14_cy<3>
+    SLICE_X12Y26.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d14_cy<3>
+    SLICE_X12Y26.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d14_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d14_cy<7>
+    SLICE_X12Y27.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d14_cy<7>
+    SLICE_X12Y27.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d14_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d14_cy<11>
+    SLICE_X12Y28.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d14_cy<11>
+    SLICE_X12Y28.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_d14<13>
+                                                       u_dut/u_comb/Msub_div4_d14_xor<13>
+    SLICE_X19Y23.A6      net (fanout=30)       1.183   u_dut/u_comb/div4_d14<13>
+    SLICE_X19Y23.A       Tilo                  0.259   u_dut/u_comb/div4_b_s<4>
+                                                       u_dut/u_comb/Mmux_div4_r1441
+    SLICE_X16Y22.CX      net (fanout=4)        0.899   u_dut/u_comb/div4_r14<1>
+    SLICE_X16Y22.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d13_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d13_cy<3>
+    SLICE_X16Y23.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d13_cy<3>
+    SLICE_X16Y23.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d13_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d13_cy<7>
+    SLICE_X16Y24.CIN     net (fanout=1)        0.082   u_dut/u_comb/Msub_div4_d13_cy<7>
+    SLICE_X16Y24.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d13_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d13_cy<11>
+    SLICE_X16Y25.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d13_cy<11>
+    SLICE_X16Y25.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_r14<2>
+                                                       u_dut/u_comb/Msub_div4_d13_xor<13>
+    SLICE_X16Y21.A6      net (fanout=30)       0.848   u_dut/u_comb/div4_d13<13>
+    SLICE_X16Y21.A       Tilo                  0.254   u_dut/u_comb/div4_a_s<14>
+                                                       u_dut/u_comb/Mmux_div4_r1341
+    SLICE_X12Y21.CX      net (fanout=4)        0.717   u_dut/u_comb/div4_r13<1>
+    SLICE_X12Y21.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d12_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d12_cy<3>
+    SLICE_X12Y22.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d12_cy<3>
+    SLICE_X12Y22.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d12_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d12_cy<7>
+    SLICE_X12Y23.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d12_cy<7>
+    SLICE_X12Y23.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d12_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d12_cy<11>
+    SLICE_X12Y24.CIN     net (fanout=1)        0.082   u_dut/u_comb/Msub_div4_d12_cy<11>
+    SLICE_X12Y24.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_r13<8>
+                                                       u_dut/u_comb/Msub_div4_d12_xor<13>
+    SLICE_X13Y21.A6      net (fanout=30)       0.936   u_dut/u_comb/div4_d12<13>
+    SLICE_X13Y21.A       Tilo                  0.259   u_dut/u_comb/div4_r13<2>
+                                                       u_dut/u_comb/Mmux_div4_r1213
+    SLICE_X14Y20.BX      net (fanout=2)        0.664   u_dut/u_comb/div4_r12<0>
+    SLICE_X14Y20.COUT    Tbxcy                 0.197   u_dut/u_comb/Msub_div4_d11_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d11_cy<3>
+    SLICE_X14Y21.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d11_cy<3>
+    SLICE_X14Y21.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d11_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d11_cy<7>
+    SLICE_X14Y22.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d11_cy<7>
+    SLICE_X14Y22.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d11_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d11_cy<11>
+    SLICE_X14Y23.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d11_cy<11>
+    SLICE_X14Y23.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r12<8>
+                                                       u_dut/u_comb/Msub_div4_d11_xor<13>
+    SLICE_X17Y18.A6      net (fanout=30)       0.879   u_dut/u_comb/div4_d11<13>
+    SLICE_X17Y18.A       Tilo                  0.259   N36
+                                                       u_dut/u_comb/Mmux_div4_r1113
+    SLICE_X18Y19.BX      net (fanout=2)        0.715   u_dut/u_comb/div4_r11<0>
+    SLICE_X18Y19.COUT    Tbxcy                 0.197   u_dut/u_comb/Msub_div4_d10_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d10_cy<3>
+    SLICE_X18Y20.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d10_cy<3>
+    SLICE_X18Y20.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d10_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d10_cy<7>
+    SLICE_X18Y21.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d10_cy<7>
+    SLICE_X18Y21.COUT    Tbyp                  0.091   sin_27_1
+                                                       u_dut/u_comb/Msub_div4_d10_cy<11>
+    SLICE_X18Y22.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d10_cy<11>
+    SLICE_X18Y22.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r9<8>
+                                                       u_dut/u_comb/Msub_div4_d10_xor<13>
+    SLICE_X21Y19.A3      net (fanout=30)       0.998   u_dut/u_comb/div4_d10<13>
+    SLICE_X21Y19.A       Tilo                  0.259   sin<12>
+                                                       u_dut/u_comb/Mmux_div4_r1041
+    SLICE_X16Y17.CX      net (fanout=4)        1.077   u_dut/u_comb/div4_r10<1>
+    SLICE_X16Y17.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d9_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d9_cy<3>
+    SLICE_X16Y18.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d9_cy<3>
+    SLICE_X16Y18.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d9_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d9_cy<7>
+    SLICE_X16Y19.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d9_cy<7>
+    SLICE_X16Y19.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d9_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d9_cy<11>
+    SLICE_X16Y20.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d9_cy<11>
+    SLICE_X16Y20.BMUX    Tcinb                 0.310   N121
+                                                       u_dut/u_comb/Msub_div4_d9_xor<13>
+    SLICE_X20Y19.A4      net (fanout=29)       1.036   u_dut/u_comb/div4_d9<13>
+    SLICE_X20Y19.A       Tilo                  0.254   u_dut/u_comb/div4_r8<1>
+                                                       u_dut/u_comb/Mmux_div4_r913
+    SLICE_X18Y15.BX      net (fanout=4)        0.942   u_dut/u_comb/div4_r9<0>
+    SLICE_X18Y15.COUT    Tbxcy                 0.197   u_dut/u_comb/Msub_div4_d8_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d8_cy<3>
+    SLICE_X18Y16.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d8_cy<3>
+    SLICE_X18Y16.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d8_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d8_cy<7>
+    SLICE_X18Y17.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d8_cy<7>
+    SLICE_X18Y17.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d8_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d8_cy<11>
+    SLICE_X18Y18.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d8_cy<11>
+    SLICE_X18Y18.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r8<5>
+                                                       u_dut/u_comb/Msub_div4_d8_xor<13>
+    SLICE_X18Y18.D1      net (fanout=31)       0.844   u_dut/u_comb/div4_d8<13>
+    SLICE_X18Y18.D       Tilo                  0.235   u_dut/u_comb/div4_r8<5>
+                                                       u_dut/u_comb/Mmux_div4_r881
+    SLICE_X20Y21.CX      net (fanout=4)        1.052   u_dut/u_comb/div4_r8<5>
+    SLICE_X20Y21.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d7_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d7_cy<7>
+    SLICE_X20Y22.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d7_cy<7>
+    SLICE_X20Y22.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d7_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d7_cy<11>
+    SLICE_X20Y23.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d7_cy<11>
+    SLICE_X20Y23.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_d7<13>
+                                                       u_dut/u_comb/Msub_div4_d7_xor<13>
+    SLICE_X19Y18.B6      net (fanout=28)       1.088   u_dut/u_comb/div4_d7<13>
+    SLICE_X19Y18.B       Tilo                  0.259   u_dut/u_comb/div4_r8<4>
+                                                       u_dut/u_comb/Mmux_div4_r781
+    SLICE_X20Y16.CX      net (fanout=4)        1.119   u_dut/u_comb/div4_r7<5>
+    SLICE_X20Y16.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d6_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d6_cy<7>
+    SLICE_X20Y17.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d6_cy<7>
+    SLICE_X20Y17.BMUX    Tcinb                 0.310   sin<2>
+                                                       u_dut/u_comb/Msub_div4_d6_cy<11>
+    SLICE_X21Y15.C5      net (fanout=2)        1.167   u_dut/u_comb/div4_d6<9>
+    SLICE_X21Y15.C       Tilo                  0.259   u_dut/u_comb/div4_r6<4>
+                                                       u_dut/u_comb/Mmux_div4_r6121
+    SLICE_X22Y15.CX      net (fanout=3)        0.671   u_dut/u_comb/div4_r6<9>
+    SLICE_X22Y15.COUT    Tcxcy                 0.134   u_dut/u_comb/Msub_div4_d5_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d5_cy<11>
+    SLICE_X22Y16.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d5_cy<11>
+    SLICE_X22Y16.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_d5<13>
+                                                       u_dut/u_comb/Msub_div4_d5_xor<13>
+    SLICE_X21Y10.A6      net (fanout=28)       1.072   u_dut/u_comb/div4_d5<13>
+    SLICE_X21Y10.A       Tilo                  0.259   u_dut/u_comb/div4_r4<1>
+                                                       u_dut/u_comb/Mmux_div4_r513
+    SLICE_X22Y9.BX       net (fanout=5)        0.731   u_dut/u_comb/div4_r5<0>
+    SLICE_X22Y9.COUT     Tbxcy                 0.197   u_dut/u_comb/Msub_div4_d4_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d4_cy<3>
+    SLICE_X22Y10.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d4_cy<3>
+    SLICE_X22Y10.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d4_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d4_cy<7>
+    SLICE_X22Y11.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d4_cy<7>
+    SLICE_X22Y11.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d4_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d4_cy<11>
+    SLICE_X22Y12.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d4_cy<11>
+    SLICE_X22Y12.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r3<8>
+                                                       u_dut/u_comb/Msub_div4_d4_xor<13>
+    SLICE_X23Y15.D5      net (fanout=35)       0.812   u_dut/u_comb/div4_d4<13>
+    SLICE_X23Y15.D       Tilo                  0.259   u_dut/u_comb/div4_r4<9>
+                                                       u_dut/u_comb/Mmux_div4_r4121
+    SLICE_X20Y12.CX      net (fanout=3)        0.968   u_dut/u_comb/div4_r4<9>
+    SLICE_X20Y12.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d3_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d3_cy<11>
+    SLICE_X20Y13.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d3_cy<11>
+    SLICE_X20Y13.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_r6<1>
+                                                       u_dut/u_comb/Msub_div4_d3_xor<13>
+    SLICE_X19Y16.A4      net (fanout=28)       0.939   u_dut/u_comb/div4_d3<13>
+    SLICE_X19Y16.A       Tilo                  0.259   u_dut/u_comb/div4_r8<2>
+                                                       u_dut/u_comb/Mmux_div4_r391
+    SLICE_X18Y12.DX      net (fanout=4)        0.848   u_dut/u_comb/div4_r3<6>
+    SLICE_X18Y12.COUT    Tdxcy                 0.121   u_dut/u_comb/Msub_div4_d2_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d2_cy<7>
+    SLICE_X18Y13.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d2_cy<7>
+    SLICE_X18Y13.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d2_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d2_cy<11>
+    SLICE_X18Y14.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d2_cy<11>
+    SLICE_X18Y14.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r2<5>
+                                                       u_dut/u_comb/Msub_div4_d2_xor<13>
+    SLICE_X18Y14.D4      net (fanout=36)       0.847   u_dut/u_comb/div4_d2<13>
+    SLICE_X18Y14.D       Tilo                  0.235   u_dut/u_comb/div4_r2<5>
+                                                       u_dut/u_comb/Mmux_div4_r2201
+    SLICE_X16Y14.CX      net (fanout=2)        0.941   u_dut/u_comb/div4_r2<5>
+    SLICE_X16Y14.COUT    Tcxcy                 0.117   u_dut/u_comb/Msub_div4_d1_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d1_cy<7>
+    SLICE_X16Y15.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d1_cy<7>
+    SLICE_X16Y15.COUT    Tbyp                  0.093   u_dut/u_comb/Msub_div4_d1_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d1_cy<11>
+    SLICE_X16Y16.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d1_cy<11>
+    SLICE_X16Y16.BMUX    Tcinb                 0.310   u_dut/u_comb/div4_r0<6>
+                                                       u_dut/u_comb/Msub_div4_d1_xor<13>
+    SLICE_X17Y13.B6      net (fanout=27)       0.652   u_dut/u_comb/div4_d1<13>
+    SLICE_X17Y13.B       Tilo                  0.259   u_dut/u_comb/div4_r2<1>
+                                                       u_dut/u_comb/Mmux_div4_r1501
+    SLICE_X14Y16.DX      net (fanout=5)        0.923   u_dut/u_comb/div4_r1<2>
+    SLICE_X14Y16.COUT    Tdxcy                 0.121   u_dut/u_comb/Msub_div4_d0_cy<3>
+                                                       u_dut/u_comb/Msub_div4_d0_cy<3>
+    SLICE_X14Y17.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d0_cy<3>
+    SLICE_X14Y17.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d0_cy<7>
+                                                       u_dut/u_comb/Msub_div4_d0_cy<7>
+    SLICE_X14Y18.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d0_cy<7>
+    SLICE_X14Y18.COUT    Tbyp                  0.091   u_dut/u_comb/Msub_div4_d0_cy<11>
+                                                       u_dut/u_comb/Msub_div4_d0_cy<11>
+    SLICE_X14Y19.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_d0_cy<11>
+    SLICE_X14Y19.BMUX    Tcinb                 0.277   u_dut/u_comb/div4_r0<2>
+                                                       u_dut/u_comb/Msub_div4_d0_xor<13>
+    SLICE_X12Y18.B3      net (fanout=46)       0.787   u_dut/u_comb/div4_d0<13>
+    SLICE_X12Y18.COUT    Topcyb                0.483   u_dut/u_comb/Msub_div4_bmr_cy<3>
+                                                       u_dut/u_comb/Msub_div4_bmr_lut<1>
+                                                       u_dut/u_comb/Msub_div4_bmr_cy<3>
+    SLICE_X12Y19.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_div4_bmr_cy<3>
+    SLICE_X12Y19.BMUX    Tcinb                 0.310   u_dut/u_comb/Msub_div4_bmr_cy<7>
+                                                       u_dut/u_comb/Msub_div4_bmr_cy<7>
+    SLICE_X12Y16.B6      net (fanout=3)        1.068   u_dut/u_comb/div4_bmr<5>
+    SLICE_X12Y16.COUT    Topcyb                0.483   u_dut/u_comb/Msub_GND_3_o_unary_minus_88_OUT_cy<7>
+                                                       u_dut/u_comb/Msub_GND_3_o_unary_minus_88_OUT_lut<5>
+                                                       u_dut/u_comb/Msub_GND_3_o_unary_minus_88_OUT_cy<7>
+    SLICE_X12Y17.CIN     net (fanout=1)        0.003   u_dut/u_comb/Msub_GND_3_o_unary_minus_88_OUT_cy<7>
+    SLICE_X12Y17.AMUX    Tcina                 0.220   u_dut/u_comb/GND_3_o_unary_minus_88_OUT<11>
+                                                       u_dut/u_comb/Msub_GND_3_o_unary_minus_88_OUT_xor<11>
+    SLICE_X11Y17.B5      net (fanout=1)        0.679   u_dut/u_comb/GND_3_o_unary_minus_88_OUT<8>
+    SLICE_X11Y17.CLK     Tas                   0.373   u_dut/result_1<10>
+                                                       u_dut/u_comb/Mmux_result_1_w111
+                                                       u_dut/result_1_8
+    -------------------------------------------------  ---------------------------
+    Total                                     72.691ns (23.063ns logic, 49.628ns route)
+                                                       (31.7% logic, 68.3% route)
+
+--------------------------------------------------------------------------------
+================================================================================
+
+Timing summary:
+---------------
+
+Timing errors: 109  Score: 6016976  (Setup/Max: 6016976, Hold: 0)
+
+Constraints cover 14138803208689139991634901024309034090496 paths, 0 nets, and 4121 connections
+
+Design statistics:
+   Minimum period:  72.720ns{1}   (Maximum frequency:  13.751MHz)
+
+
+------------------------------------Footnotes-----------------------------------
+1)  The minimum period statistic assumes all single cycle delays.
+
+Analysis completed Wed Nov 25 12:12:37 2026 
+--------------------------------------------------------------------------------
+
+Trace Settings:
+-------------------------
+Trace Settings 
+
+Peak Memory Usage: 412 MB
+
+
+

@@ -1,0 +1,391 @@
+# Boards and build flows
+
+`python -m siliconize design.py --board <your-board>` wraps the compiled function in a UART bridge for
+that board and writes its constraints and build scripts. `--list-boards` shows the registry.
+
+```console
+python -m siliconize --list-boards
+python -m siliconize examples/add.py --board icebreaker --sim --build     # simulate, then build a bitstream
+python -m siliconize examples/add.py --board tangnano9k --toolchain gowin  # only the Gowin EDA flow
+```
+
+## What is tested, and how far
+
+Every board's wrapper passes the board-level UART testbench in Verilator (identity record,
+tagged calls, stop-and-wait and pipelined phases, LEDs; a one-cycle design and a multi-cycle
+FSM). The *flows* differ:
+
+| Board | FPGA | Clock | Link | Flow(s) | Status |
+|---|---|---|---|---|---|
+| `mojo_v3` | Spartan-6 XC6SLX9-2TQG144 | 50 MHz | ATmega32U4, 500 kbaud, busy line | `ise` | **run on real hardware** (hardware regression, [HW_RESULTS.md](HW_RESULTS.md)) |
+| `icebreaker` | iCE40UP5K-SG48 | 12 MHz | FT2232H, 115200 | `icestorm` ✅, `radiant` ⚠️ | bitstream built in the test suite; no hardware run |
+| `ulx3s_12f/25f/45f/85f` | ECP5 LFE5U-xxF-6BG381C | 25 MHz | FT231X, 115200 | `trellis` ✅, `diamond` ⚠️ | 85F bitstream built in the test suite; no hardware run |
+| `tangnano9k` | GW1NR-LV9QN88PC6/I5 | 27 MHz | BL702, 115200 | `apicula` ✅, `gowin` ⚠️ | bitstream built in the test suite; no hardware run |
+| `arty_a7_35` | Artix-7 XC7A35T-1L CSG324 | 100 MHz | FT2232HQ, 115200 | `vivado` ⚠️ | generated only |
+| `basys3` | Artix-7 XC7A35T-1 CPG236 | 100 MHz | FT2232HQ, 115200 | `vivado` ⚠️ | generated only |
+| `max1000` | MAX 10 10M08SAU169C8G | 12 MHz | FT2232H, 115200 | `quartus` ⚠️ | generated only; UART pins from LiteX only |
+| (none) | Microchip PolarFire etc. | | | `libero` ⚠️ | generator only, no board registered |
+
+✅ = siliconize runs the generated script end to end to a bitstream (`tests/test_boards.py`;
+Yosys + nextpnr + the packer from the `yowasp-*` / `apycula` Python packages) and checks that
+nextpnr's timing meets the board clock. ISE runs in Docker.
+⚠️ = **UNTESTED**: the vendor tool was not available. The files say so in their first line and
+the CLI prints it. The only check is syntax level: every Tcl file (build script, XDC, SDC, QSF,
+PDC) is evaluated by `tclsh` in a safe interpreter with all vendor commands stubbed out, which
+catches quoting/bracing mistakes and unbraced bus indices (`led[0]` would be a command
+substitution). Command names and options follow the vendors' documentation but have never been
+executed.
+
+Measured with `--build --leds` (nextpnr 0.11.1 via yowasp, seed 1; Fmax is nextpnr's post-route
+estimate for the whole board design, target = the board clock):
+
+| Board / flow | design | Fmax | Resources |
+|---|---|---|---|
+| iCEBreaker / icestorm | add | 33.9 MHz (12) | 880/5280 LC |
+| | neuron | 30.8 MHz (12) | 1442/5280 LC, 2/8 DSP |
+| | gcd | 33.9 MHz (12) | 950/5280 LC |
+| ULX3S 85F / trellis | add | 139.7 MHz (25) | 814 LUT4 + 184 FF of 83640, 48 RAMW |
+| | neuron | 49.0 MHz (25) | 1206 LUT4 + 222 FF, 72 RAMW, 3 MULT18 |
+| | gcd | 133.9 MHz (25) | 843 LUT4 + 192 FF, 40 RAMW |
+| Tang Nano 9K / apicula | add | 97.5 MHz (27) | 885/8640 LUT4, 470 DFF, 48 RAM16SDP4 |
+| | neuron | 47.3 MHz (27) | 1307 LUT4, 652 DFF, 72 RAM16SDP4, 2 MULT9X9 |
+| | gcd | 80.0 MHz (27) | 900 LUT4, 430 DFF, 40 RAM16SDP4 |
+
+The iCEBreaker caps the credit at `fifo_depth=8` (the others 64). The figures above were measured
+with wrapper 3.x (FIFOs in flip-flops / LUT-RAM); wrapper 4.0 (byte FIFOs in block RAM) has only been
+run through ISE and Yosys for the Mojo V3, not through these toolchains.
+
+**Pins.** Every pinout was copied from the source cited in the board file (`sources=`), mostly
+the vendor's or the board project's own constraint file. Known doubts are in `notes=` and
+`--list-boards`/the CLI repeat that the board was never run with siliconize. The bitstream loaders are
+in the board catalog (`loader=`): the Mojo V3's own, and openFPGALoader for the others (see "Running the hardware regression on your board"). To use another programmer
+(`iceprog`, the vendor's tool), load the bitstream yourself, then run `python -m siliconize.host <name>_board.json
+--port /dev/ttyUSB1` (the host checks the board's design identity before any call, see below).
+
+## Running on a Mojo V3 (Spartan-6 XC6SLX9)
+
+`--board mojo_v3` wraps the design in a UART bridge to the board's USB port (via the on-board
+ATmega32U4 at 500 kbaud) and shows the low 8 bits of the result on the LEDs.
+
+1. **Build the bitstream** with Xilinx ISE 14.7 (the only toolchain that supports Spartan-6; the
+   free WebPACK licence covers the XC6SLX9): `build/build_ise.sh` → `build/ise/mojo_top.bin`.
+   Without a native install the script runs ISE inside a Docker image that you provide and name
+   with `ISE_IMAGE=...` (there is no default image).
+2. **Load it** with the Mojo Loader (Embedded Micro / Alchitry), or `--load` below.
+3. **Check it against Python on the real chip:**
+   ```console
+   python -m siliconize.host build/add_board.json --port /dev/ttyACM0             # golden vectors
+   python -m siliconize.host build/add_board.json --port /dev/ttyACM0 --call 200 100
+   python -m siliconize.host build/add_board.json --port /dev/ttyACM0 --identify  # which design is loaded?
+   ```
+
+**The board identifies its design.** Link protocol 4 (below): every
+call frame is a tag byte `1ttttttt` plus the arguments packed little-endian (first parameter in
+the lowest bits) plus a CRC-16, and the board answers with the same tag plus the results plus a
+CRC-16. Before any call the
+host sends IDENTIFY (`0x49`); the board answers with a design hash baked into the bitstream
+(covering the design Verilog, the frame layout and the wrapper version). The host, the Device
+API and the pytest plugin refuse to run a board whose hash does not match (a stale bitstream),
+unless told `--no-verify` / `verify=False` / `--siliconize-no-verify`.
+
+**The link is checked and self-repairing.** A byte changed, lost or inserted on the USB-UART link
+cannot be delivered silently: the board drops and counts call frames with a bad CRC, and the host
+checks the CRC and tag of every result. A bad or missing result makes the host resynchronise
+(IDENTIFY barrier) and re-send the calls whose results are not yet verified (up to 3 attempts in
+a row without progress, then it raises); a faulty stream is restarted from its first element.
+The host prints how often this happened (`... 0 link retries`) and `scripts/hw_regress.py`
+records it per design in docs/HW_RESULTS.md.
+
+**Pipelined link.** The wrapper queues received frames in an input byte FIFO (block RAM; the design
+gets a call once its whole frame is in the input register and `in_ready` is high) and results in an
+output byte FIFO (drained by the UART transmitter, which pauses while the AVR raises `avr_rx_busy`).
+Both hold `fifo_depth` frames: 64 for small frames, fewer for wide ones (the number follows from the
+frame sizes and one RAMB16 per FIFO; recorded in `<name>_board.json`, docs/BOARDS.md). The design's
+`out_ready` is only pulsed once its result is in the output FIFO, which has room by construction, so
+results can never overflow it (output back-pressure stalls the design instead). The host uses
+*credit* flow control: it never has more than `fifo_depth` frames outstanding (sent but not yet
+answered), so the input FIFO cannot overflow either and the PC needs no handshake. `call_many` / the golden-vector check write frames back to back and read
+results as they arrive. The UART is then the limit: `add` (5 bytes each way: tag, arguments, CRC-16; 10
+bits per byte at 500 kbaud, full duplex) can do up to **10 000 calls/s**; real figures also depend on the USB round trip (at most `fifo_depth` calls per
+round trip) and, on the Mojo, the AVR's forwarding speed.
+
+## The link protocol (version 4)
+
+Defined once in [siliconize/boards/protocol.py](../siliconize/boards/protocol.py) and shared by the
+wrapper, its testbench, the simulated board and the host.
+
+| direction | bytes | meaning |
+|---|---|---|
+| host → FPGA | `1ttttttt` + IN_BYTES + CRC16 | call with 7-bit tag `t`; arguments little-endian, first parameter in the lowest bits |
+| FPGA → host | `1ttttttt` + OUT_BYTES + CRC16 | its result (always in call order) |
+| host → FPGA | `0x49` (`I`) | IDENTIFY |
+| FPGA → host | `I` `siliconize` ver status crc_errors hash[8] in[2] out[2] log2(depth) n name[n] CRC16 | identity record |
+| host → FPGA | `0x50` (`P`) | PING |
+| FPGA → host | `P` | answer to PING |
+| host → FPGA | other `0x00`–`0x7f` | reserved: ignored, sets status bit 1 |
+
+* **Identity.** The design hash is SHA-256 (first 64 bits) over the design Verilog with comments
+  and whitespace removed, the frame layout (ports, widths, signedness, fixed-point formats,
+  FIFO depth, baud, clock, board) and the wrapper version. It is baked into the bitstream as a
+  ROM and written to `<name>_board.json`. Before any call, `siliconize.host`, `Device(target="fpga")`
+  and the pytest plugin send IDENTIFY and refuse to run (`DesignMismatch`, exit code 2) unless
+  hash, frame sizes, FIFO depth and protocol match: the layout JSON for `python -m siliconize.host`,
+  the source *as it compiles now* for the Device API and pytest. A bitstream without the
+  protocol (built by an older siliconize) never answers and is refused too; a protocol-2 or -3 bitstream
+  (no CRC, CRC-8) is refused with a message to rebuild. Overrides:
+  `--no-verify`, `verify=False`, `--siliconize-no-verify`. `python -m siliconize.host ... --identify`
+  only asks.
+* **Barrier.** The wrapper answers IDENTIFY and PING only after every earlier call has been
+  answered, so the host also uses IDENTIFY to resynchronise after an error: everything before
+  the record is a stale result and is dropped.
+* **Flush (PING).** The Mojo's AVR USB firmware sends no zero-length packet, so when exactly a
+  multiple of 64 bytes is waiting the PC's driver withholds them until more data arrives (found
+  on real hardware). When the board goes quiet (50 ms on a real port) with answers
+  outstanding, the host sends PING (up to 3 per stall); the one-byte answer releases the
+  packet and is skipped. Because PING is a barrier, an answer to it while results are still
+  missing proves they were lost (immediate `LinkTimeout` instead of waiting). IDENTIFY uses the
+  same flush; the identity record itself is at most 57 bytes. No FIFO slot is needed, so the
+  full `fifo_depth` window is used. Protocol-1 bitstreams keep the earlier workaround (an extra
+  flush call, window `fifo_depth - 1`). `tests/test_device.py::test_host_survives_usb_without_zero_length_packets`
+  reproduces the withholding on the simulated board.
+* **CRC-16 on every frame** (protocol 4, wrapper 5.0; protocol 3 had a CRC-8, which let about 1
+  damaged frame in 200 through in a fault-injection fuzz under heavy byte loss). Each call and
+  result frame ends in two CRC bytes, high byte first: CRC-16/CCITT-FALSE, polynomial 0x1021,
+  initial value 0xFFFF, MSB first, no reflection, no final XOR (check value `0x29B1` for
+  `"123456789"`), over the header byte and the payload, so the CRC of a whole good frame is 0.
+  It catches every burst of up to 16 bits, every odd number of flipped bits and every 3-bit
+  error in frames up to about 4 000 bytes; anything else escapes with probability 1/65536
+  (`tests/test_link.py::test_damaged_frame_escape_rate_is_one_in_65536`). The identity record
+  carries its own CRC-16, over the version byte too: a record is accepted only when it checks. IDENTIFY, PING and the answer `P` are single
+  bytes without CRC: a damaged one is not answered (or answered wrongly) and is retried by the
+  host's timeout. The FPGA checks every call frame: a bad one is dropped (the design never sees
+  it, no result is produced), counted in a saturating 8-bit counter (`crc_errors` in the
+  identity record) and noted in status bit 2. A byte lost inside a frame leaves a partial frame
+  that the wrapper's ~1 ms timeout discards. The generated board testbench sends frames with a
+  flipped bit (header, payload, either CRC byte), an inserted byte and a lost byte, checks that none is
+  answered, that the counter is exact and that the next good call works.
+  *Cost:* three more bytes per frame in each direction (tag and CRC-16), so a call of `add` is 5 bytes
+  each way and the UART bound drops from 25 000 to 10 000 calls/s at 500 kbaud (the Mojo's AVR bridge, at about
+  1 900 calls/s, is the real limit). On the Mojo (ISE, 50 MHz, timing met, slowest path 8.4 ns of 20) the
+  wrapper grows by 26 flip-flops and 61 to 88 LUTs (`add`: 304 to 392 LUTs, 187 to 213 FFs; `neuron`: 448 to 509 LUTs, 235 to 261 FFs; 5720 LUTs available).
+  Going from CRC-8 to CRC-16 (wrapper 5.0) costs 34 to 65 more LUTs (ISE, timing met in every case): `add` 387 to 434,
+  `fir` 436 to 484, `iris_onnx` 1 545 to 1 579, `ocr8_cnn` 2 812 to 2 877, `fft64_loop` 5 546 to 5 561 (still fits, 1 430 of 1 430 slices as before).
+* **Retry.** Calls are pure functions, so re-sending is safe. When a result has a bad CRC, a wrong
+  tag, or does not arrive (timeout, or a PING answer proving it was lost), `Board.call_many`
+  resynchronises (waits out a partial frame, IDENTIFY as barrier: stale bytes are dropped) and
+  re-sends every call whose result is not yet verified. Each attempt that verifies at least one
+  more result starts the budget over; `MAX_RETRIES` (3) attempts in a row without progress raise
+  the last fault (`LinkCrcError`, `LinkError` or `LinkTimeout`, "still failing after 3 retries").
+  An error of the serial port itself (pyserial's `SerialException` or another `OSError`: a USB
+  hiccup, another program reading the port, the device dropping off the bus) is a fault like the
+  others: the host closes and reopens the port (waiting up to `Board.REOPEN_TIMEOUT`, 5 s, for a
+  device that re-enumerates; opening the port waits the same way, e.g. right after `--load`) and
+  retries. A resynchronisation that fails is a fault too, never an error of its own.
+  `Board.stats` counts `retries`, `crc_errors`, `timeouts`, `out_of_step`, `port_errors`, `resyncs` and
+  `fpga_crc_errors`; `python -m siliconize.host` prints "... 0 link retries" in its summary and
+  `scripts/hw_regress.py` records the count per design in docs/HW_RESULTS.md, so flakiness is
+  visible. A fault that the retries do not cure (and a bootloader error of `--load`) ends the host
+  with one line, `error: <cause> [<Board.stats summary>]`, and exit code 2, never a traceback
+  (`tests/test_host_faults.py` drives the host through a fake port that fails in all these ways).
+  A reply to IDENTIFY that is lost or fails its CRC is asked for again, as is a record whose
+  version byte names another protocol (its CRC is not one this siliconize can check), until every attempt does.
+* **Streams are restarted, not resumed.** A stream design is stateful, so a fault in a stream
+  (a bad output frame, a timeout) restarts the whole stream: the host sends an end marker
+  (which returns the design to its initial state), checks that the board answered it with its own
+  end marker frame (else sends it again), discards stale outputs and streams from the first
+  element, up to 3 times. Dropped *input* frames are invisible in the outputs, so after every
+  stream the host asks IDENTIFY and requires the board's `crc_errors` counter not to have moved
+  (the counter is saturating: at 255 the host can no longer tell and raises, reset the board).
+  Outputs are only returned once a whole stream passed all checks.
+* **Tags.** Every result carries its call's tag; the host checks each one, so a lost, extra or
+  stale byte raises `LinkError` instead of shifting results silently.
+* **Status byte**: bit 0 = a frame was dropped because the input FIFO was full (a host broke the
+  credit rule), bit 1 = a reserved header byte arrived, bit 2 = a call frame was dropped for a bad
+  CRC. Sticky until reset.
+* **Output back-pressure** (wrapper 2.3): the design's `out_ready` is only pulsed once its result
+  has been copied into the output FIFO, and the copy only starts while fewer than FIFO_DEPTH frames
+  are in it, so the output FIFO can never overflow; a design whose results pile up stalls. The tags
+  of the calls between the design's input and the UART live in a FIFO_DEPTH-entry ring, and a frame
+  is handed to the design only while fewer than FIFO_DEPTH calls are in that window (this replaces
+  the former `inflight`/`reserved` accounting; a host keeping the credit rule never hits it).
+* **Byte FIFOs in block RAM** (wrapper 4.0; the wire protocol was unchanged at that point). Earlier
+  wrappers held every frame about six times in flip-flops or LUT-RAM (frame assembler, input FIFO
+  entries, input register, output FIFO entries, output shift register), so wide frames (a
+  128-byte matmul call) did not fit a small device. Now each direction is one byte-wide FIFO, one
+  array with a synchronous write and a synchronous registered read (inferred as RAMB16/RAMB8 by
+  ISE and Yosys, no vendor primitive):
+  * *Input.* Received bytes (the header byte `1ttttttt`, then the payload) are written straight into
+    the input FIFO at a tentative pointer; the frame is counted only when its CRC byte checks, so a
+    bad frame (or a partial frame discarded by the ~1 ms timeout) is forgotten by moving the pointer
+    back. A frame arriving while FIFO_DEPTH frames wait is not stored and flagged in the status byte.
+    The input register `hold_frame` (with `hold_tag`) is the only full-width copy: it is filled one
+    byte per cycle from the FIFO and `in_valid` goes to the design only when a whole frame is in it.
+  * *Output.* When the design has a result, its bytes (the header byte first, then the payload) are
+    copied one per cycle into the output FIFO, then `out_ready` is pulsed (the design's outputs are
+    held until then, see siliconize/verilog.py); the frame is counted after its last byte. The UART
+    transmitter reads the bytes from the FIFO and adds the CRC-16 on the fly. IDENTIFY and PING
+    answers are produced as before; the bytes on the wire are identical to wrapper 3.x.
+  * *Depth is derived from the frame sizes*, no per-design flag: `fifo_depth` (the host's credit,
+    in the layout JSON and the identity record) is `RAM_BYTES // (max(in_bytes, out_bytes) + 1)`
+    with `RAM_BYTES = 2048` (one RAMB16), rounded down to a power of two, at most the board's
+    `fifo_depth` (default 64, the tag limit) and at least 2; each byte FIFO then has
+    `fifo_depth * (bytes + 1)` bytes rounded up to a power of two. E.g. `add`: 64 frames in
+    256-byte FIFOs; `matmul8_loop` (128 in, 152 out): 8 frames in two 2048-byte FIFOs.
+    `bridge.write_files(..., fifo_depth=N)` overrides it from Python (a power of two >= 2); there is no CLI switch.
+* **Stream designs** (generators over `Stream[T]`, layout `"stream": true`). Every frame is one
+  transfer: the element's fields, then the end flag (bit `in_end`); an end-marker frame has only
+  the flag set. Output frames carry the design's outputs and its end markers (flag at bit
+  `out_end`) with a running tag that restarts at 0 after every end marker. Outputs do not pair
+  with inputs, so the host's credit is per chunk: at most `fifo_depth` frames, then a PING, whose
+  answer means the chunk was consumed and every output before it sent. For the barrier the wrapper
+  knows a stream design is empty when nothing was taken or offered for longer than the design's
+  latency. On opening, the host ends any half-finished stream with an end-marker frame and
+  discards its outputs (IDENTIFY barrier). `python -m siliconize.host <name>_board.json` checks the
+  golden streams in `<name>_streams.json`; `--stream 1 2 3` runs one stream.
+
+Why a header byte per frame: data bytes can take any value, so a command needs either a
+per-frame header, byte stuffing (variable-length frames, more logic) or a timing-based window
+(fragile over USB, and a 1-byte design's frame would look like a command). One header byte is
+the simplest unambiguous choice and it also carries the tag. **Cost:** one byte per frame each
+way. `add` goes from 2 to 3 bytes per direction: the 500 kbaud UART limit drops from 25 000 to
+16 667 calls/s, `neuron` (4 in / 3 out → 5 / 4) from 12 500 to 10 000. The Mojo's measured
+~1 900 calls/s is set by the AVR's USB forwarding, not the UART; whether that bottleneck is
+per byte (then expect up to 33 % fewer calls/s for 2-byte designs) or per USB transfer
+(then no change) has to be measured on the board. Protocol 3 added a CRC-8 byte on top (`add` 4 bytes each way, 12 500 calls/s); protocol 4's CRC-16 makes it
+`add` 5 bytes each way (10 000 calls/s), `neuron` 7 in / 6 out (7 143 calls/s); the same measurement applies.
+
+## Cycle-level designs on a board's pins
+
+A design written as a generator over pins ([REFERENCE.md](REFERENCE.md), siliconize/cycle.py) has no host protocol: its pins
+*are* the interface. `siliconize design.py --top fn --board mojo_v3` writes `<fn>.v` (the pin top level, portable
+Verilog), `<fn>_mojo_v3.v` (the board top level `mojo_top`), `mojo_v3.ucf`, `build_ise.sh`, a board testbench and
+`<fn>_board.json`, and prints which design pin is on which package pin. Pins are bound by name
+(siliconize/boards/pins.py), never per design:
+
+| name | pin |
+|---|---|
+| `uart_rx` (In[UInt[1]]) / `uart_tx` (Out[UInt[1]]) | the USB-UART pins (Mojo: `avr_tx` P55 into the FPGA / `avr_rx` P59 out, high-Z until the AVR is ready) |
+| `led` (Out, up to 8 bits) / `led<i>` | the 8 LEDs |
+| `io<i>` | header pin i of `Board.header` |
+| anything else | the next free `io` pins in parameter order, a bus on consecutive ones |
+
+The board top level is the bridge's kind of wrapper: reset, `cclk` ready detection (the design is held in reset until
+the AVR is ready), unused pins constrained, `hiz` pins floating. Open-drain pins are `inout` there
+(`assign io3 = low ? 1'b0 : 1'bz`) with `PULLUP` in the UCF. The board testbench plays the USB-UART bridge at the
+board's baud rate: for a design with `uart_rx` and `uart_tx` pins it sends bytes and compares the answers with the
+Python model's (the *exchanges*, also in the layout JSON).
+
+**Mojo V3 header pins** (`Board.header`, `io0`..`io47`): the 48 pins that the Mojo IO Shield uses for its LEDs
+(`io_led[0..23]`: P97 P98 P94 P95 P92 P93 P87 P88 P84 P85 P82 P83 P80 P81 P11 P14 P15 P16 P17 P21 P22 P23 P24 P26)
+and DIP switches (`io_dip[0..23]`: P120 P121 P118 P119 P116 P117 P114 P115 P112 P111 P105 P104 P102 P101 P100 P99
+P79 P78 P75 P74 P67 P66 P58 P57), taken from a community project's `mojo.ucf` (the base project's ucf lists no header
+pins). **Not verified on a board**: the pins are named by FPGA package pin; match them to the Mojo's header labels
+with the board pinout / schematic before wiring anything to them.
+
+`python -m siliconize.host <fn>_board.json --port <port> --load <bitstream>` loads the bitstream (the documented
+loader) and runs the layout's exchanges over the USB serial port at the board's baud rate (a PASS needs exactly the
+Python model's answers and nothing else); `scripts/hw_regress.py uart_echo i2c_probe` does build, timing and board
+check. Measured (ISE, 50 MHz, whole board design): `uart_echo` 109 LUT / 71 FF, minimum period 6.0 ns;
+`i2c_probe` 278 LUT / 162 FF, 7.8 ns.
+
+**Concurrent processes** (siliconize/procs.py): a design made of several processes and channels has the same pins and
+the same board files as a single process (its top level `<fn>` has the design's pins; every process that reads a
+design pin has its own synchroniser, channel signals have none). `examples/concurrent.py`: `concurrent_echo` (UART
+receiver -> FIFO -> UART transmitter, the same exchanges as `uart_echo`) and `concurrent_probe` (UART -> I2C master
+-> UART, the answers of `i2c_probe`); `scripts/hw_regress.py concurrent_echo concurrent_probe`. Measured (ISE, 50 MHz,
+whole board design, built but not yet run on the board): `concurrent_echo` 173 LUT / 109 FF, 5.3 ns; `concurrent_probe`
+353 LUT / 222 FF, 7.8 ns.
+
+## Running the hardware regression on your board
+
+`scripts/hw_regress.py` builds every reference design for a board, loads it and checks it against the Python
+golden vectors. It is one path for every board: what differs (the build flow, the loader) comes from the board
+catalog and `siliconize/vendors/flows.py`, so it works with any board that has a *tested* build flow
+(`python -m siliconize --list-boards`: `icestorm`, `trellis`, `apicula`, `ise`; boards with only
+untested flows, such as the Artix-7 boards, cannot be built by the script yet).
+
+```console
+$ pip install yowasp-yosys yowasp-nextpnr-ice40 yowasp-icepack     # the flow's tools (ECP5: ...-ecp5, -ecppack; Gowin: ...-himbaechel-gowin, apycula)
+$ python scripts/hw_regress.py --board icebreaker add fir          # build + timing only: no board needed
+$ python scripts/hw_regress.py --board icebreaker --port /dev/ttyUSB1 --jobs 4   # all designs, on the board
+```
+
+For each design it compiles with `--board B` and simulates, builds with the same flow as `--board B --build`
+(cached by a hash of the generated sources), takes the timing verdict, Fmax and resources **from that flow's own
+report**, loads the bitstream into the board's volatile memory and runs `python -m siliconize.host` against it.
+Builds run `--jobs N` at a time; the board checks run one at a time.
+`--port` is the board's UART (the USB-serial port the bridge shows up as); without it, or with `--no-board`, nothing
+touches a board. The results go to `build/hw_regress/HW_RESULTS.md` and `results.json` (never into `docs/`):
+
+| Design | Result | Timing met | Fmax (MHz) | LUTs | FFs | DSP/mult | BRAM | Build | Link retries | Board (vs Python) |
+|---|---|---|---|---|---|---|---|---|---|---|
+
+Resources are what the flow reports: LUTs (an iCE40 logic cell counts as one; ISE: slice LUTs, ECP5: `TRELLIS_COMB`,
+Gowin: `LUT4`), flip-flops (`-` where the flow does not report them separately, as for iCE40), DSP blocks or
+multipliers, block RAMs. "Timing met" is the flow's verdict at the board clock (ISE: `trce`; nextpnr: Fmax at least
+the target). "Build" says whether the bitstream was built or taken from the cache.
+
+**Loaders.** `siliconize.boards.load_bitstream` dispatches on the board's `loader`, and always loads to volatile memory
+(FPGA RAM/SRAM) unless `--flash` is given on the host command line:
+
+| Board | `loader` | openFPGALoader `-b` name | name checked? |
+|---|---|---|---|
+| `mojo_v3` | `mojo` (its own AVR loader, RAM only, `--flash` for SPI flash) | - | run on hardware |
+| `icebreaker` | `openfpgaloader:icebreaker` | `icebreaker` | **unverified** |
+| `ulx3s_12f/25f/45f/85f` | `openfpgaloader:ulx3s` | `ulx3s` | **unverified** |
+| `tangnano9k` | `openfpgaloader:tangnano9k` | `tangnano9k` | **unverified** |
+| `arty_a7_35` | `openfpgaloader:arty_a7_35t` | `arty_a7_35t` | **unverified** |
+| `basys3` | `openfpgaloader:basys3` | `basys3` | **unverified** |
+| `max1000` | `openfpgaloader:max1000` | `max1000` | **unverified** |
+
+The openFPGALoader names are from its documentation as remembered, not checked against an installed copy: confirm yours
+with `openFPGALoader --list-boards` and fix `loader=` in `siliconize/boards/catalog.py` if it differs. The command is
+`openFPGALoader -b <name> -m <bitstream>` (`-m`: SRAM; `-f` only with `--flash`). siliconize finds the system binary
+`openFPGALoader` or the pip package's `openfpgaloader-cli`, and tells you how to install it if neither is there.
+
+**Contributing your results.** See "Contributing results for another board" in [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## How to add a board
+
+A board is a `Board(...)` value; add it to `siliconize/boards/catalog.py` (and to `BOARDS` at the
+bottom). Example (the iCEBreaker):
+
+```python
+Board(
+    name="icebreaker", title="1BitSquared iCEBreaker", vendor="lattice", family="ice40",
+    part="iCE40UP5K-SG48", clock_hz=12_000_000, bridge="FTDI FT2232H (channel B)",
+    toolchains=("icestorm", "radiant"), fifo_depth=8,
+    device={"nextpnr-ice40": ["--up5k", "--package", "sg48"], "yosys": "-dsp",
+            "radiant": {"part": "iCE40UP5K-SG48I", "performance": "High-Performance_1.2V"}},
+    sources=("https://github.com/icebreaker-fpga/icebreaker-verilog-examples/.../icebreaker.pcf",),
+    ports=(
+        Port("CLK", "clock", ("35",), comment="12 MHz"),
+        Port("RX", "uart_rx", ("6",)),            # into the FPGA (the bridge's TX)
+        Port("TX", "uart_tx", ("9",)),            # out of the FPGA
+        Port("LED_N", "led", ("11", "37"), active_low=True),
+    ),
+)
+```
+
+* **Ports** have a role (see `siliconize/boards/spec.py`): exactly one `clock`, `uart_rx`,
+  `uart_tx`; optional `reset` (else a 16-cycle power-on reset), `ready` (Mojo `cclk`:
+  must be high `ready_cycles` cycles before the UART transmits; with `tx_hiz_until_ready` the
+  TX pin floats until then), `uart_busy` (pauses the transmitter), `led` (a bus), `hiz`
+  (outputs tied to `z`), `unused` (inputs that are only constrained). Pins are listed bit 0
+  first; `iostandard`/`pull` per port or board-wide.
+* **Toolchains** are names from `siliconize/vendors/flows.py` (`ise`, `icestorm`, `trellis`,
+  `apicula`, `vivado`, `quartus`, `radiant`, `diamond`, `gowin`, `libero`); `device` holds the
+  tool-specific device names they need (see the existing boards).
+* **Loader**: `loader="openfpgaloader:<name>"` with the name openFPGALoader's `-b` takes (check it with
+  `openFPGALoader --list-boards`), or a loader of your own in `siliconize/boards/__init__.py:load_bitstream`.
+* **`usb_ids`**: the USB (vendor, product) pairs of the serial bridge, how `@siliconize.hardware` finds the port
+  (`siliconize.boards.find_ports`). Read them from a real board (`lsusb`); say in a comment when they are only the chip's defaults.
+* **Cite the source** of every pin in `sources`, and put anything you could not confirm in
+  `notes`. Keep `hardware_tested=False` until someone has run `python -m siliconize.host` on one.
+* `baud` must be reachable from the clock within 1 % (the wrapper counts whole clock cycles
+  per bit); 115200 is the default.
+* Then run `pytest tests/test_boards.py`: add the board to `DISTINCT` there to simulate it
+  and check its constraints, and to `OPEN_FLOWS` if its flow is an open one.
+
+Changing the wrapper's logic: bump `protocol.WRAPPER_VERSION` (it is part of the hash) and
+regenerate `tests/golden/*.v`, which pin the Mojo V3 wrapper verified on hardware.

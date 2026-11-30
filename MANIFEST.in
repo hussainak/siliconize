@@ -1,0 +1,3 @@
+include LICENSE NOTICE README.md DISCLAIMER.md CONTRIBUTING.md
+graft siliconize
+global-exclude __pycache__ *.py[cod] .DS_Store

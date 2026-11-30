@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+# Release pipeline: build -> TestPyPI -> install from TestPyPI and smoke-test -> PyPI -> install from PyPI
+# and smoke-test. Needs the repository secrets TEST_PYPI_API_TOKEN and PYPI_API_TOKEN and the
+# environments `testpypi` and `pypi` (add required reviewers to `pypi` for a manual gate).
+name: publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      testpypi-only:
+        description: "Stop after the TestPyPI upload and its install check (do not publish to PyPI)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'hussainak/siliconize'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Read the version from pyproject.toml
+        id: meta
+        run: |
+          version=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: The release tag must be v<version>
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::release tag $TAG does not match pyproject.toml version $VERSION (expected v$VERSION)"
+            exit 1
+          fi
+      - name: Build sdist and wheel
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  testpypi:
+    if: github.repository == 'hussainak/siliconize'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: testpypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          password: ${{ secrets.TEST_PYPI_API_TOKEN }}
+          skip-existing: true
+
+  verify-testpypi:
+    if: github.repository == 'hussainak/siliconize'
+    needs: [build, testpypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install from TestPyPI (retry while the index catches up)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m venv /tmp/venv
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if /tmp/venv/bin/pip install --no-cache-dir \
+                 --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ \
+                 "siliconize[sim]==$VERSION"; then
+              exit 0
+            fi
+            echo "attempt $i failed; waiting for the index"; sleep 30
+          done
+          echo "::error::siliconize==$VERSION did not become installable from TestPyPI"; exit 1
+      - name: Smoke test
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          /tmp/venv/bin/siliconize --version | grep -F "$VERSION"
+          /tmp/venv/bin/siliconize --help
+          /tmp/venv/bin/siliconize --list-boards
+          printf 'from siliconize import UInt\n\ndef add(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n' > add.py
+          /tmp/venv/bin/siliconize add.py --board icebreaker --quick -o out
+
+  pypi:
+    if: github.repository == 'hussainak/siliconize' && (github.event_name == 'release' || !inputs.testpypi-only)
+    needs: [build, verify-testpypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  verify-pypi:
+    if: github.repository == 'hussainak/siliconize'
+    needs: [build, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install from PyPI (retry while the index catches up)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m venv /tmp/venv
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if /tmp/venv/bin/pip install --no-cache-dir "siliconize[sim]==$VERSION"; then
+              exit 0
+            fi
+            echo "attempt $i failed; waiting for the index"; sleep 30
+          done
+          echo "::error::siliconize==$VERSION did not become installable from PyPI"; exit 1
+      - name: Smoke test
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          /tmp/venv/bin/siliconize --version | grep -F "$VERSION"
+          /tmp/venv/bin/siliconize --help
+          /tmp/venv/bin/siliconize --list-boards
+          printf 'from siliconize import UInt\n\ndef add(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n' > add.py
+          /tmp/venv/bin/siliconize add.py --board icebreaker --quick -o out

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 190" font-family="sans-serif" font-size="12.5">
+  <rect width="900" height="190" fill="#f6f8fa" stroke="#9aa4b2"/>
+  <rect y="164" width="900" height="26" fill="#2a6fdb"/>
+  <g fill="#fff"><text x="12" y="181">Board: iCEBreaker (iCE40 UP5K)   |   Build</text><text x="330" y="181">Run on board</text><text x="460" y="181">LUT 41% | DSP 2/8</text></g>
+  <rect x="8" y="40" width="300" height="94" fill="#fff" stroke="#9aa4b2"/>
+  <g fill="#222"><text x="18" y="58" font-weight="bold">Select a board</text>
+    <text x="18" y="78">Arty A7-35T      xilinx   vivado</text>
+    <text x="18" y="96">iCEBreaker       lattice  icestorm</text>
+    <text x="18" y="114">ULX3S (85F)      lattice  trellis</text>
+    <text x="18" y="130" fill="#888">... (siliconize --list-boards)</text></g>
+  <rect x="330" y="40" width="550" height="94" fill="#fff" stroke="#9aa4b2"/>
+  <g fill="#222" font-family="monospace" font-size="12"><text x="342" y="60">run on icebreaker: mac8</text>
+    <text x="342" y="80">  results matched: 4096 of 4096 against Python</text>
+    <text x="342" y="100">  1980 calls/s, 64 in flight</text>
+    <text x="342" y="120"><tspan fill="#1a7f37">  0 link retries</tspan></text></g>
+</svg>
