@@ -7,6 +7,7 @@ self-checking testbench with the model's outputs for every cycle) = the Xilinx X
 I2C master / target are also run against each other (Python and RTL).
 """
 
+import re
 import random
 
 import pytest
@@ -434,7 +435,7 @@ def test_board_simulation_and_lint(tmp_path, capsys, src, top):
 
     assert main([str(src), "--top", top, "-o", str(tmp_path), "--board", "mojo_v3", "--sim", "--lint", "--vectors", "300"]) == 0
     out = capsys.readouterr().out
-    assert "board simulation (verilator, UART at 500000 baud): PASS" in out, out[-1500:]
+    assert re.search(r"board simulation \((verilator|iverilog), UART at 500000 baud\): PASS", out), out[-1500:]
     (tmp_path / "both.v").write_text((tmp_path / f"{top}.v").read_text() + (tmp_path / f"{top}_mojo_v3.v").read_text())
     r = lint(tmp_path, "both.v", "mojo_top")
     assert r.ok, r.summary

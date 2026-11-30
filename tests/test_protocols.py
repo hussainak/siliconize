@@ -8,6 +8,7 @@ random ones.  The loopbacks check the pairs against each other: bytes -> UART li
 (address, data) -> I2C waveform -> decoded bytes.
 """
 
+import re
 import random
 
 import pytest
@@ -148,7 +149,7 @@ def test_board_simulation_many_narrow_outputs(tmp_path, capsys, top):
     src = UART if top.startswith("uart") else I2C
     assert main([str(src), "--top", top, "-o", str(tmp_path), "--board", "mojo_v3", "--sim", "--vectors", "200"]) == 0
     out = capsys.readouterr().out
-    assert "board simulation (verilator, UART at 500000 baud): PASS" in out, out[-1500:]
+    assert re.search(r"board simulation \((verilator|iverilog), UART at 500000 baud\): PASS", out), out[-1500:]
 
 
 @needs_sim
@@ -163,7 +164,7 @@ def test_board_check_decodes_real_frames(tmp_path, capsys, top, least):
 
     src = UART if top.startswith("uart") else I2C
     assert main([str(src), "--top", top, "-o", str(tmp_path), "--board", "mojo_v3", "--sim"]) == 0
-    assert "board simulation (verilator, UART at 500000 baud): PASS" in capsys.readouterr().out
+    assert re.search(r"board simulation \((verilator|iverilog), UART at 500000 baud\): PASS", capsys.readouterr().out)
     layout = json.loads(next(tmp_path.glob("*_board.json")).read_text())
     golden = json.loads((tmp_path / layout["golden_streams"]).read_text())
     assert sum(len(o) for o in golden["outputs"]) >= least
