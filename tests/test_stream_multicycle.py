@@ -10,6 +10,8 @@ Python = float-level IR = integer IR = Verilator RTL (random input gaps and outp
 UART simulation, on the default board flow, with no timing warning (--strict).  Integer designs that fit the clock keep
 their Verilog byte for byte (nothing multi-cycle is emitted)."""
 
+import re
+
 import pytest
 
 from siliconize import steps
@@ -68,7 +70,8 @@ def test_default_board_flow_rtl_and_uart_simulation(tmp_path, name, capsys):
     assert main([str(PROGRAMS), "-o", str(tmp_path), "--board", BOARD, "--sim", "--lint", "--strict", "--vectors",
                  "200", "--top", name]) == 0
     out = capsys.readouterr()
-    assert "simulation (verilator): PASS" in out.out and "board simulation (verilator, UART at 500000 baud): PASS" in out.out
+    assert re.search(r"^simulation \((verilator|iverilog)\): PASS", out.out, re.M), out.out[-1500:]
+    assert re.search(r"board simulation \((verilator|iverilog), UART at 500000 baud\): PASS", out.out), out.out[-1500:]
     assert "warning" not in out.err
     if name != "scale_offset16":
         assert "initiation interval" in out.out

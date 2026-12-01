@@ -297,10 +297,22 @@ FAKE = {
 }
 
 
-def test_lowering_splices_the_integer_algorithm(tmp_path, monkeypatch):
-    """The fop nodes are replaced by the integer graphs of function_source, and Verilator agrees with Python."""
+@pytest.fixture
+def fake_algorithms(monkeypatch):
+    """function_source replaced by the stand-ins of FAKE. Every cache built from function_source is cleared before and
+    after, so the stand-ins never leak into later tests of the same worker (they did: neg of a NaN flipped its sign)."""
+    def clear():
+        floats._callee.cache_clear()
+        softfloat._compiled.cache_clear()
+    clear()
     monkeypatch.setattr(softfloat, "function_source", lambda fmt, op, int_type=None, to=None: FAKE[op])
-    floats._callee.cache_clear()
+    yield
+    monkeypatch.undo()
+    clear()
+
+
+def test_lowering_splices_the_integer_algorithm(tmp_path, fake_algorithms):
+    """The fop nodes are replaced by the integer graphs of function_source, and Verilator agrees with Python."""
     src = write(tmp_path, "def f(x: Float32) -> Float32:\n    return abs(-x)\n")
     graph, compiler = compile_file(src, "f")
     assert not any(n.op == "fop" for n in graph.live_nodes()) and graph.float_ir is not None
