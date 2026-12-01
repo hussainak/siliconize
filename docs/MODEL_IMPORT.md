@@ -733,8 +733,9 @@ qm = ml.from_torch(Block().eval(), calib_x)        # or export to ONNX (opset_ve
 ```
 
 A complete model, trained and compared against the float one: `examples/ml/train_tiny_transformer.py` (token embedding,
-attention, LayerNorm, GELU MLP, residuals; test accuracy 0.997 float = int8). This example does not fit a small FPGA yet
-(about 67,000 LUTs on a Spartan-6 even with the weights in block RAM; docs/ML.md, "Transformer capacity").
+attention, LayerNorm, GELU MLP, residuals; test accuracy 0.997 float = int8). Generated for the target
+board (`--board`), it fits a small FPGA: every stage becomes a loop over tensors in RAM, and on a Spartan-6 XC6SLX9 the
+board design takes 4,900 of 5,720 LUTs, meets 50 MHz and matches Python on the board (docs/ML.md, "Transformer capacity").
 
 **Nonlinearities** (sigmoid, tanh, GELU in both forms, SiLU/Swish, HardSigmoid, HardSwish, LeakyReLU, ELU, Clip/ReLU6, Exp)
 are one lookup-table layer: 256 int8 entries computed exactly from the float function, in the generated module a constant

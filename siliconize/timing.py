@@ -97,6 +97,12 @@ def family(name: str | Family) -> Family:
 # whole difference is under ~350 LUTs (6% of the smallest supported device, 5720 LUTs), not worth
 # the serialised accesses and the load cycles. Estimate, the same for all families.
 RAM_MIN_BITS = 512
+# A list that the loop updates by a few indexed stores (``xs[i] = v``: the statistics a loop collects for a later
+# loop, the results of a row loop) is worth a RAM from half that size: in registers every element needs its own write
+# decode and the reads a multiplexer, and in a RAM the few accesses serialise at little cost. A list rewritten
+# as a whole every iteration (a shifted or swapped list) keeps the bigger limit: its accesses would all serialise.
+RAM_MIN_BITS_STORED = 256
+STORED_LIST_WRITES = 2          # indexed stores per iteration up to which the smaller limit applies
 
 
 # -- primitives ------------------------------------------------------------------------------

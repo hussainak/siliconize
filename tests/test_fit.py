@@ -25,7 +25,7 @@ LIMIT = DEVICES["xc6slx9"]["luts"]
 
 
 def _estimate(d):
-    return fit.estimate(fit.Measure(d["yosys_luts"], d["yosys_ffs"], d["yosys_carry"]))
+    return fit.estimate(fit.Measure(d["yosys_luts"], d["yosys_ffs"], d["yosys_carry"], d["rom_bits"]))
 
 
 @pytest.mark.parametrize("name", sorted(DATA))
@@ -45,6 +45,20 @@ def test_estimate_is_not_wildly_pessimistic():
     ratios = [_estimate(d) / d["ise_luts"] for n, d in DATA.items() if n not in ("aes128", "numpy_dot_wrapping")]
     # (those two are ROM-heavy: ISE needs a third of the LUTs Yosys counts)
     assert max(ratios) < 1.5 and sum(ratios) / len(ratios) < 1.25, ratios
+
+
+def test_rom_tables_are_credited_and_the_tiny_transformer_fits():
+    """XST puts a `case` ROM into block RAM where Yosys counts it as LUTs: without the credit the tiny transformer
+    (49 kbit of tables, ISE map 4,900 of 5,720) is refused at about 5,900."""
+    d = DATA["tiny_transformer"]
+    assert d["ise_luts"] < LIMIT and _estimate(d) <= LIMIT < _estimate(d) - fit.PER_ROM_BIT * d["rom_bits"]
+
+
+def test_rom_bits_counts_constant_case_tables():
+    v = "\n".join(["reg [7:0] t;", "always @(*) begin", "case (a)", *[f"    4'd{i}: t = 8'sh{i};" for i in range(16)],
+                   "endcase", "end", "reg [3:0] u;", "always @(*) begin", "case (b)", "    1'd0: u = 4'd1;", "    1'd1: u = 4'd2;",
+                   "endcase", "end"])
+    assert fit.rom_bits(v) == 16 * 8                       # (a table of two arms is a multiplexer, not a ROM)
 
 
 def test_fft64_loop_fits_and_is_the_biggest():

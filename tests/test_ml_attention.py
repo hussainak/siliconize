@@ -291,16 +291,18 @@ def test_committed_tiny_transformer_runs_as_python():
 
 @pytest.mark.slow
 def test_committed_tiny_transformer_is_the_loop_layout_and_matches_in_rtl(tmp_path):
-    """The full-size example (M13.9a): the layout decision put every Dense / MatMul / norm / Softmax stage in a loop (with the
-    weights in block RAM), and Python = IR = Verilator RTL, bit for bit, on random token sequences."""
+    """The full-size example (M13.9a, M13.10): generated for the ECP5-25F, the layout decision put the Dense (weights in block
+    RAM), MatMul, norm, Softmax, table and Add stages in loops over RAM tensors (the output layer and the embedding stay
+    unrolled: the model fits), and Python = IR = Verilator RTL, bit for bit, on random token sequences."""
     from pathlib import Path
 
     from .test_ml import _load, _simulate_module
 
     path = Path(__file__).resolve().parents[1] / "examples/ml/tiny_transformer_fpga.py"
     src = path.read_text()
-    assert src.count("= _dense_rom(") == 5 and src.count("= _matmul_rom(") == 2
-    assert src.count("= _softmax_rows(") == 1 and src.count("= _norm_rows(") == 2
+    assert src.count("= _dense_rom(") == 4 and src.count("= _matmul_rom(") == 2
+    assert src.count("= _softmax_apply(") == 1 and src.count("= _norm_apply(") == 2
+    assert src.count("= _add_loop(") == 3 and src.count("= _lut_loop(") == 1
     assert "_matmul(" not in src.replace("_matmul_rom(", "")        # no unrolled MatMul left
     mod = _load(path)
     hw = _simulate_module(tmp_path, path, vectors=12)             # RTL against the Python function (golden outputs)
@@ -308,3 +310,64 @@ def test_committed_tiny_transformer_is_the_loop_layout_and_matches_in_rtl(tmp_pa
     for args, exp in zip(inputs, golden_outputs(mod.tiny_transformer, hw, inputs)):
         got = hw.interpret(*args)                                  # the IR
         assert (got if isinstance(got, tuple) else (got,)) == exp
+
+
+# -- the same transformer laid out for the smallest device of the catalog's ISE boards (M13.10b) ------------------------
+def _ise_board():
+    """The catalog board whose tested build flow is ISE (Spartan-6): the device the transformer has to fit."""
+    from siliconize import boards
+    from siliconize.vendors import flows
+
+    return next(n for n in boards.names() if flows.tested_flow(boards.get(n)) == "ise")
+
+
+@pytest.fixture(scope="module")
+def board_transformer(tmp_path_factory):
+    """The example generated for the ISE board's device (`--board`), as the training script's own command line does."""
+    import importlib.util
+    from pathlib import Path
+
+    board = _ise_board()
+    spec = importlib.util.spec_from_file_location("train_tiny_transformer",
+                                                  Path(__file__).resolve().parents[1] / "examples/ml/train_tiny_transformer.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    path = tmp_path_factory.mktemp("board_transformer") / "tiny_transformer_fpga.py"
+    mod.main(str(path), board=board)
+    return board, path
+
+
+@pytest.mark.slow
+def test_board_transformer_is_the_loop_layout_and_matches_in_rtl(tmp_path, board_transformer):
+    """Generated for the ISE board's device, every stage of the model is a loop over RAM tensors, and with the board's
+    own compile options (clock, device: shared multipliers, RAM lists) Python = IR = Verilator RTL, bit for bit."""
+    from siliconize.board_design import board_defaults
+
+    from .test_ml import _load, _simulate_module
+
+    board, path = board_transformer
+    src = path.read_text()
+    assert src.count("= _dense_rom(") == 5 and src.count("= _matmul_rom(") == 2 and src.count("= _embed_loop(") == 1
+    assert src.count("= _softmax_apply(") == 1 and src.count("= _norm_apply(") == 2
+    assert src.count("= _add_loop(") == 3 and src.count("= _lut_loop(") == 1 and "does not fit on chip" not in src
+    mod = _load(path)
+    hw = _simulate_module(tmp_path, path, vectors=6, options=board_defaults(board))
+    inputs = generate_inputs(hw, 2, seed=5)[0][:2]
+    for args, exp in zip(inputs, golden_outputs(mod.tiny_transformer, hw, inputs)):
+        got = hw.interpret(*args)
+        assert (got if isinstance(got, tuple) else (got,)) == exp
+
+
+@pytest.mark.slow
+def test_board_transformer_passes_the_board_level_uart_simulation(tmp_path, board_transformer, capsys):
+    """`--board B --sim`: the fit estimate accepts it (the ROM tables are credited, siliconize.fit) and the board-level UART
+    testbench (the bridge around the design) passes."""
+    import re
+
+    from siliconize.cli import main
+
+    board, path = board_transformer
+    assert main([str(path), "--board", board, "--sim", "--quick", "-o", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"fit: \S+: about \d+ of \d+ LUTs", out) and "does not fit" not in out
+    assert re.search(r"board simulation \((verilator|iverilog), UART at \d+ baud\): PASS", out), out[-1500:]

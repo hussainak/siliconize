@@ -8,7 +8,7 @@ Arithmetic: int8 weights (per-output-channel scales in hidden layers,
             per-tensor in the output layer), int32 biases, exact accumulation,
             requantization acc * M0 >> n (15-bit M0, round half up), ReLU = max(0, x).
 Multipliers: plain `*` by constants; the siliconize compiler turns each into shifts and adds (LUTs) or a DSP block.
-Layout    : 10 stage(s) as loops (Dense weights in block RAM) for lfe5u-85f: about 91249 of 83640 LUTs, 81920 of 3407872 RAM bits; does not fit on chip
+Layout    : 13 stage(s) as loops or with weights in block RAM for lfe5u-25f: about 18221 of 24288 LUTs, 65536 of 917504 RAM bits
 Tables    : each nonlinearity is a 256-entry int8 lookup table, exact for every int8 input (index = value + 128).
 Norm/Softmax: integer only (integer square root and divisions, a 256-entry exp table); the class is the argmax of the
             int8 values before a final Softmax, whose uint8 outputs (one step = 1/255) are the probabilities.
@@ -286,33 +286,12 @@ L3_MULTIPLIERS = [18899, 26727, 24518, 29478, 20452, 20225, 29419, 24888, 27553,
 N2_GAINS = [3874, 2507, 5485, 9674, 3317, 2487, 4313, 4230, 5775, 7019, 5882, 6934, 2642, 3111, 2541, 5935]
 N2_OFFSETS = [73757, 38599, 34561, 1215, -66730, 8977, -102267, 130748, 93260, -61330, 36621, 59603, 20969, -70424, -130032, -96896]
 
-# Layer 4: Dense(128 -> 3), weights in block RAM (one multiply-accumulate per cycle), output layer: int32 accumulators are the logits
+# Layer 4: Dense(128 -> 3), output layer: int32 accumulators are the logits
 # weight scales: 0.013166
 L4_WEIGHTS = [
-      -1,   -7,  -22,   97,   -8,   -2,   31,   44,  -75,  -78,   72,  -86,  -18,   -7,  -20,   70,
-     -20,    3,   -7,  -18,   11,    3,   13,  -11,  -11,   14,  -10,   -4,    8,   -2,    5,   -2,
-     -12,    4,   -7,  -12,    7,    5,    7,  -10,  -12,    8,  -11,    6,   -1,   -5,    4,   -2,
-     -17,   10,   -6,  -10,    7,   -2,    9,   -4,   -9,    6,   -8,    3,   -5,   -1,   -2,    1,
-     -17,    3,    5,   -8,   15,   -4,   15,   -5,    2,   10,   -8,    0,    1,    2,    4,   -2,
-     -26,    4,   -1,  -11,    7,    5,   18,   -6,  -10,    9,   -6,    5,   -2,   -2,    0,   -3,
-     -23,    8,   -3,   -8,    9,    7,   15,  -11,  -11,    6,  -13,   -3,    8,   -1,    0,    2,
-     -18,   -1,  -10,  -11,    5,   -2,   11,   -6,  -11,    6,  -12,    6,    3,    0,    1,    4,
-      -9,    6,  -54,   26,   21,    4,  -21,  -14,   19,   10,  -25,   39,    8,    9,   14,  -30,
-      10,   -2,    2,   -4,   -2,   -7,    4,   -5,   -9,    3,   -5,   -7,    3,    4,    0,   -3,
-       2,   -1,    4,   -1,    3,    0,    7,   -6,  -10,    0,   -3,   -6,   -4,    5,   -6,   -3,
-       1,  -11,   -1,    0,   -1,   -2,    4,    4,  -11,    5,   -1,   -4,   -2,    7,    2,    0,
-      -4,    3,    5,   -1,   -3,    3,   -5,    0,   -8,   -4,    2,   -2,   -1,   11,   -4,    3,
-       1,   -1,    6,    1,   -9,   -1,    3,   -3,  -13,    5,    6,   -2,    4,   11,    8,    5,
-       7,   -2,    0,    3,    2,    3,    7,    1,   -3,   -1,   -6,  -11,   -1,   10,   -8,   -1,
-      -3,   -4,    2,    0,  -10,    4,   -5,   -2,   -8,   -3,   -2,   -2,   -4,   16,   -2,    1,
-      22,    2,   79, -127,   -7,    2,  -16,  -20,   36,   46,  -27,   38,   12,    9,    2,  -36,
-      12,   -1,   -3,    9,   -7,    7,  -16,    9,   19,   -7,   12,    3,    6,  -14,   -1,   -6,
-      14,   -5,    4,   15,  -16,    2,   -8,    6,   15,   -1,    9,    1,    0,   -8,    3,   -4,
-       7,    0,   -4,   17,   -3,    0,  -18,    9,   13,  -17,    8,    7,   -5,   -8,   -4,   -1,
-      16,  -10,    5,    8,   -9,    1,  -10,    4,   20,  -11,   10,    1,    3,   -4,    3,   -7,
-       6,   -5,   -1,   13,   -2,    2,  -20,    1,   12,   -9,    9,   -3,   -8,  -12,   -3,  -10,
-       8,   -1,   -6,   16,  -10,   -1,  -18,   -2,   10,   -5,   19,    0,    5,  -15,    2,   -7,
-       9,   -9,    3,   15,   -7,  -14,  -10,   -3,   17,  -10,   10,    3,    3,   -7,    1,   -4,
+    [  -1,   -7,  -22,   97,   -8,   -2,   31,   44,  -75,  -78,   72,  -86,  -18,   -7,  -20,   70,  -20,    3,   -7,  -18,   11,    3,   13,  -11,  -11,   14,  -10,   -4,    8,   -2,    5,   -2,  -12,    4,   -7,  -12,    7,    5,    7,  -10,  -12,    8,  -11,    6,   -1,   -5,    4,   -2,  -17,   10,   -6,  -10,    7,   -2,    9,   -4,   -9,    6,   -8,    3,   -5,   -1,   -2,    1,  -17,    3,    5,   -8,   15,   -4,   15,   -5,    2,   10,   -8,    0,    1,    2,    4,   -2,  -26,    4,   -1,  -11,    7,    5,   18,   -6,  -10,    9,   -6,    5,   -2,   -2,    0,   -3,  -23,    8,   -3,   -8,    9,    7,   15,  -11,  -11,    6,  -13,   -3,    8,   -1,    0,    2,  -18,   -1,  -10,  -11,    5,   -2,   11,   -6,  -11,    6,  -12,    6,    3,    0,    1,    4],
+    [  -9,    6,  -54,   26,   21,    4,  -21,  -14,   19,   10,  -25,   39,    8,    9,   14,  -30,   10,   -2,    2,   -4,   -2,   -7,    4,   -5,   -9,    3,   -5,   -7,    3,    4,    0,   -3,    2,   -1,    4,   -1,    3,    0,    7,   -6,  -10,    0,   -3,   -6,   -4,    5,   -6,   -3,    1,  -11,   -1,    0,   -1,   -2,    4,    4,  -11,    5,   -1,   -4,   -2,    7,    2,    0,   -4,    3,    5,   -1,   -3,    3,   -5,    0,   -8,   -4,    2,   -2,   -1,   11,   -4,    3,    1,   -1,    6,    1,   -9,   -1,    3,   -3,  -13,    5,    6,   -2,    4,   11,    8,    5,    7,   -2,    0,    3,    2,    3,    7,    1,   -3,   -1,   -6,  -11,   -1,   10,   -8,   -1,   -3,   -4,    2,    0,  -10,    4,   -5,   -2,   -8,   -3,   -2,   -2,   -4,   16,   -2,    1],
+    [  22,    2,   79, -127,   -7,    2,  -16,  -20,   36,   46,  -27,   38,   12,    9,    2,  -36,   12,   -1,   -3,    9,   -7,    7,  -16,    9,   19,   -7,   12,    3,    6,  -14,   -1,   -6,   14,   -5,    4,   15,  -16,    2,   -8,    6,   15,   -1,    9,    1,    0,   -8,    3,   -4,    7,    0,   -4,   17,   -3,    0,  -18,    9,   13,  -17,    8,    7,   -5,   -8,   -4,   -1,   16,  -10,    5,    8,   -9,    1,  -10,    4,   20,  -11,   10,    1,    3,   -4,    3,   -7,    6,   -5,   -1,   13,   -2,    2,  -20,    1,   12,   -9,    9,   -3,   -8,  -12,   -3,  -10,    8,   -1,   -6,   16,  -10,   -1,  -18,   -2,   10,   -5,   19,    0,    5,  -15,    2,   -7,    9,   -9,    3,   15,   -7,  -14,  -10,   -3,   17,  -10,   10,    3,    3,   -7,    1,   -4],
 ]
 L4_BIASES = [-51, 21, -45]
 
@@ -355,90 +334,170 @@ def _argmax(xs):
     return index
 
 
-def _lut(xs, table):
-    """Elementwise nonlinearity as a 256-entry table: the entry of every int8 value (index = value + 128)."""
-    out = []
-    for x in xs:
-        out.append(table[x + 128])
-    return out
-
-
-def _isqrt(v, bits):
-    """floor(sqrt(v)) for v < 4**bits, digit by digit: shifts, compares and subtracts only."""
+def _norm_stats(xs, center, eps, root_min, root_bits, recip, n, rows):
+    """The first half of `codegen._NORM` as a hardware loop, one element (or one square-root digit) per iteration. Every
+    row of `n` values takes three passes: the first sums it, the second sums the squares of d = n * x - sum (centered)
+    or x, the third finds the integer square root of eps + that sum, one digit per iteration (`codegen._ISQRT`, with
+    `squares` as its `v`). The result holds the sums of the rows, then the inverse roots recip // sqrt(...) of the rows
+    (`_norm_apply` needs both). One adder, one comparator, one multiplier and one divider, whatever the row length.
+    (The exit check comes first, so the loop leaves with every result stored; see `_dense_rom` for the counters. The
+    clamps of the sums, of `squares` and of `root` (the scaled root of `_isqrt`) never act: they bound them for the range analysis.)"""
+    stats = [0] * (2 * rows)
+    cap = (1 << (2 * root_bits)) - 1
+    total = 0
+    squares = eps
     root = 0
-    for i in range(bits - 1, -1, -1):
-        step = 1 << (2 * i)
-        if v >= root + step:
-            v -= root + step
-            root = (root >> 1) + step
-        else:
-            root = root >> 1
-    return root
-
-
-def _norm_rows(xs, gains, offsets, center, eps, root_min, root_bits, recip, recip_shift, zmax, shift, rows):
-    """`codegen._NORM` as a hardware loop, one row per iteration (the unrolled helper builds the divider and the
-    square root once per row): LayerNorm (center) / RMSNorm of every row of len(gains) int8 values, integers only."""
-    n = len(gains)
-    out = [0] * (rows * n)
-    for r in range(rows):
-        total = 0
-        for x in xs[:n]:
-            total += x
-        ds = []
-        squares = eps
-        for x in xs[:n]:
-            d = n * x - total if center else x
-            ds.append(d)
-            squares += d * d
-        inv = recip // max(_isqrt(squares, root_bits), root_min)      # noqa: F821 (_isqrt: the generated module's)
-        ys = []
-        for d, g, b in zip(ds, gains, offsets):
-            z = min(max((d * inv + (1 << (recip_shift - 1))) >> recip_shift, -zmax), zmax)
-            ys.append(min(max((z * g + b + (1 << (shift - 1))) >> shift, -128), 127))
-        out = out[n:] + ys
-        xs = xs[n:] + xs[:n]
-        if r == rows - 1:       # makes the row loop a hardware loop
+    step = 1 << (2 * (root_bits - 1))
+    a = 0
+    j = 0
+    r = 0
+    ph = 0
+    for t in range(max((2 * n + root_bits) * rows + 1, 1025)):
+        if t == (2 * n + root_bits) * rows:
             break
+        x = xs[max(min(a, rows * n - 1), 0)]
+        d = n * x - total if center else x
+        if ph == 0:
+            total = min(max(total + x, -128 * n), 127 * n)
+        if ph == 1:
+            squares = min(squares + d * d, cap)
+        if ph == 2:
+            hit = squares >= root + step
+            squares = min(max(squares - (root + step) if hit else squares, 0), cap)
+            root = min((root >> 1) + step if hit else root >> 1, cap)
+            step = step >> 2
+        last = j >= (n - 1 if ph < 2 else root_bits - 1)
+        if last and ph != 1:
+            stats[max(min((0 if ph == 0 else rows) + r, 2 * rows - 1), 0)] = min(
+                max(total if ph == 0 else recip // max(root, root_min), -128 * n), max(127 * n, recip // root_min))
+        done = last and ph == 2
+        if done:
+            total = 0
+            squares = eps
+            root = 0
+            step = 1 << (2 * (root_bits - 1))
+        a = (max(min(a + 1, rows * n - 1), 0) if not (last and ph == 0) else max(min(a - (n - 1), rows * n - 1), 0)) \
+            if ph < 2 else a
+        j = 0 if last else max(min(j + 1, max(n, root_bits) - 1), 0)
+        r = max(min(r + (1 if done else 0), rows - 1), 0)
+        ph = (0 if ph == 2 else ph + 1) if last else ph
+    return stats
+
+
+
+def _norm_apply(xs, stats, gains, offsets, center, recip_shift, zmax, shift, n, rows):
+    """The second half of `codegen._NORM`, one element per iteration: z = d * inverse root of its row, y = z * gain +
+    offset requantized (`stats` of `_norm_stats`: the sums, then the inverse roots)."""
+    out = [0] * (rows * n)
+    j = 0
+    r = 0
+    for t in range(max(rows * n + 1, 1025)):
+        if t == rows * n:
+            break
+        a = min(t, rows * n - 1)
+        x = xs[a]
+        d = n * x - stats[r] if center else x
+        z = min(max((d * stats[rows + r] + (1 << (recip_shift - 1))) >> recip_shift, -zmax), zmax)
+        out[a] = min(max((z * gains[j] + offsets[j] + (1 << (shift - 1))) >> shift, -128), 127)
+        last = j >= n - 1
+        j = 0 if last else max(min(j + 1, n - 1), 0)
+        r = max(min(r + (1 if last else 0), rows - 1), 0)
     return out
 
 
 
-def _softmax_rows(xs, table, width, mask, rows):
-    """`codegen._SOFTMAX` as a hardware loop, one row per iteration: uint8 probabilities of every row of `width` int8
-    values. `mask` holds `period` rows, which repeat down the tensor; `m` counts the row inside the period."""
+def _softmax_stats(xs, table, width, mask, rows):
+    """The first half of `codegen._SOFTMAX` as a hardware loop, one element per iteration: every row is read twice, the
+    first pass finds its largest unmasked value, the second sums the exp table entries of top - x. The result holds the
+    tops of the rows, then their sums (at least 1). `mask` holds `period` rows, which repeat down the tensor; `m` counts
+    the row inside the period."""
+    stats = [0] * (2 * rows)
+    period = len(mask) // width
+    top = -128
+    total = 0
+    a = 0
+    j = 0
+    r = 0
+    m = 0
+    ph = 0
+    for t in range(max(2 * rows * width + 1, 1025)):
+        if t == 2 * rows * width:
+            break
+        x = xs[max(min(a, rows * width - 1), 0)]
+        masked = mask[max(min(m * width + j, period * width - 1), 0)]
+        d = min(max(top - x, -256), 255) if masked == 0 else 0
+        e = table[d] * (1 - masked)
+        if masked == 0 and ph == 0:
+            top = max(top, x)
+        total = min(total + (e if ph == 1 else 0), 65535 * width)      # (the clamp never acts: it bounds the sum)
+        last = j >= width - 1
+        if last:
+            stats[max(min(ph * rows + r, 2 * rows - 1), 0)] = min(max(top if ph == 0 else max(total, 1), -128), 65535 * width)
+        done = last and ph == 1
+        if done:
+            top = -128
+            total = 0
+        a = max(min(a + 1, rows * width - 1), 0) if not (last and ph == 0) else max(min(a - (width - 1), rows * width - 1), 0)
+        j = 0 if last else max(min(j + 1, width - 1), 0)
+        r = max(min(r + (1 if done else 0), rows - 1), 0)
+        m = (0 if m >= period - 1 else max(min(m + 1, period - 1), 0)) if done else m
+        ph = 1 - ph if last else ph
+    return stats
+
+
+
+def _softmax_apply(xs, stats, table, width, mask, rows):
+    """The second half of `codegen._SOFTMAX`, one element per iteration: the uint8 probability e * 255 / sum of the
+    entry e = table[top - x] (0 where masked), `stats` of `_softmax_stats`."""
     out = [0] * (rows * width)
     period = len(mask) // width
+    j = 0
+    r = 0
     m = 0
-    for r in range(rows):
-        top = -128
-        for j in range(width):
-            if mask[m * width + j] == 0:
-                top = max(top, xs[j])
-        es = []
-        total = 0
-        for j in range(width):
-            masked = mask[m * width + j]
-            d = top - xs[j]
-            if masked != 0:
-                d = 0
-            e = table[d] * (1 - masked)
-            es.append(e)
-            total += e
-        den = max(total, 1)
-        ps = []
-        for e in es:
-            ps.append(min((e * 255 + den // 2) // den, 255))
-        out = out[width:] + ps
-        xs = xs[width:] + xs[:width]
-        m = 0 if m >= period - 1 else max(min(m + 1, period - 1), 0)
-        if r == rows - 1:       # makes the row loop a hardware loop
+    for t in range(max(rows * width + 1, 1025)):
+        if t == rows * width:
             break
+        a = min(t, rows * width - 1)
+        masked = mask[max(min(m * width + j, period * width - 1), 0)]
+        d = min(max(stats[r] - xs[a], -256), 255) if masked == 0 else 0
+        e = table[d] * (1 - masked)
+        den = max(stats[rows + r], 1)       # (never acts: the sum of a row is at least 1)
+        out[a] = min((e * 255 + den // 2) // den, 255)
+        last = j >= width - 1
+        j = 0 if last else max(min(j + 1, width - 1), 0)
+        r = max(min(r + (1 if last else 0), rows - 1), 0)
+        m = (0 if m >= period - 1 else max(min(m + 1, period - 1), 0)) if last else m
     return out
 
 
 
-def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
+def _lut_loop(xs, table, n):
+    """`codegen._LUT` as a hardware loop, one element per iteration: the tensor is read and written through RAM, so the
+    table is one ROM, not one copy per element. (The exit check comes first, so the loop leaves with every element
+    stored; `min(t, n - 1)` is the element: `t` runs to `n` only.)"""
+    out = [0] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = table[xs[i] + 128]
+    return out
+
+
+
+def _add_loop(xs, ys, ma, mb, shift, n):
+    """`codegen._ADD` as a hardware loop, one element per iteration (see `_lut_loop`)."""
+    out = [0] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = min(max((xs[i] * ma + ys[i] * mb + (1 << (shift - 1))) >> shift, -128), 127)
+    return out
+
+
+
+def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi, acc_bits):
     """Dense layer with its weights in a ROM, which Yosys/XST/Quartus map to block RAM: one multiply-accumulate per
     iteration (rows * n_out * n_in iterations), the weight read at the counter `w` (weights are row-major, so the
     ROM is one flat table of 8-bit words and fills the RAM blocks completely). `rows` > 1 is the same weights
@@ -449,7 +508,10 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
     address `k` walks the row again for every output and moves on to the next row after its last output. The clamps
     of the counters never act: they bound the counters for the range analysis of long loops (more than 1024
     iterations), which cannot use a branch condition to bound a register; `lo, hi` of an output layer are the
-    accumulator's proven range. (`range(max(trips, 1025))`: the compiler's exact range analysis lowers the loop body once
+    accumulator's proven range. `acc_bits` is the width of that range: the accumulator is `SInt[acc_bits]`, a wrap that
+    never acts (the proven range holds), so its register is as wide as one output's sum, not as one of the loop's
+    iterations (the range analysis bounds a restarting accumulator by the trip count of the whole loop).
+    (`range(max(trips, 1025))`: the compiler's exact range analysis lowers the loop body once
     per trip up to 1024 trips, minutes for a loop that reads a large tensor; the loop ends at `break` all the same.)
     """
     out = [0] * (rows * n_out)
@@ -459,8 +521,10 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
     k = 0
     o = 0
     w = 0
-    for t in range(max(rows * n_out * n_in, 1025)):
-        acc += (weights[w] if w < n_out * n_in else 0) * x[max(min(k, rows * n_in - 1), 0)]
+    for t in range(max(rows * n_out * n_in + 1, 1025)):
+        if t == rows * n_out * n_in:       # the exit check comes first: the loop leaves with every result stored
+            break
+        acc = SInt[acc_bits](acc + (weights[w] if w < n_out * n_in else 0) * x[max(min(k, rows * n_in - 1), 0)])
         last = i >= n_in - 1
         if last:
             y = acc
@@ -475,13 +539,11 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
         j = 0 if wrap else max(min(j + (1 if last else 0), n_out - 1), 0)
         if last:
             acc = biases[j]
-        if t == rows * n_out * n_in - 1:
-            break
     return out
 
 
 
-def _matmul_rom(a, b, batch, m, k, n, mult, shift):
+def _matmul_rom(a, b, batch, m, k, n, mult, shift, acc_bits):
     """a @ b for (batch, m, k) @ (batch, k, n) int8 tensors, one multiply-accumulate per iteration, both operands read
     at a counter (the same sum order as the unrolled `_matmul`): int32 sums requantized and clamped to int8.
 
@@ -496,8 +558,10 @@ def _matmul_rom(a, b, batch, m, k, n, mult, shift):
     ai = 0
     bi = 0
     o = 0
-    for t in range(max(batch * m * n * k, 1025)):
-        acc += a[max(min(ai, batch * m * k - 1), 0)] * b[max(min(bi, batch * k * n - 1), 0)]
+    for t in range(max(batch * m * n * k + 1, 1025)):
+        if t == batch * m * n * k:          # the exit check comes first: the loop leaves with every result stored
+            break
+        acc = SInt[acc_bits](acc + a[max(min(ai, batch * m * k - 1), 0)] * b[max(min(bi, batch * k * n - 1), 0)])
         lp = p >= k - 1
         lj = j >= n - 1
         li = i >= m - 1
@@ -520,18 +584,8 @@ def _matmul_rom(a, b, batch, m, k, n, mult, shift):
         p = 0 if lp else max(min(p + 1, k - 1), 0)
         j = (0 if lj else max(min(j + 1, n - 1), 0)) if lp else j
         i = (0 if li else max(min(i + 1, m - 1), 0)) if lp and lj else i
-        if t == batch * m * n * k - 1:
-            break
     return out
 
-
-
-def _add(xs, ys, ma, mb, shift):
-    """(x * Ma + y * Mb + half) >> shift, clamped to int8: two tensors on a common output scale."""
-    out = []
-    for x, y in zip(xs, ys):
-        out.append(min(max((x * ma + y * mb + (1 << (shift - 1))) >> shift, -128), 127))
-    return out
 
 
 def _take(xs, index):
@@ -553,8 +607,8 @@ def _embed(ids, table):
 
 def tiny_transformer(x: Array[UInt[3], 8]) -> tuple[Array[SInt[19], 3], UInt[2]]:
     v0 = _embed(x, G1_TABLE)
-    v0 = _add(v0, G2_CONST, 63626, 17806, 16)
-    v1 = _dense_rom(v0, L0_WEIGHTS, L0_BIASES, L0_MULTIPLIERS, 24, 8, 16, 48, -128, 127)
+    v0 = _add_loop(v0, G2_CONST, 63626, 17806, 16, 128)
+    v1 = _dense_rom(v0, L0_WEIGHTS, L0_BIASES, L0_MULTIPLIERS, 24, 8, 16, 48, -128, 127, 18)
     v1 = _take(v1, G3_INDEX)
     v2 = v1
     v3 = _take(v1, G5_INDEX)
@@ -563,19 +617,22 @@ def tiny_transformer(x: Array[UInt[3], 8]) -> tuple[Array[SInt[19], 3], UInt[2]]
     v3 = _take(v3, G8_INDEX)
     v1 = _take(v1, G9_INDEX)
     v3 = _take(v3, G10_INDEX)
-    v2 = _matmul_rom(v2, v3, 2, 8, 8, 8, 17788, 20)
-    v2 = _softmax_rows(v2, N0_EXP, 8, N0_MASK, 16)
-    v2 = _matmul_rom(v2, v1, 2, 8, 8, 8, 21617, 22)
+    v2 = _matmul_rom(v2, v3, 2, 8, 8, 8, 17788, 20, 19)
+    v3 = _softmax_stats(v2, N0_EXP, 8, N0_MASK, 16)
+    v2 = _softmax_apply(v2, v3, N0_EXP, 8, N0_MASK, 16)
+    v2 = _matmul_rom(v2, v1, 2, 8, 8, 8, 21617, 22, 19)
     v2 = _take(v2, G13_INDEX)
-    v2 = _dense_rom(v2, L1_WEIGHTS, L1_BIASES, L1_MULTIPLIERS, 24, 8, 16, 16, -128, 127)
-    v0 = _add(v0, v2, 31978, 39482, 16)
-    v0 = _norm_rows(v0, N1_GAINS, N1_OFFSETS, True, 14, 3, 14, 67108864, 16, 1025, 16, 8)
-    v2 = _dense_rom(v0, L2_WEIGHTS, L2_BIASES, L2_MULTIPLIERS, 24, 8, 16, 32, -128, 127)
-    v2 = _lut(v2, A0_TABLE)
-    v2 = _dense_rom(v2, L3_WEIGHTS, L3_BIASES, L3_MULTIPLIERS, 23, 8, 32, 16, -128, 127)
-    v0 = _add(v0, v2, 17784, 32808, 15)
-    v0 = _norm_rows(v0, N2_GAINS, N2_OFFSETS, True, 15, 3, 14, 67108864, 16, 1025, 16, 8)
-    v0 = _dense_rom(v0, L4_WEIGHTS, L4_BIASES, [0], 0, 1, 128, 3, -184083, 184137)
+    v2 = _dense_rom(v2, L1_WEIGHTS, L1_BIASES, L1_MULTIPLIERS, 24, 8, 16, 16, -128, 127, 19)
+    v0 = _add_loop(v0, v2, 31978, 39482, 16, 128)
+    v2 = _norm_stats(v0, True, 14, 3, 14, 67108864, 16, 8)
+    v0 = _norm_apply(v0, v2, N1_GAINS, N1_OFFSETS, True, 16, 1025, 16, 16, 8)
+    v2 = _dense_rom(v0, L2_WEIGHTS, L2_BIASES, L2_MULTIPLIERS, 24, 8, 16, 32, -128, 127, 19)
+    v2 = _lut_loop(v2, A0_TABLE, 256)
+    v2 = _dense_rom(v2, L3_WEIGHTS, L3_BIASES, L3_MULTIPLIERS, 23, 8, 32, 16, -128, 127, 19)
+    v0 = _add_loop(v0, v2, 17784, 32808, 15, 128)
+    v2 = _norm_stats(v0, True, 15, 3, 14, 67108864, 16, 8)
+    v0 = _norm_apply(v0, v2, N2_GAINS, N2_OFFSETS, True, 16, 1025, 16, 16, 8)
+    v0 = _dense(v0, L4_WEIGHTS, L4_BIASES)
     return v0, _argmax(v0)
 
 

@@ -31,6 +31,7 @@ RAMS = {
     "handoff": [("xs", 2, 64), ("ys", 1, 64)],
     "handoff_break": [("xs", 2, 64), ("ys", 1, 64)],
     "two_same_name": [("xs", 1, 256), ("xs_1", 1, 128)],
+    "later_readers": [("ys", 1, 64)],
 }
 IN_RAM = [t for t, v in RAMS.items() if v]
 
@@ -73,6 +74,7 @@ def test_ram_and_registers_agree(top, monkeypatch):
     """The same program with its lists as registers (RAM rule switched off) gives the same results."""
     g, _ = _compile(top)
     monkeypatch.setattr(timing, "RAM_MIN_BITS", 1 << 30)
+    monkeypatch.setattr(timing, "RAM_MIN_BITS_STORED", 1 << 30)
     r, _ = _compile(top)
     assert g.memories and not r.memories
     for args in _vectors(g, 150):
@@ -89,6 +91,17 @@ def test_a_handed_on_ram_is_copied_not_latched(top, latched):
     assert len(loads) == 2
     assert len(loads[0].regs) > 16               # the program's inputs, latched
     assert len(loads[1].regs) == latched
+
+
+def test_later_loops_read_the_ram_not_registers():
+    """The loops after the one that fills `ys` read its RAM (by index, through a permutation and at a constant): the list
+    is in no later loop's registers, and no load stage copies it (the one load stage is the filling loop's)."""
+    g, _ = _compile("later_readers")
+    assert [s.kind for s in g.stages].count("load") == 1
+    for st in g.stages[2:]:
+        assert not any(p[0] == "ys" for p in st.paths)
+        assert not any(p[0] == "zs" for p in st.paths)
+    assert len(g.stages) == 4 and len(g.stages[1].regs) < 20
 
 
 def test_ram_designs_pay_the_load_latency():

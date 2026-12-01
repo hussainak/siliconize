@@ -180,13 +180,15 @@ def _row_models():
 @pytest.mark.parametrize("which", [0, 1, 2])
 def test_row_loops_are_bit_exact(tmp_path, monkeypatch, which):
     """Python = integer model = IR = Verilator RTL for the loop forms of `_rows`/`_matmul`/`_softmax`/`_norm`."""
+    from siliconize.ml.layout import ELEMENTWISE
     from siliconize.ml.quantize import QDense, QMatMul, QNorm, QSoftmax
 
     name, qm = _row_models()[which]
-    ids = _force_layout(monkeypatch, qm, (QDense, QMatMul, QNorm, QSoftmax))
+    ids = _force_layout(monkeypatch, qm, (QDense, QMatMul, QNorm, QSoftmax, *ELEMENTWISE))
     path, mod = _generate(tmp_path, qm)
     src = path.read_text()
-    assert ids and any(f"= {h}(" in src for h in ("_dense_rom", "_matmul_rom", "_softmax_rows", "_norm_rows")), name
+    assert ids and any(f"= {h}(" in src for h in ("_dense_rom", "_matmul_rom", "_softmax_apply", "_norm_apply", "_add_loop",
+                                                    "_mul_loop", "_lut_loop", "_rescale_loop")), name
     _check_module_matches(qm, mod, "net", n=120)
     _simulate_module(tmp_path, path, vectors=30)
 
@@ -214,7 +216,7 @@ def test_on_chip_capacity_has_one_source():
 
 def test_transformer_stages_follow_the_same_rule():
     """Small graph models stay unrolled on the default (largest) device and move to loops on a small one; the tiny
-    transformer of examples/ml needs the loops on every device and still does not fit (docs/ML.md, "Transformer capacity")."""
+    transformer of examples/ml needs the loops on every small device and fits the XC6SLX9 (docs/ML.md, "Transformer capacity")."""
     from pathlib import Path
 
     for name, qm in _row_models():
@@ -224,11 +226,15 @@ def test_transformer_stages_follow_the_same_rule():
     pytest.importorskip("onnx")
     xs = np.random.RandomState(1).randint(0, 8, size=(200, 8))
     qm = ml.from_onnx(Path(__file__).resolve().parents[1] / "examples/ml/tiny_transformer.onnx", calib_x=xs)
+    from siliconize.ml.layout import ELEMENTWISE
     from siliconize.ml.quantize import QDense, QMatMul, QNorm, QSoftmax
 
-    loops = [s for s in qm.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax))]
-    assert len(loops) == 10
-    for device in DEVICES:
-        lay = choose_layout(qm, device)
-        assert lay.ram_layers == {id(s) for s in loops}, device         # every stage that has a loop form
-        assert not lay.fits, device                                      # measured with Yosys: 3x to 12x too big
+    big = [s for s in qm.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax))]
+    assert len(big) == 10
+    loops = {id(s) for s in qm.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax, *ELEMENTWISE))}
+    lay = choose_layout(qm, "xc6slx9")             # the small devices: every stage is a loop; on the XC6SLX9 it fits (ISE map
+    assert lay.ram_layers == loops and lay.fits    # 4,900 of 5,720 LUTs for the board design, docs/ML.md "Transformer capacity")
+    lay = choose_layout(qm, "ice40up5k")           # the iCE40 UP5K does not (Yosys: 8.9k LUT4 of 5.3k)
+    assert lay.ram_layers == loops and not lay.fits
+    lay = choose_layout(qm, "lfe5u-25f")                                 # the ECP5-25F: measured 10k of 24k LUT4 equivalents
+    assert lay.fits and {id(s) for s in big} - lay.ram_layers <= {id(big[-1])}, lay

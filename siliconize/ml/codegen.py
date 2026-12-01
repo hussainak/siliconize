@@ -18,7 +18,7 @@ from collections import Counter
 
 import numpy as np
 
-from ..types import HWType, type_for_range
+from ..types import HWType, signed_width, type_for_range
 from .layout import choose_layout
 from .quantize import (CELL_FRAC, NORM_FRAC, NORM_GAIN_BITS, SOFTMAX_OUT, QBinary, QConv, QDense, QEmbed, QGather, QLut,
                        QMatMul, QNorm, QPool, QRecurrent, QReindex, QReLU, QRescale, QSoftmax, QuantizedModel)
@@ -220,10 +220,17 @@ def _helpers(q: QuantizedModel, ram: frozenset = frozenset()) -> str:
     """The hardware helper functions of the generated module (all inlined by siliconize)."""
     from . import folded as loops
 
-    extras = [src for src, needed in _EXTRA if any(needed(s) for s in q.stages if id(s) not in ram or src == _ISQRT)]
-    for kind, fn in ((QNorm, loops._norm_rows), (QSoftmax, loops._softmax_rows)):
+    extras = [src for src, needed in _EXTRA if any(needed(s) for s in q.stages if id(s) not in ram)]
+    for kind, fns in ((QNorm, (loops._norm_stats, loops._norm_apply)), (QSoftmax, (loops._softmax_stats, loops._softmax_apply))):
         if any(isinstance(s, kind) and id(s) in ram for s in q.stages):
-            extras.append(inspect.getsource(fn))
+            extras += [inspect.getsource(fn) for fn in fns]
+    for loop, needed in ((loops._lut_loop, lambda s: isinstance(s, QLut)),
+                         (loops._add_loop, lambda s: isinstance(s, QBinary) and s.op == "add"),
+                         (loops._mul_loop, lambda s: isinstance(s, QBinary) and s.op == "mul"),
+                         (loops._rescale_loop, lambda s: isinstance(s, QRescale)),
+                         (loops._embed_loop, lambda s: isinstance(s, QEmbed))):
+        if any(needed(s) and id(s) in ram for s in q.stages):
+            extras.append(inspect.getsource(loop))
     if any(isinstance(s, QDense) and id(s) in ram for s in q.stages):
         extras.append(inspect.getsource(loops._dense_rom))
     if any(isinstance(s, QMatMul) and id(s) in ram for s in q.stages):
@@ -261,8 +268,12 @@ def _vector_stage(stage, k: int, var: str, lines: list, body: list, ram: frozens
         lines.append(_fmt_table(f"{p}_EXP", stage.table))
         lines.append(f"# 1 = excluded from the Softmax (attention mask); the {len(stage.mask) // stage.width} row(s) repeat down the tensor")
         lines.append(_fmt_list(f"{p}_MASK", stage.mask))
-        body.append(f"    {new} = _softmax{'_rows' if id(stage) in ram else ''}({var}, {p}_EXP, {stage.width}, {p}_MASK"
-                    + (f", {len(stage.in_ranges) // stage.width})" if id(stage) in ram else ")"))
+        if id(stage) in ram:
+            rows = len(stage.in_ranges) // stage.width
+            body.append(f"    {p.lower()}s = _softmax_stats({var}, {p}_EXP, {stage.width}, {p}_MASK, {rows})")
+            body.append(f"    {new} = _softmax_apply({var}, {p.lower()}s, {p}_EXP, {stage.width}, {p}_MASK, {rows})")
+        else:
+            body.append(f"    {new} = _softmax({var}, {p}_EXP, {stage.width}, {p}_MASK)")
     else:
         lines.append(f"# {'LayerNorm' if stage.center else 'RMSNorm'}({stage.n}): integer mean/variance/square root, gain and "
                      f"offset like weights, requantized to int8 (one step = {stage.out_scale:.6g})")
@@ -271,20 +282,26 @@ def _vector_stage(stage, k: int, var: str, lines: list, body: list, ram: frozens
         args = (stage.center, stage.eps_term, stage.root_min, stage.root_bits, stage.recip, stage.recip_shift,
                 stage.zmax, NORM_FRAC + NORM_GAIN_BITS)
         if id(stage) in ram:
-            args += (len(stage.in_ranges) // stage.n,)
-        body.append(f"    {new} = _norm{'_rows' if id(stage) in ram else ''}({var}, {p}_GAINS, {p}_OFFSETS, "
-                    + ", ".join(str(a) for a in args) + ")")
+            rows = len(stage.in_ranges) // stage.n
+            body.append(f"    {p.lower()}s = _norm_stats({var}, {stage.center}, {stage.eps_term}, {stage.root_min}, "
+                        f"{stage.root_bits}, {stage.recip}, {stage.n}, {rows})")
+            body.append(f"    {new} = _norm_apply({var}, {p.lower()}s, {p}_GAINS, {p}_OFFSETS, {stage.center}, "
+                        f"{stage.recip_shift}, {stage.zmax}, {NORM_FRAC + NORM_GAIN_BITS}, {stage.n}, {rows})")
+        else:
+            body.append(f"    {new} = _norm({var}, {p}_GAINS, {p}_OFFSETS, " + ", ".join(str(a) for a in args) + ")")
     lines.append("")
     return new
 
 
-def _lut_stage(stage, k: int, var: str, lines: list, body: list) -> str:
-    """A QLut: its 256-entry table as a constant and the statement that indexes it."""
+def _lut_stage(stage, k: int, var: str, lines: list, body: list, ram: frozenset = frozenset()) -> str:
+    """A QLut: its 256-entry table as a constant and the statement that indexes it (a loop over the elements when the
+    layout says so)."""
     lines.append(f"# Activation {k}: {stage.op} as a lookup table over the int8 input (index = value + 128); "
                  f"input step {stage.in_scale:.6g}, output step {stage.out_scale:.6g}")
     lines.append(_fmt_table(f"A{k}_TABLE", stage.table))
     lines.append("")
-    body.append(f"    a{k} = _lut({var}, A{k}_TABLE)")
+    body.append(f"    a{k} = _lut_loop({var}, A{k}_TABLE, {len(stage.out_ranges)})" if id(stage) in ram else
+                f"    a{k} = _lut({var}, A{k}_TABLE)")
     return f"a{k}"
 
 
@@ -341,15 +358,18 @@ def _graph_stage(stage, srcs: list, n: int, lines: list, ram: frozenset = frozen
         other = srcs[1] if stage.const is None else f"G{n}_CONST"
         if stage.const is not None:
             lines += [f"# the constant as int8 (one step = {stage.const_scale:.6g})", _fmt_list(other, stage.const)]
-        call = (f"_add({srcs[0]}, {other}, {stage.mult_a}, {stage.mult_b}, {stage.shift})" if stage.op == "add"
-                else f"_mul({srcs[0]}, {other}, {stage.mult_a}, {stage.shift})")
+        loop = id(stage) in ram
+        size = f", {len(stage.out_ranges)}" if loop else ""
+        call = (f"_add{'_loop' if loop else ''}({srcs[0]}, {other}, {stage.mult_a}, {stage.mult_b}, {stage.shift}{size})"
+                if stage.op == "add" else f"_mul{'_loop' if loop else ''}({srcs[0]}, {other}, {stage.mult_a}, {stage.shift}{size})")
     elif isinstance(stage, QMatMul):
         batch, m, k, n_out = stage.dims
         in_ram = id(stage) in ram
         lines.append(f"# Op {n}: MatMul ({batch}, {m}, {k}) @ ({batch}, {k}, {n_out}) of two activations, int8 result "
                      f"(one step = {stage.out_scale:.6g})" + (", one multiply-accumulate per cycle" if in_ram else ""))
+        acc = f", {signed_width(-k * 128 * 128, k * 128 * 128)}" if in_ram else ""     # int8 products: the sum's range
         call = (f"_matmul{'_rom' if in_ram else ''}({srcs[0]}, {srcs[1]}, {batch}, {m}, {k}, {n_out}, "
-                f"{stage.mult}, {stage.shift})")
+                f"{stage.mult}, {stage.shift}{acc})")
     elif isinstance(stage, QReindex):
         both = " + ".join(srcs)
         if stage.index == list(range(len(stage.index))):
@@ -360,12 +380,17 @@ def _graph_stage(stage, srcs: list, n: int, lines: list, ram: frozenset = frozen
             call = f"_take({both}, G{n}_INDEX)"
     elif isinstance(stage, QRescale):
         lines.append(f"# Op {n}: rescale to the scale of the other Concat inputs (one step = {stage.out_scale:.6g})")
-        call = f"_rescale({srcs[0]}, {stage.mult}, {stage.shift})"
+        call = (f"_rescale_loop({srcs[0]}, {stage.mult}, {stage.shift}, {len(stage.out_ranges)})" if id(stage) in ram else
+                f"_rescale({srcs[0]}, {stage.mult}, {stage.shift})")
     else:
         assert isinstance(stage, QEmbed)
-        lines += [f"# Op {n}: token embedding, a {len(stage.table)} x {len(stage.table[0])} int8 ROM "
-                  f"(one step = {stage.out_scale:.6g})", _fmt_matrix(f"G{n}_TABLE", stage.table)]
-        call = f"_embed({srcs[0]}, G{n}_TABLE)"
+        loop = id(stage) in ram
+        lines.append(f"# Op {n}: token embedding, a {len(stage.table)} x {len(stage.table[0])} int8 ROM "
+                     f"(one step = {stage.out_scale:.6g})")
+        lines.append(_fmt_table(f"G{n}_TABLE", [v for row in stage.table for v in row]) if loop else
+                     _fmt_matrix(f"G{n}_TABLE", stage.table))
+        call = (f"_embed_loop({srcs[0]}, G{n}_TABLE, {len(stage.table[0])}, {len(stage.out_ranges)})" if loop else
+                f"_embed({srcs[0]}, G{n}_TABLE)")
     lines.append("")
     return new, f"    {new} = {call}"
 
@@ -432,7 +457,8 @@ def _dense_ram_stage(q: QuantizedModel, stage, k: int, var: str, lines: list, bo
     lines.append("")
     mult_arg = f"{p}_MULTIPLIERS" if not is_out else "[0]"
     body.append(f"    {new} = _dense_rom({var}, {p}_WEIGHTS, {p}_BIASES, {mult_arg}, {shift}, {stage.rows}, "
-                f"{stage.in_features}, {stage.out_features}, {lo}, {hi})")
+                f"{stage.in_features}, {stage.out_features}, {lo}, {hi}, "
+                f"{signed_width(min(r[0] for r in stage.acc_ranges), max(r[1] for r in stage.acc_ranges))})")
     if is_out and stage.relu:
         body.append(f"    {new} = _relu({new})")
     return new
@@ -483,7 +509,7 @@ def _stages_unrolled(q: QuantizedModel, lines: list, ram: frozenset) -> tuple[li
         if isinstance(stage, QReLU):
             body.append(_relu_stage(stage, srcs[0], uses, names))
         elif isinstance(stage, QLut):
-            names[stage.out] = _lut_stage(stage, luts, srcs[0], lines, body)
+            names[stage.out] = _lut_stage(stage, luts, srcs[0], lines, body, ram)
             luts += 1
         elif isinstance(stage, (QNorm, QSoftmax)):
             names[stage.out] = _vector_stage(stage, vec, srcs[0], lines, body, ram)
@@ -516,7 +542,7 @@ def _stages_folded(q: QuantizedModel, lines: list, ram: frozenset) -> tuple[list
             body.append(_relu_stage(stage, var, uses, names))
             continue
         if isinstance(stage, QLut):
-            names[stage.out] = _lut_stage(stage, luts, var, lines, body)
+            names[stage.out] = _lut_stage(stage, luts, var, lines, body, ram)
             luts += 1
             continue
         if isinstance(stage, (QNorm, QSoftmax)):

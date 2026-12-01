@@ -520,10 +520,12 @@ opset_version=20)`, imported from the `.onnx` file by `ml.from_onnx`, written to
 | train | 6000 | 1.000 | 1.000 | 1.000 |
 | test | 1000 | 0.997 | 0.997 | 1.000 |
 
-The importer reproduces the ONNX runtime's logits to 2.6e-5. **Size: it does not fit a mid-size FPGA yet; what was done
-and what is still needed is in "Transformer capacity" below.** The generated module now uses the loop layout (every Dense, MatMul,
-Softmax and LayerNorm stage a hardware loop, the weights in block RAM) and is verified at full size: Python = IR = Verilator RTL,
-bit for bit (tests/test_ml_attention.py, `slow`), with a proven latency of 19,502 cycles (0.39 ms at 50 MHz).
+The importer reproduces the ONNX runtime's logits to 2.6e-5. **Size (M13.10): it fits the ECP5-25F** (the committed module is laid out for
+it, `train_tiny_transformer.py --board ulx3s_25f`): 18.1k of 24.3k LUT4 equivalents with the output layer and the embedding
+unrolled, 8.8k with every stage a loop; **M13.10b: it also fits the Mojo V3's XC6SLX9** (generated with `--board mojo_v3`: ISE
+map 4,900 of 5,720 LUTs, timing met at 50 MHz); see "Transformer capacity" below. The generated module uses the loop layout (the weights in block RAM, the
+tensors in RAM, one multiply-accumulate / norm / softmax / table unit per stage kind) and is verified at full size: Python = IR
+= Verilator RTL, bit for bit (tests/test_ml_attention.py, `slow`), 27,609 cycles (0.55 ms at 50 MHz) on the ECP5.
 
 Verified (`tests/test_ml_attention.py`): `nn.MultiheadAttention` (with and without `need_weights`), `scaled_dot_product_attention`
 and the `Attention` operator on a small configuration (4 tokens, d = 8, 2 heads, causal): the framework's float output equals the
@@ -556,8 +558,10 @@ The estimates are Yosys cell counts fitted per family (`layout.FAMILY_COST`: unr
 ECP5 / Spartan-6; RAM layer 1236 / 378 / 231 LUTs + 15 / 8 / 4 per input and output); they are upper bounds within about
 1.5x, not guarantees (the vendor map decides, `siliconize.fit`). iCE40 is dearest because Yosys' default `synth_ice40` builds
 the multipliers from LUTs; ECP5 and Xilinx use DSP blocks. Conv2D weights stay in logic ROMs, and
-activation vectors always live in registers (a 64-wide hidden layer costs about 1,000 LUTs of multiplexer and registers).
-Also placed: per-row Dense, MatMul of two activations, row-wise LayerNorm / RMSNorm and Softmax (below).
+a tensor below 512 bits lives in registers (256 bits for a list that is only updated by indexed stores, `timing.RAM_MIN_BITS_STORED`) (a 64-wide hidden layer costs about 1,000 LUTs of multiplexer and registers); since
+M13.10 a larger one is a RAM that the loop writes and the later loops read (`siliconize/memory.py`).
+Placed since M13.9a / M13.10: per-row Dense, MatMul of two activations, LayerNorm / RMSNorm, Softmax, lookup tables, Add, Mul,
+rescale and the embedding (below).
 
 Compiler support this needed (general): a counted loop with more than 1,024 iterations gets its register ranges from widening, and
 an accumulator that *restarts* every row (`acc = bias` under a condition) is bounded by its restart values plus the trip count's
@@ -576,60 +580,88 @@ RAM layout = `layout.choose_layout(...).fits`; the Mojo column is an estimate, Y
 The gap to the RAM bound is the activation vectors and the requantization multiplier in LUTs (wide layers cost
 `FAMILY_COST` per element), and a layer always takes whole RAM blocks.
 
-## Transformer capacity
+## Transformer capacity (M13.9a, M13.10)
 
-`layout.choose_layout` places four more kinds of stage, with the same rule (a stage stays unrolled unless the model's estimated
-LUTs exceed the device's; the ones that save most become loops first):
+`layout.choose_layout` places every stage that has a loop form, with one rule (a stage stays unrolled unless the model's estimated
+LUTs exceed the device's; the ones that save most become loops first). The loop forms (`ml/folded.py`, copied into the module):
 
-* **per-row Dense** (`folded._dense_rom`, `rows` > 1): the same weights applied to every row of a (rows, n_in) tensor, one flat ROM
-  read again for every row; the input address walks the row again for every output and moves on after the last one.
-* **MatMul of two activations** (`folded._matmul_rom`): Q K^T and P V as one multiply-accumulate per cycle, both operands read at
-  counters (`ai`, `bi`), the same sum order as the unrolled `_matmul`.
-* **LayerNorm / RMSNorm and Softmax of every row** (`folded._norm_rows`, `_softmax_rows`): one row per iteration (the tensor
-  rotates through the loop like the conv maps), so the divider, square root and exp table are built once, not once per row.
-* The compiler needed two general fixes: the loop analysis visited a node once per path (`sequential._depends_on_input`: minutes
-  for a 256-entry table fed to a loop), and `range(max(trips, 1025))` in the long loops (the exact range analysis re-lowers the
-  body once per trip below 1,025: 56 s for a 1,024-trip MatMul; the loop still ends at its `break`). Long `?:` and `||` chains of
-  the scheduler's operand multiplexers are cut into 128-term wires (`scheduling._select`): Yosys' Verilog front end (WebAssembly)
-  overflows its stack near 300 nested operators. In a graph model a tensor's variable is reused after its last reader
-  (`codegen._reuse_names`), because every hardware loop latches every variable of the function around it.
+* **per-row Dense** (`_dense_rom`, `rows` > 1), **MatMul of two activations** (`_matmul_rom`): one multiply-accumulate per cycle,
+  the operands read at counters.
+* **LayerNorm / RMSNorm** (`_norm_stats`, `_norm_apply`): one *element* per iteration. Every row is read three times in one loop: its
+  sum, the squares of d, and then the integer square root digit by digit (one `_isqrt` step per iteration, so the 14 unrolled
+  steps, about 1,000 LUTs, are one); the sums and inverse roots go to a short list that `_norm_apply` reads. One multiplier and
+  one divider whatever the row length.
+* **Softmax** (`_softmax_stats`, `_softmax_apply`): the same shape (largest unmasked value, sum of the exp table entries, then the
+  probabilities).
+* **Lookup tables, Add, Mul, rescale, embedding** (`_lut_loop`, `_add_loop`, `_mul_loop`, `_rescale_loop`, `_embed_loop`): one
+  element per iteration; the 256-entry GELU table is one ROM, not one per element.
+* **Tensors in RAM.** Every loop above checks its exit first (`if t == n: break` before the body), so it leaves with every result
+  stored and its registers are the plain exit values. `memory.py` makes a list of at least 512 bits (256 when it is only updated by a few indexed stores) that a loop writes a RAM
+  also when *later* loops read it (they read the registers that hold still after it): their reads become RAM reads, a `sel` over
+  a permutation or slice of the words (Transpose, Slice) a read at a ROM of addresses. No copies, no exit reads of whole tensors,
+  no registers for tensors between loops.
+* Compiler fixes this needed (general): the plain fixed-point rounds of the range analysis for a register that only copies bounded
+  accumulators are `ASCEND_LIMIT` (the 14-digit root needs about 27), and the earlier ones of M13.9a (`sequential._depends_on_input`,
+  `range(max(trips, 1025))`, 128-term operand multiplexers, `codegen._reuse_names`).
 
-Measured with Yosys (the tiny transformer's own stages, no resource sharing, standalone: their input ports are latched too):
+**Result for `examples/ml/tiny_transformer_fpga.py`**, Yosys 0.71 (yowasp), scheduled as the board flow does (50 MHz, the device's
+DSP budget); before M13.10 (all ten Dense / MatMul / norm / Softmax stages loops, the rest unrolled, tensors in registers):
 
-| stage (loop form) | iCE40 LUT4 | ECP5 LUT4 / MULT18 | Spartan-6 LUT6 / DSP48 |
+| device | M13.9a | after step 1 (RAM tensors, address remapping) | M13.10 |
 |---|---|---|---|
-| LayerNorm, 8 rows x 16 | 19,696 | 3,818 / 45 | 4,110 / 45 |
-| Softmax, 16 rows x 8 | not measured | 4,273 / 0 | 3,689 / 0 |
-| MatMul, 2 x (8 x 8 @ 8 x 8) | not measured | not measured | 2,647 / 3 |
-| general 8 x 8 multiply-accumulate (16 of them) | 238 each | 39 each + DSP | DSP only |
+| ECP5-25F (24,288 LUT4) | 94,216 LUT4, 50,630 FF, 42 MULT18X18D, 19,502 cycles | 62,931 LUT4 + 10,023 CCU2C, 38,113 FF, 88 MULT18X18D | **9,379 LUT4 + 4,368 CCU2C (= 18.1k LUT4 positions), 11,508 FF, 28 MULT18X18D, 7 DP16KD + 170 DPR16X4, 31,323 cycles** |
+| ECP5-25F, every stage a loop | | | 5,814 LUT4 + 1,486 CCU2C (= 8.8k), 4,160 FF, 29 MULT18X18D, 8 DP16KD, 31,840 cycles |
+| XC6SLX9 (5,720 LUT6) | 67,497 LUT6, 55,095 FF, 12 DSP48A1 | | 5,986 LUT6 (+ 66 RAM64M, 4 RAM32M), 4,032 FF, 4 DSP48A1, 5 RAMB8, 67,690 cycles: **5% over** |
+| iCE40 UP5K (5,280 LUT4) | 112,671 LUT4, 66,191 FF | | 8,890 LUT4, 4,311 FF, 25 of 30 SB_RAM40_4K, 67,690 cycles: 1.7x over |
 
-(`layout.OP_COST` and `FAMILY_COST` are fitted to these; an unrolled LayerNorm of 8 rows or the unrolled small attention
-(T = 4, d = 8) did not finish in Yosys within 30 minutes on ECP5 and Spartan-6.)
+(The M13.9a and step-1 columns used a plain-`abc` mapping because Yosys' `abc9` flow crashed on those netlists; the M13.10
+netlists, 8,000 to 12,000 lines instead of 120,000, go through `synth_ecp5` as it is. The ECP5 count is LUT4 plus two per CCU2C carry
+cell. The cycle counts differ by device because the multiplier budget does: 56 DSP blocks against 16 and 8.) Compile time of the
+example: about 13 s (it was over five minutes), Yosys 40 to 80 s (it was 30+ minutes).
 
-**Result for `examples/ml/tiny_transformer_fpga.py`** (the default layout: all 10 Dense / MatMul / norm / Softmax stages are loops, the
-weights 81,920 RAM bits): *does not fit* any of the three devices; Yosys on the whole design, scheduled for the board
-(`--clock 50` and the device's DSP budget as `--board` does):
+`layout.choose_layout` estimates 18.2k LUTs for the ECP5-25F (measured 18.1k) and 5.3k for the XC6SLX9 (ISE map of the board
+design 4.9k) and fits both; for iCE40 it estimates 33k (measured 8.9k): the iCE40 constants were not recalibrated. The scheduler
+shares the multipliers and the divider across the loops of a design, so a second stage of a kind costs `layout.REPEAT_SHARE`
+(60%) of the first. Activation RAM is not counted in `Layout.ram_bits` (about 1 kbit per tensor).
 
-| device | LUTs | Yosys: LUTs / flip-flops / DSP / RAM | verdict |
-|---|---|---|---|
-| XC6SLX9 (Mojo V3), `synth_xilinx` with `abc` (see below) | 5,720 LUT6, 11,440 FF | 67,497 / 55,095 / 12 DSP48A1 / 1 RAMB8 + 18 RAM64M | 12x too big; `fit.estimate` 69,800 |
-| ECP5-25F (ULX3S), `synth_ecp5` with `abc` | 24,288 LUT4, 24,288 FF | 94,216 / 50,630 / 42 MULT18X18D / 4 DP16KD + 48 DPR16X4 | 3.9x too big (and 1.1x the ECP5-85F's 83,640) |
-| iCE40 UP5K (iCEBreaker) | 5,280 LUT4, 5,280 FF | 112,671 LUT4 / 66,191 FF / 57 SB_RAM40_4K (+ 27,390 SB_CARRY) | 21x too big (RAM: 57 of 30 blocks too) |
+### M13.10b: the XC6SLX9 (Mojo V3): fits, timing met
 
-Yosys' `abc9` flow (the default of `synth_xilinx`, `synth_ecp5`, `synth_ice40`) crashes in its `XAIGER2` backend on this 6 MB
-netlist after 40-60 minutes (yowasp-yosys 0.71); the figures use the plain `abc` LUT mapping. `layout.choose_layout` estimates
-58k (Spartan-6), 91k (ECP5) and 154k (iCE40) LUTs and reports `fits = False` for all three, consistently (measured 67k, 94k and 113k:
-the estimate is 14% low, 3% low and 37% high; the element-wise constant `ELEMENT_ADD` was fitted to the first two).
+Measured first (`train_tiny_transformer.py out.py --board mojo_v3`, then `python -m siliconize out.py --board mojo_v3 --build`
+with ISE 14.7): before any change the ISE map of the board design was **6,173 LUTs of 5,720 (107%, overmapped)**, 3,904 FF,
+26 RAMB8, 4 DSP48A1, 67,690 cycles; the fit check of `fit.py` estimated 6,622 and refused the build. General changes, each
+measured (Yosys LUT6 / FF counts of the board design; the ISE map is the last column):
 
-**Where the size is** (Spartan-6 netlist, register bits by source): the two LayerNorm loops 11.4k and 10.9k bits of phase registers
-each (one row is 16 elements of squares, products and a 26-bit division, scheduled over many states), Softmax 3.9k, the Dense loops
-2-3k each, the carried tensors 8k; and the stages that are still unrolled one copy per element: the 256-element GELU table
-(256 x a 256-entry ROM) and the three residual Adds (128 elements, two constant multiplications each). **Still needed to fit** (the roadmap):
-(1) element-wise stages (`_lut`, `_add`, `_mul`, `_rescale`) as one-element-per-cycle loops; (2) LayerNorm and Softmax one *element*
-per cycle (a pass for the sum, one for the squares, one for the result) instead of one row; (3) activation tensors in RAM instead of
-registers (today a loop reads its input through a 128-way multiplexer and writes its output into registers; the loop-carried RAM
-pass of `siliconize/memory.py` only takes lists that the *next* loop carries and writes in place, so a plain read-only input never
-qualifies); (4) the fused index maps of Transpose / Slice so that wiring stages need no copies.
+| step | Yosys LUT / FF | fit estimate | ISE map LUTs | cycles |
+|---|---|---|---|---|
+| M13.10 as it was | 6,304 / 4,143 | 6,622 | 6,173 (107%) | 67,690 |
+| + statistics lists in RAM from 256 bits when only indexed stores update them (`timing.RAM_MIN_BITS_STORED`) | 6,028 / 3,223 | 6,164 | | |
+| + registers that hold or are assigned bounded values narrowed (`sequential._assigned_range`) | 5,885 / 3,223 | 6,073 | 5,109 (89%) | |
+| + accumulators wrapped to their proven width (`SInt[acc_bits]`, constant cast widths), ROM-bit term in the estimate | 5,809 / 3,171 | **4,908** | **4,900 (85%)** | **55,433** |
+
+* **Statistics lists in RAM.** The two LayerNorm statistics lists (16 words of 26 bits) were 832 bits of registers with a
+  write decode and read multiplexers (920 flip-flops, about 460 LUTs of the fit estimate). `memory.py` now converts a list of
+  256 to 511 bits when it is updated by at most two indexed stores per iteration (`xs[i] = v`); a list that a loop rewrites as a
+  whole (the FFT stages: 32 reads and 33 writes per pass) keeps its registers, so the generated Verilog of every other test
+  program, example and benchmark is unchanged (`scripts/snapshot_verilog.py` compares identical on all 861 design variants).
+* **Narrower counters and accumulators** (`sequential.py`, `frontend.py`, `folded.py`). A register of the form `if c: x =
+  clamp(x + 1)` (a counter that holds) could not be narrowed from its widened range (the hold branch is itself) and was
+  bounded by the loop's trip count (a 13-bit output counter for 384 outputs); the analysis now bounds a register by its start
+  value and the values it is assigned (`sequential._assigned_range`). The multiply-accumulate accumulator restarts at every
+  output but was bounded by the trip count of the whole loop (28 bits); `_dense_rom` and `_matmul_rom` now take the width of
+  the layer's proven accumulator range and wrap to it (`acc = SInt[acc_bits](acc + w * x)`: exact, because the range holds; the
+  frontend accepts a constant parameter as the width of a cast). 19 bits instead of 28: smaller adders and requantization
+  multipliers (one multiplier chunk less), 55k instead of 68k cycles.
+* **The fit estimate** (`fit.py`). Yosys leaves a constant `case` table in LUTs where XST puts it into block RAM (the 49 kbit of
+  weights and tables), so the estimate refused a design that ISE maps in 4,900 LUTs. A term per ROM bit (`fit.rom_bits`) was
+  fitted with the other four on 43 ISE maps (`scripts/calibrate_fit.py`; still never below ISE, mean over-estimate 21%).
+* **The layout estimate** (`layout.py`): the second and later stage of a kind cost 60% (`REPEAT_SHARE`); it said "does not fit on
+  chip" (6.5k) for a design that maps in 4.9k.
+
+ISE 14.7, XC6SLX9-2, 50 MHz: **4,900 of 5,720 LUTs (85%)**, 2,933 flip-flops, 1,408 of 1,430 slices (98%: ISE packs a full
+device densely, as for fft64_loop), 26 RAMB8, 4 of 16 DSP48A1, minimum period 17.7 ns (56.6 MHz, constraint met), 55,433 cycles
+(1.1 ms at 50 MHz). ISE's `-opt_mode Area` makes 5,001 / 19.2 ns on the same design before the last step (not used: the flow's
+mode is unchanged). Verified: Python = IR = Verilator RTL on the board-compiled design (`tests/test_ml_attention.py`, `slow`),
+the board-level UART simulation, and (`hardware`, `tests/test_ml_ise.py`) the XST netlist against Python. Not run on silicon yet.
 
 ## Weights in external memory
 

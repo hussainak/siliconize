@@ -201,7 +201,10 @@ def synthesize_netlist(build_dir: Path, design: str, top: str, family: str, work
     log_path = work / "synth.log"
     log = log_path.read_text() if log_path.exists() else out
     if code != 0 or not (work / netlist).exists():
-        return ToolResult(False, tool, log, "synthesis failed:\n" + "\n".join(log.strip().splitlines()[-10:]))
+        why = f"exit code {code}" + (" (killed by a signal: out of memory or a time limit?)" if code < 0 else "")
+        tail = "\n".join(log.strip().splitlines()[-10:])
+        said = "\n".join(out.strip().splitlines()[-5:]) if out.strip() and log is not out else ""
+        return ToolResult(False, tool, log, f"synthesis failed ({why}):\n{tail}" + (f"\nyosys said:\n{said}" if said else ""))
     text = (work / netlist).read_text()
     generic = sorted({m.group(0).strip() for m in _GENERIC_CELL.finditer(text)})
     if generic:

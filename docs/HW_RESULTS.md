@@ -11,8 +11,10 @@ and the board). Last full run: 2026-12-01.
 Link retries: how often the CRC-checked UART link had to re-send (0 = no link fault seen; `?` = the
 design uses the pins directly and has no framed link). Resources as ISE reports them.
 
-All 58 designs pass on link protocol 4 (CRC-16), including the 0.2.0 model layers: LSTM (`seq_lstm`), GELU
-(`ml_nonlinear`), Softmax (`ml_softmax`), LayerNorm (`ml_layernorm`) and int4 weights with a sigmoid table (`ml_int4_sigmoid`).
+All 59 designs pass on link protocol 4 (CRC-16), including the model layers since 0.2.0: LSTM (`seq_lstm`), GELU
+(`ml_nonlinear`), Softmax (`ml_softmax`), LayerNorm (`ml_layernorm`), int4 weights with a sigmoid table (`ml_int4_sigmoid`)
+and a tiny transformer (`tiny_transformer`: token embedding, attention, LayerNorm, GELU MLP and residuals, added
+2026-12-01 and run with `seq_lstm` against the same commit).
 
 | Design | Result | Timing met | Fmax (MHz) | LUTs | FFs | DSP/mult | BRAM | Build | Link retries | Board (vs Python) |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -68,7 +70,8 @@ All 58 designs pass on link protocol 4 (CRC-16), including the 0.2.0 model layer
 | ocr8_cnn | PASS | met | 52.4 | 2918 | 3467 | 14 | 5 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (344 calls/s, 16 in flight, 0 link retries) |
 | ocr8_jax | PASS | met | 51.9 | 2969 | 3330 | 16 | 5 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (357 calls/s, 16 in flight, 0 link retries) |
 | ocr8_cnn4 | PASS | met | 51.5 | 3818 | 3952 | 16 | 5 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (385 calls/s, 16 in flight, 0 link retries) |
-| seq_lstm | PASS | met | 57.3 | 2448 | 1849 | 8 | 6 | cached | 0 | PASS: 1512/1512 results from the FPGA matched Python (1307 calls/s, 64 in flight, 0 link retries) |
+| seq_lstm | PASS | met | 57.3 | 2448 | 1849 | 8 | 6 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (1292 calls/s, 64 in flight, 0 link retries) |
+| tiny_transformer | PASS | met | 56.6 | 4900 | 2933 | 4 | 26 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (889 calls/s, 64 in flight, 0 link retries) |
 | ml_nonlinear | PASS | met | 60.2 | 1799 | 865 | 8 | 2 | cached | 0 | PASS: 1512/1512 results from the FPGA matched Python (2201 calls/s, 64 in flight, 0 link retries) |
 | ml_softmax | PASS | met | 53.8 | 3389 | 951 | 3 | 2 | cached | 0 | PASS: 1512/1512 results from the FPGA matched Python (2107 calls/s, 64 in flight, 0 link retries) |
 | ml_layernorm | PASS | met | 55.2 | 2405 | 1142 | 8 | 2 | cached | 0 | PASS: 1512/1512 results from the FPGA matched Python (2158 calls/s, 64 in flight, 0 link retries) |

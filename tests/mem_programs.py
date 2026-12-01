@@ -118,3 +118,23 @@ def two_same_name(a: Array[UInt[7], 16], n: UInt[4]) -> UInt[16]:
         second += xs[(a[i] + 1) % 128]
         xs[a[i]] = UInt[8](2 * i + 1)
     return UInt[16](first + second)
+
+
+@share(multipliers=1)
+def later_readers(a: Array[SInt[8], 16], n: UInt[5], k: UInt[6]) -> SInt[20]:
+    """A list a loop fills (in place) and two later loops only read: by a run-time index, through a permutation of its
+    words (a transposed or sliced tensor: `zs`) and by a constant index. The later loops read the RAM; no registers
+    carry the list and no load stage copies it."""
+    ys = [0] * 64
+    for i in range(n):
+        ys[i] = SInt[9](a[i % 16] * 3 + i)
+    zs = []
+    for j in range(64):
+        zs.append(ys[(5 * j + 3) % 64])
+    total = 0
+    for j in range(n):
+        total += zs[(j * 3 + k) % 64]
+    rest = 0
+    for j in range(k):
+        rest += ys[j] - zs[j]
+    return SInt[20](total + rest + ys[7])

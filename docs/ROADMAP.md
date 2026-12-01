@@ -1,21 +1,20 @@
 # Roadmap
 
-siliconize is early software (version 0.2). This page lists what is known to be missing and what
+siliconize is early software (version 0.3). This page lists what is known to be missing and what
 would make the project more useful. It is a list of intentions, not a promise of dates.
 
-## Model import: what 0.2.0 delivered and what is next
+## Model import: what 0.2 and 0.3 delivered and what is next
 
 Version 0.2.0 reads graph models: residual blocks, attention (PyTorch, ONNX), embeddings, LSTM and GRU, lookup-table
 activations, Softmax, LayerNorm, RMSNorm, BatchNorm folding, transposed convolution, upsampling and `int4` weights. The weight
 layout is chosen from the device (block RAM ROMs when the unrolled model would not fit), and weights can stream from SDR SDRAM.
 Python, IR and RTL simulation agree bit for bit on all of these, and the LSTM, activation, Softmax, LayerNorm and `int4`
-designs pass on a board ([HW_RESULTS.md](HW_RESULTS.md)). Next:
+designs pass on a board ([HW_RESULTS.md](HW_RESULTS.md)). Version 0.3.0 fits the tiny transformer example on a
+Spartan-6 XC6SLX9 (4,900 of 5,720 LUTs, every result matching Python on the board) by keeping tensors in RAM and running
+element-wise, norm and Softmax stages as loops. Next:
 
-* **Transformers that fit mid-size FPGAs.** The tiny transformer example simulates bit-exactly but needs about 67,000 LUTs
-  on a Spartan-6 (5,720 available) and 94,000 on an ECP5-25F ([ML.md](ML.md), "Transformer capacity"). The planned changes:
-  activation tensors in RAM instead of registers; elementwise stages (tables, Add, Mul, requantization) as loops that do one
-  element per cycle; LayerNorm and Softmax one element per cycle instead of one row; Transpose and Slice as index maps
-  without copies.
+* **Larger transformers.** Faster inference by sharing fewer stages on bigger devices, and models whose activations
+  exceed on-chip RAM.
 * **SDRAM on silicon.** The SDR SDRAM weight streaming (ULX3S, MAX1000) is verified in simulation only.
 * **Keras `MultiHeadAttention`** and the TFLite and JAX attention patterns.
 * **DDR3 and PSRAM controllers**, for boards that have no SDR SDRAM.

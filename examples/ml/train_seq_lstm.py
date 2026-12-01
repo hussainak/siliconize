@@ -23,9 +23,7 @@ import torch
 from torch import nn
 
 import siliconize.ml as ml
-from siliconize import boards
-from siliconize.ml import report
-from siliconize.scheduling import DEVICES
+from siliconize.ml import layout, report
 
 STEPS, HIDDEN, CLASSES = 16, 8, 3
 SEED, EPOCHS, BATCH, LEARNING_RATE = 0, 40, 64, 0.01
@@ -70,13 +68,6 @@ def train():
     return model.eval()
 
 
-def device_of(board_name):
-    """The scheduling device of a board (None: no board given, or its FPGA is not in the device table)."""
-    if board_name is None:
-        return None
-    part = boards.get(board_name).part.lower()
-    return next((d for d in DEVICES if part.startswith(d)), None)
-
 
 def main(out=None, board=None):
     model = train()
@@ -91,10 +82,12 @@ def main(out=None, board=None):
     out = out or Path(__file__).resolve().with_name("seq_lstm_fpga.py")
     return report.finish(qm, float_logits, (x_train, y_train, x_test, y_test), out, "seq_lstm", "PyTorch",
                          "Sequence classifier (16 samples -> LSTM 8 -> frequency 1, 2 or 3)", ["1 period", "2 periods", "3 periods"],
-                         device=device_of(board))
+                         device=layout.board_device(board))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("out", nargs="?", help="output module (default: seq_lstm_fpga.py next to this script)")
     parser.add_argument("--board", help="board whose device the weight layout is chosen for (default: the largest known device)")
-    main(board=parser.parse_args().board)
+    args = parser.parse_args()
+    main(args.out, board=args.board)

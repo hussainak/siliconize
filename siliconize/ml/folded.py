@@ -8,6 +8,8 @@ hardware loop and is called as a whole statement. Keep the rules of the compiler
 bound may only use the helper's parameters (constants at the call), and an index must be provably in range.
 """
 
+from siliconize import SInt
+
 
 def _pad(x, c, h, w, ph, pw):
     """Zero padding of a (c, h, w) map: wiring only."""
@@ -100,7 +102,7 @@ def _pool(x, c, h, w, kh, kw, sh, sw, is_max):
     return out
 
 
-def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
+def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi, acc_bits):
     """Dense layer with its weights in a ROM, which Yosys/XST/Quartus map to block RAM: one multiply-accumulate per
     iteration (rows * n_out * n_in iterations), the weight read at the counter `w` (weights are row-major, so the
     ROM is one flat table of 8-bit words and fills the RAM blocks completely). `rows` > 1 is the same weights
@@ -111,7 +113,10 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
     address `k` walks the row again for every output and moves on to the next row after its last output. The clamps
     of the counters never act: they bound the counters for the range analysis of long loops (more than 1024
     iterations), which cannot use a branch condition to bound a register; `lo, hi` of an output layer are the
-    accumulator's proven range. (`range(max(trips, 1025))`: the compiler's exact range analysis lowers the loop body once
+    accumulator's proven range. `acc_bits` is the width of that range: the accumulator is `SInt[acc_bits]`, a wrap that
+    never acts (the proven range holds), so its register is as wide as one output's sum, not as one of the loop's
+    iterations (the range analysis bounds a restarting accumulator by the trip count of the whole loop).
+    (`range(max(trips, 1025))`: the compiler's exact range analysis lowers the loop body once
     per trip up to 1024 trips, minutes for a loop that reads a large tensor; the loop ends at `break` all the same.)
     """
     out = [0] * (rows * n_out)
@@ -121,8 +126,10 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
     k = 0
     o = 0
     w = 0
-    for t in range(max(rows * n_out * n_in, 1025)):
-        acc += (weights[w] if w < n_out * n_in else 0) * x[max(min(k, rows * n_in - 1), 0)]
+    for t in range(max(rows * n_out * n_in + 1, 1025)):
+        if t == rows * n_out * n_in:       # the exit check comes first: the loop leaves with every result stored
+            break
+        acc = SInt[acc_bits](acc + (weights[w] if w < n_out * n_in else 0) * x[max(min(k, rows * n_in - 1), 0)])
         last = i >= n_in - 1
         if last:
             y = acc
@@ -137,12 +144,10 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi):
         j = 0 if wrap else max(min(j + (1 if last else 0), n_out - 1), 0)
         if last:
             acc = biases[j]
-        if t == rows * n_out * n_in - 1:
-            break
     return out
 
 
-def _matmul_rom(a, b, batch, m, k, n, mult, shift):
+def _matmul_rom(a, b, batch, m, k, n, mult, shift, acc_bits):
     """a @ b for (batch, m, k) @ (batch, k, n) int8 tensors, one multiply-accumulate per iteration, both operands read
     at a counter (the same sum order as the unrolled `_matmul`): int32 sums requantized and clamped to int8.
 
@@ -157,8 +162,10 @@ def _matmul_rom(a, b, batch, m, k, n, mult, shift):
     ai = 0
     bi = 0
     o = 0
-    for t in range(max(batch * m * n * k, 1025)):
-        acc += a[max(min(ai, batch * m * k - 1), 0)] * b[max(min(bi, batch * k * n - 1), 0)]
+    for t in range(max(batch * m * n * k + 1, 1025)):
+        if t == batch * m * n * k:          # the exit check comes first: the loop leaves with every result stored
+            break
+        acc = SInt[acc_bits](acc + a[max(min(ai, batch * m * k - 1), 0)] * b[max(min(bi, batch * k * n - 1), 0)])
         lp = p >= k - 1
         lj = j >= n - 1
         li = i >= m - 1
@@ -181,68 +188,201 @@ def _matmul_rom(a, b, batch, m, k, n, mult, shift):
         p = 0 if lp else max(min(p + 1, k - 1), 0)
         j = (0 if lj else max(min(j + 1, n - 1), 0)) if lp else j
         i = (0 if li else max(min(i + 1, m - 1), 0)) if lp and lj else i
-        if t == batch * m * n * k - 1:
-            break
     return out
 
 
-def _norm_rows(xs, gains, offsets, center, eps, root_min, root_bits, recip, recip_shift, zmax, shift, rows):
-    """`codegen._NORM` as a hardware loop, one row per iteration (the unrolled helper builds the divider and the
-    square root once per row): LayerNorm (center) / RMSNorm of every row of len(gains) int8 values, integers only."""
-    n = len(gains)
+def _lut_loop(xs, table, n):
+    """`codegen._LUT` as a hardware loop, one element per iteration: the tensor is read and written through RAM, so the
+    table is one ROM, not one copy per element. (The exit check comes first, so the loop leaves with every element
+    stored; `min(t, n - 1)` is the element: `t` runs to `n` only.)"""
+    out = [0] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = table[xs[i] + 128]
+    return out
+
+
+def _add_loop(xs, ys, ma, mb, shift, n):
+    """`codegen._ADD` as a hardware loop, one element per iteration (see `_lut_loop`)."""
+    out = [0] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = min(max((xs[i] * ma + ys[i] * mb + (1 << (shift - 1))) >> shift, -128), 127)
+    return out
+
+
+def _mul_loop(xs, ys, m, shift, n):
+    """`codegen._MUL` as a hardware loop, one element per iteration (see `_lut_loop`)."""
+    out = [0] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = min(max((xs[i] * ys[i] * m + (1 << (shift - 1))) >> shift, -128), 127)
+    return out
+
+
+def _rescale_loop(xs, m, shift, n):
+    """`codegen._RESCALE` as a hardware loop, one element per iteration (see `_lut_loop`)."""
+    out = [0] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = min(max((xs[i] * m + (1 << (shift - 1))) >> shift, -128), 127)
+    return out
+
+
+def _embed_loop(ids, table, width, n):
+    """`codegen._EMBED` as a hardware loop, one element per iteration: element j of the row of id r of the flat int8
+    ROM `table` (rows of `width`), into a RAM tensor of `n` elements (see `_lut_loop`)."""
+    out = [0] * n
+    j = 0
+    r = 0
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        out[min(t, n - 1)] = table[ids[r] * width + j]
+        last = j >= width - 1
+        j = 0 if last else max(min(j + 1, width - 1), 0)
+        r = max(min(r + (1 if last else 0), len(ids) - 1), 0)
+    return out
+
+
+def _norm_stats(xs, center, eps, root_min, root_bits, recip, n, rows):
+    """The first half of `codegen._NORM` as a hardware loop, one element (or one square-root digit) per iteration. Every
+    row of `n` values takes three passes: the first sums it, the second sums the squares of d = n * x - sum (centered)
+    or x, the third finds the integer square root of eps + that sum, one digit per iteration (`codegen._ISQRT`, with
+    `squares` as its `v`). The result holds the sums of the rows, then the inverse roots recip // sqrt(...) of the rows
+    (`_norm_apply` needs both). One adder, one comparator, one multiplier and one divider, whatever the row length.
+    (The exit check comes first, so the loop leaves with every result stored; see `_dense_rom` for the counters. The
+    clamps of the sums, of `squares` and of `root` (the scaled root of `_isqrt`) never act: they bound them for the range analysis.)"""
+    stats = [0] * (2 * rows)
+    cap = (1 << (2 * root_bits)) - 1
+    total = 0
+    squares = eps
+    root = 0
+    step = 1 << (2 * (root_bits - 1))
+    a = 0
+    j = 0
+    r = 0
+    ph = 0
+    for t in range(max((2 * n + root_bits) * rows + 1, 1025)):
+        if t == (2 * n + root_bits) * rows:
+            break
+        x = xs[max(min(a, rows * n - 1), 0)]
+        d = n * x - total if center else x
+        if ph == 0:
+            total = min(max(total + x, -128 * n), 127 * n)
+        if ph == 1:
+            squares = min(squares + d * d, cap)
+        if ph == 2:
+            hit = squares >= root + step
+            squares = min(max(squares - (root + step) if hit else squares, 0), cap)
+            root = min((root >> 1) + step if hit else root >> 1, cap)
+            step = step >> 2
+        last = j >= (n - 1 if ph < 2 else root_bits - 1)
+        if last and ph != 1:
+            stats[max(min((0 if ph == 0 else rows) + r, 2 * rows - 1), 0)] = min(
+                max(total if ph == 0 else recip // max(root, root_min), -128 * n), max(127 * n, recip // root_min))
+        done = last and ph == 2
+        if done:
+            total = 0
+            squares = eps
+            root = 0
+            step = 1 << (2 * (root_bits - 1))
+        a = (max(min(a + 1, rows * n - 1), 0) if not (last and ph == 0) else max(min(a - (n - 1), rows * n - 1), 0)) \
+            if ph < 2 else a
+        j = 0 if last else max(min(j + 1, max(n, root_bits) - 1), 0)
+        r = max(min(r + (1 if done else 0), rows - 1), 0)
+        ph = (0 if ph == 2 else ph + 1) if last else ph
+    return stats
+
+
+def _norm_apply(xs, stats, gains, offsets, center, recip_shift, zmax, shift, n, rows):
+    """The second half of `codegen._NORM`, one element per iteration: z = d * inverse root of its row, y = z * gain +
+    offset requantized (`stats` of `_norm_stats`: the sums, then the inverse roots)."""
     out = [0] * (rows * n)
-    for r in range(rows):
-        total = 0
-        for x in xs[:n]:
-            total += x
-        ds = []
-        squares = eps
-        for x in xs[:n]:
-            d = n * x - total if center else x
-            ds.append(d)
-            squares += d * d
-        inv = recip // max(_isqrt(squares, root_bits), root_min)      # noqa: F821 (_isqrt: the generated module's)
-        ys = []
-        for d, g, b in zip(ds, gains, offsets):
-            z = min(max((d * inv + (1 << (recip_shift - 1))) >> recip_shift, -zmax), zmax)
-            ys.append(min(max((z * g + b + (1 << (shift - 1))) >> shift, -128), 127))
-        out = out[n:] + ys
-        xs = xs[n:] + xs[:n]
-        if r == rows - 1:       # makes the row loop a hardware loop
+    j = 0
+    r = 0
+    for t in range(max(rows * n + 1, 1025)):
+        if t == rows * n:
             break
+        a = min(t, rows * n - 1)
+        x = xs[a]
+        d = n * x - stats[r] if center else x
+        z = min(max((d * stats[rows + r] + (1 << (recip_shift - 1))) >> recip_shift, -zmax), zmax)
+        out[a] = min(max((z * gains[j] + offsets[j] + (1 << (shift - 1))) >> shift, -128), 127)
+        last = j >= n - 1
+        j = 0 if last else max(min(j + 1, n - 1), 0)
+        r = max(min(r + (1 if last else 0), rows - 1), 0)
     return out
 
 
-def _softmax_rows(xs, table, width, mask, rows):
-    """`codegen._SOFTMAX` as a hardware loop, one row per iteration: uint8 probabilities of every row of `width` int8
-    values. `mask` holds `period` rows, which repeat down the tensor; `m` counts the row inside the period."""
+def _softmax_stats(xs, table, width, mask, rows):
+    """The first half of `codegen._SOFTMAX` as a hardware loop, one element per iteration: every row is read twice, the
+    first pass finds its largest unmasked value, the second sums the exp table entries of top - x. The result holds the
+    tops of the rows, then their sums (at least 1). `mask` holds `period` rows, which repeat down the tensor; `m` counts
+    the row inside the period."""
+    stats = [0] * (2 * rows)
+    period = len(mask) // width
+    top = -128
+    total = 0
+    a = 0
+    j = 0
+    r = 0
+    m = 0
+    ph = 0
+    for t in range(max(2 * rows * width + 1, 1025)):
+        if t == 2 * rows * width:
+            break
+        x = xs[max(min(a, rows * width - 1), 0)]
+        masked = mask[max(min(m * width + j, period * width - 1), 0)]
+        d = min(max(top - x, -256), 255) if masked == 0 else 0
+        e = table[d] * (1 - masked)
+        if masked == 0 and ph == 0:
+            top = max(top, x)
+        total = min(total + (e if ph == 1 else 0), 65535 * width)      # (the clamp never acts: it bounds the sum)
+        last = j >= width - 1
+        if last:
+            stats[max(min(ph * rows + r, 2 * rows - 1), 0)] = min(max(top if ph == 0 else max(total, 1), -128), 65535 * width)
+        done = last and ph == 1
+        if done:
+            top = -128
+            total = 0
+        a = max(min(a + 1, rows * width - 1), 0) if not (last and ph == 0) else max(min(a - (width - 1), rows * width - 1), 0)
+        j = 0 if last else max(min(j + 1, width - 1), 0)
+        r = max(min(r + (1 if done else 0), rows - 1), 0)
+        m = (0 if m >= period - 1 else max(min(m + 1, period - 1), 0)) if done else m
+        ph = 1 - ph if last else ph
+    return stats
+
+
+def _softmax_apply(xs, stats, table, width, mask, rows):
+    """The second half of `codegen._SOFTMAX`, one element per iteration: the uint8 probability e * 255 / sum of the
+    entry e = table[top - x] (0 where masked), `stats` of `_softmax_stats`."""
     out = [0] * (rows * width)
     period = len(mask) // width
+    j = 0
+    r = 0
     m = 0
-    for r in range(rows):
-        top = -128
-        for j in range(width):
-            if mask[m * width + j] == 0:
-                top = max(top, xs[j])
-        es = []
-        total = 0
-        for j in range(width):
-            masked = mask[m * width + j]
-            d = top - xs[j]
-            if masked != 0:
-                d = 0
-            e = table[d] * (1 - masked)
-            es.append(e)
-            total += e
-        den = max(total, 1)
-        ps = []
-        for e in es:
-            ps.append(min((e * 255 + den // 2) // den, 255))
-        out = out[width:] + ps
-        xs = xs[width:] + xs[:width]
-        m = 0 if m >= period - 1 else max(min(m + 1, period - 1), 0)
-        if r == rows - 1:       # makes the row loop a hardware loop
+    for t in range(max(rows * width + 1, 1025)):
+        if t == rows * width:
             break
+        a = min(t, rows * width - 1)
+        masked = mask[max(min(m * width + j, period * width - 1), 0)]
+        d = min(max(stats[r] - xs[a], -256), 255) if masked == 0 else 0
+        e = table[d] * (1 - masked)
+        den = max(stats[rows + r], 1)       # (never acts: the sum of a row is at least 1)
+        out[a] = min((e * 255 + den // 2) // den, 255)
+        last = j >= width - 1
+        j = 0 if last else max(min(j + 1, width - 1), 0)
+        r = max(min(r + (1 if last else 0), rows - 1), 0)
+        m = (0 if m >= period - 1 else max(min(m + 1, period - 1), 0)) if last else m
     return out
 
 

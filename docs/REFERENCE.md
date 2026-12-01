@@ -263,7 +263,8 @@ portable pattern every tool infers a block RAM (or distributed RAM) from, with n
 
 * **What becomes a RAM.** A one-dimensional list that the loop body writes, with at least 512 bits
   (`timing.RAM_MIN_BITS`: elements times the word width the range analysis proved; below that the registers cost
-  less than the load cycles and the serialised accesses), that nothing outside the loop reads, whose reads are
+  less than the load cycles and the serialised accesses; 256 bits, `timing.RAM_MIN_BITS_STORED`, when the loop updates
+  the list by at most two indexed stores, `xs[i] = v`), that nothing outside the loop reads, whose reads are
   constant indices (`xs[3]`) or run-time indices over the whole list (`xs[i]`), and whose stores are understood.
   Only `@share` / `@schedule` designs are changed (a RAM read takes a cycle, so the loop has to be scheduled); a
   design with no such list generates exactly the Verilog it did before.

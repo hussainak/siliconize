@@ -1064,7 +1064,7 @@ class Compiler(FixedLowering, NumpyLowering):
         if isinstance(func, ast.Name) and func.id not in env and isinstance(getattr(self.module, func.id, None), HWType):
             return getattr(self.module, func.id)
         if isinstance(func, ast.Subscript):
-            return self.eval_annotation(func)
+            return self.eval_annotation(func, env)
         return None
 
     def bind_arguments(self, fdef: ast.FunctionDef, args: list, where) -> dict:
@@ -1480,9 +1480,15 @@ class Compiler(FixedLowering, NumpyLowering):
         except Exception:  # noqa: BLE001 - eval_annotation reports it
             return None
 
-    def eval_annotation(self, ann: ast.expr):
+    def eval_annotation(self, ann: ast.expr, env: dict | None = None):
+        """The hardware type an annotation (or a cast ``UInt[N](x)``) names. In a cast, a width may be a constant
+        variable of the function (a helper's parameter that every call passes as a constant: ``SInt[bits](acc + x)``)."""
+        scope = dict(vars(self.module))
+        for name, v in (env or {}).items():
+            if isinstance(v, ir.Node) and v.is_const:
+                scope[name] = v.attrs["value"]
         try:
-            obj = eval(compile(ast.Expression(ann), str(self.path), "eval"), vars(self.module))  # noqa: S307
+            obj = eval(compile(ast.Expression(ann), str(self.path), "eval"), scope)  # noqa: S307
         except Exception as exc:  # noqa: BLE001
             raise self.error(f"cannot evaluate annotation: {exc}", ann) from exc
         t = from_annotation(obj)

@@ -213,8 +213,8 @@ def test_generated_module_hardware_simulation(tmp_path):
     _simulate_module(tmp_path, path)
 
 
-def _simulate_module(tmp_path, path, vectors=600):
-    hw, compiler = compile_file(path)
+def _simulate_module(tmp_path, path, vectors=600, options=None):
+    hw, compiler = compile_file(path, None, options)
     assert hw.warnings == []
     inputs, _ = generate_inputs(hw, vectors, seed=11)
     outputs = golden_outputs(getattr(compiler.module, hw.name), hw, inputs)

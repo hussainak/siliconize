@@ -11,12 +11,22 @@ for a few hundred bits that is most of a small FPGA. This pass runs on a SeqGrap
 **Which lists** (the rule, nothing per design).  A list becomes a RAM when
 
 1. it is loop-carried (written in the loop body) and one-dimensional, and its elements x word width
-   (the union of the elements' proven ranges) is at least ``timing.RAM_MIN_BITS`` (register file: ~2 LUT-equivalents
+   (the union of the elements' proven ranges) is at least ``timing.RAM_MIN_BITS`` (``timing.RAM_MIN_BITS_STORED`` for a list that
+   is only updated by a few indexed stores) (register file: ~2 LUT-equivalents
    per bit plus read multiplexers; RAM: about a third of a LUT per bit for the loader);
-2. nothing outside the loop's own block reads its elements (later code reads the values the loop hands on);
-3. every read is a constant index (``xs[3]``, one read per distinct element) or a run-time index over the whole
-   list (``xs[i]``), and every write is understood (below), and every written value fits the word.
+2. every read, in the loop and in the later loops, is a constant index (``xs[3]``, one read per distinct element) or a
+   run-time index over the whole list (``xs[i]``, also over a permutation or a slice of its elements: a transposed tensor
+   is a ROM of addresses), and every write is understood (below), and every written value fits the word.
 Anything else keeps its registers. Designs with no such list are not changed at all.
+
+**Later readers.** The registers of a finished loop hold still, so the loops after it read a list directly (they are not
+passed on through the transitions). A converted list's later readers are rewritten in place (``_rewritten``): a
+register becomes a RAM read, a ``sel`` over registers a RAM read at the index (through a ROM of addresses when the
+elements are not consecutive). The RAM holds the list as it was when the last iteration began: a loop that stores in its
+last iteration and leaves with the stores in its exit values (a chain over the old words) hands those on instead, and a
+read of such values at a run-time index keeps its registers. A loop whose exit check comes first (``if t == n: break``
+before the body, as the loops of ``ml/folded.py`` do) leaves with every store done and the plain registers as its exit
+values, so every later loop reads the RAM: a pipeline of loops over tensors (a transformer) is a chain of RAMs.
 
 **Reads** are ``memrd(addr)`` nodes: the RAM has a synchronous read, so the address is taken in one cycle and the
 value is there one cycle later (the scheduler places consumers accordingly and serialises reads on the one read
@@ -163,47 +173,32 @@ def _built(g, src, op, *args, **attrs):
         return g.op(op, *args, **attrs)
 
 
-def _reads(roots, extra=()):
-    """Ids of the register nodes referenced by the cone of `roots`."""
-    seen, regs, stack = set(), set(), [r for r in roots if r is not None]
-    while stack:
-        n = stack.pop()
-        if n.id in seen:
-            continue
-        seen.add(n.id)
-        if n.op == "reg":
-            regs.add(n.id)
-        stack.extend(n.args)
-    return regs
-
-
 def apply(graph, fam=None):
     """The graph with its eligible loop-carried lists in RAM (the graph itself if there are none)."""
-    from .scheduling import _block_roots, _exit_roots
-
     if not getattr(graph, "stages", None):
         return graph
     g = graph
-    blocks = _block_roots(g)
-    block_reads = [_reads(it + _exit_roots(t)) for _, _, it, t in blocks]
     out = copy.copy(g)
     out.memories = list(getattr(g, "memories", []))
     out._live = None
     out._cone_cache = None
+    # the loops still to do and the transitions after them: a RAM's later readers are rewritten in place of these
+    todo, after = list(g.stages), list(g.transitions[1:])
     stages, trans = [], [g.transitions[0]]
     changed = False
-    for k, st in enumerate(g.stages):
-        post = g.transitions[k + 1]
+    for k in range(len(todo)):
+        st, post = todo[k], after[k]
         start = _mark(g)
         plans = []
         for name, idx in _lists(st).items():
             mark = _mark(g)
-            plan = _plan(g, st, k, name, idx, block_reads)
+            plan = _plan(g, st, name, idx)
             if plan is None:
                 _restore(g, mark)
             else:
                 plans.append(plan)
-        done = _convert(out, st, trans[-1], post, plans, len(stages)) if plans else ([st], [trans[-1], post])
+        done = _convert(out, st, trans[-1], post, plans, len(stages), todo[k + 1:], after[k + 1:]) if plans else (
+            [st], [trans[-1], post], (todo[k + 1:], after[k + 1:]))
         if done[0] == [st]:                      # no list of this loop needs a RAM: leave no trace
             _restore(g, start)
         else:
@@ -211,6 +206,7 @@ def apply(graph, fam=None):
         stages += done[0]
         trans[-1] = done[1][0]
         trans += done[1][1:]
+        todo[k + 1:], after[k + 1:] = done[2]
     if not changed:
         return graph
     for i, s in enumerate(stages):
@@ -219,19 +215,19 @@ def apply(graph, fam=None):
     return out
 
 
-def _plan(g, st: Stage, k: int, name: str, idx: list[int], block_reads) -> _Plan | None:
+def _plan(g, st: Stage, name: str, idx: list[int]) -> _Plan | None:
     regs = [st.regs[i] for i in idx]
     nexts = [st.next[i] for i in idx]
     lo, hi = min(r.lo for r in regs), max(r.hi for r in regs)
-    if len(regs) * signed_width(lo, hi) < timing.RAM_MIN_BITS:
+    bits = len(regs) * signed_width(lo, hi)
+    if bits < timing.RAM_MIN_BITS_STORED:
         return None
     if all(x is r for r, x in zip(regs, nexts)):
         return None                                 # never written: a constant table, not state
-    ids = {r.id for r in regs}
-    if any(ids & reads for b, reads in enumerate(block_reads) if b != k + 1):
-        return None                                 # read outside the loop's own block
     plan = _Plan(name, idx, regs, lo, hi)
     writes = _chain_writes(g, regs, nexts)
+    if bits < timing.RAM_MIN_BITS and (writes is None or len(writes) > timing.STORED_LIST_WRITES):
+        return None                                 # (a list rewritten as a whole stays registers up to RAM_MIN_BITS)
     if writes is None:
         writes = [(None, g.const(j), x) for j, (r, x) in enumerate(zip(regs, nexts)) if x is not r]
         if len(writes) == len(regs):
@@ -264,17 +260,18 @@ class _Ineligible(Exception):
         self.plan = plan
 
 
-def _convert(g, st: Stage, pre: Transition, post: Transition, plans: list[_Plan], at: int):
-    """The loop `st` with the lists of `plans` in RAM: ([load stage, loop stage], [pre', load->loop, post'])."""
+def _convert(g, st: Stage, pre: Transition, post: Transition, plans: list[_Plan], at: int, later, later_trans):
+    """The loop `st` with the lists of `plans` in RAM: ([load stage, loop stage], [pre', load->loop, post'], the later
+    loops and transitions with their reads of the lists turned into RAM reads)."""
     while True:
         mark = _mark(g)
         try:
-            return _convert_with(g, st, pre, post, plans, at)
+            return _convert_with(g, st, pre, post, plans, at, later, later_trans)
         except _Ineligible as e:          # a read that is not a constant or a whole-list index: keep that list
             _restore(g, mark)
             plans = [p for p in plans if p is not e.plan]
             if not plans:
-                return [st], [pre, post]
+                return [st], [pre, post], (later, later_trans)
 
 
 def _copied_ram(items: list[Node], p: _Plan):
@@ -314,13 +311,27 @@ def _copied_ram(items: list[Node], p: _Plan):
     return first, cond, tail
 
 
-def _convert_with(g, st: Stage, pre: Transition, post: Transition, plans: list[_Plan], at: int):
+def _rewritten(m, later, later_trans):
+    """The later loops and transitions with `m` (the substitution of the converted lists' reads) applied."""
+    def stage(ls):
+        c = copy.copy(ls)
+        c.stay, c.next, c.writes = m(ls.stay), [m(x) for x in ls.next], [m(x) for x in ls.writes]
+        return c
+
+    def transition(t):
+        return Transition(m(t.ret), None if t.outputs is None else [m(x) for x in t.outputs],
+                          None if t.init is None else [m(x) for x in t.init])
+
+    return [stage(ls) for ls in later], [transition(t) for t in later_trans]
+
+
+def _convert_with(g, st: Stage, pre: Transition, post: Transition, plans: list[_Plan], at: int, later, later_trans):
     # the RAM ports, the load loop and its counter implement the loop (the references of its registers)
     with ir.source(ir.merge_src(*(r.src for r in st.regs))):
-        return _convert_in(g, st, pre, post, plans, at)
+        return _convert_in(g, st, pre, post, plans, at, later, later_trans)
 
 
-def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Plan], at: int):
+def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Plan], at: int, later, later_trans):
     n_regs = len(st.regs)
     drop = {i for p in plans for i in p.idx}
     elem = {r.id: (p, j) for p in plans for j, r in enumerate(p.regs)}
@@ -342,6 +353,11 @@ def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Pl
     for p in plans:
         for en, a, d in p.writes:
             roots += [x for x in (en, a, d) if x is not None]
+    # the later loops read the list as the registers that hold still after this loop: those reads become RAM reads too
+    for ls in later:
+        roots += [ls.stay] + list(ls.next) + list(ls.writes)
+    for lt in later_trans:
+        roots += [lt.ret] + list(lt.outputs or []) + list(lt.init or [])
     seen, stack = set(), list(roots)
     while stack:
         n = stack.pop()
@@ -367,13 +383,16 @@ def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Pl
             memo[n.id] = read(p, g.const(j), n.lo, n.hi, False, n.src)
         elif n.op == "sel" and any(a.id in elem for a in n.args[1:]):
             cands = [elem.get(a.id) for a in n.args[1:]]
-            p = cands[0][0] if cands[0] else None
-            first = cands[0][1] if cands[0] else None
-            if p is None or any(c is None or c[0] is not p or c[1] != first + i for i, c in enumerate(cands)):
-                raise _Ineligible(p or next(c[0] for c in cands if c))
-            off = first - n.attrs["lo"]
+            p = next(c[0] for c in cands if c)
+            if any(c is None or c[0] is not p for c in cands):
+                raise _Ineligible(p)
+            first = cands[0][1]
             index = memo[n.args[0].id]
-            addr = index if off == 0 else g.op("add", index, g.const(off))
+            if all(c[1] == first + i for i, c in enumerate(cands)):
+                off = first - n.attrs["lo"]
+                addr = index if off == 0 else g.op("add", index, g.const(off))
+            else:     # the list is a permutation, slice or repetition of the RAM's words (Transpose, Slice): a ROM of addresses
+                addr = g.op("sel", index, *(g.const(c[1]) for c in cands), lo=n.attrs["lo"])
             memo[n.id] = read(p, addr, n.lo, n.hi, True, n.src)
         else:
             if n.op == "sel" and len(n.args) > 2:      # a run-time index into values computed from a list's elements
@@ -469,4 +488,5 @@ def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Pl
         ld.writes.append(g._new("memwr", args, 0, 0, {"mem": p.mem, "seq": 0, "invert": False}))
     hand = [v if v.is_const else latch(f"{r.name}_wait", v, ("wait", ())) for r, v in zip(new.regs, inits)]
     g.memories += [p.mem for p in plans]
-    return ([ld, new], [Transition(pre.ret, pre.outputs, init_vals), Transition(g.const(0), None, hand), exit_t])
+    return ([ld, new], [Transition(pre.ret, pre.outputs, init_vals), Transition(g.const(0), None, hand), exit_t],
+            _rewritten(m, later, later_trans))

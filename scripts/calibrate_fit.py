@@ -27,9 +27,10 @@ import hw_regress as hw                                          # noqa: E402
 from siliconize import fit                                           # noqa: E402
 
 DATA = hw.ROOT / "tests" / "data" / "ise_map_luts.json"
+BOARD = hw.BOARD = "mojo_v3"        # the board the estimate is fitted for (the ISE flow; hw_regress.py generates its ML examples for it)
 FEATURES = {"const": lambda d: 1, "yosys_luts": lambda d: d["yosys_luts"], "yosys_ffs": lambda d: d["yosys_ffs"],
-            "yosys_carry": lambda d: d["yosys_carry"]}
-OUTLIERS = ("aes128", "numpy_dot_wrapping")      # ROM-heavy: ISE needs far fewer LUTs than Yosys counts
+            "yosys_carry": lambda d: d["yosys_carry"], "rom_credit": lambda d: -d["rom_bits"]}
+OUTLIERS = ("aes128", "numpy_dot_wrapping")      # ROM-heavy (tables the `rom_bits` term does not see)
 
 
 def number(mrp: str, label: str) -> int | None:
@@ -41,7 +42,7 @@ def measure(name: str, source, top, flags, compile: bool) -> dict:
     out = hw.BUILD / name        # (the hash of hw_regress' sources contains this path)
     if callable(source):
         source = source()
-    cmd = [hw.PY, "-m", "siliconize", str(source), "--board", "mojo_v3", "-o", str(out), *flags]
+    cmd = [hw.PY, "-m", "siliconize", str(source), "--board", BOARD, "-o", str(out), *flags]
     if top:
         cmd += ["--top", top]
     log = hw.run(cmd)[1] if compile else ""
@@ -57,7 +58,7 @@ def measure(name: str, source, top, flags, compile: bool) -> dict:
     src = Path(str(source))
     return {"source": str(src.relative_to(hw.ROOT)) if src.is_relative_to(hw.ROOT) else "generated",
             "top": top, "flags": flags,
-            "yosys_luts": m.luts, "yosys_ffs": m.ffs, "yosys_carry": m.carry,
+            "yosys_luts": m.luts, "yosys_ffs": m.ffs, "yosys_carry": m.carry, "rom_bits": m.rom_bits,
             "ise_luts": number(mrp, "Number of Slice LUTs"), "ise_ffs": number(mrp, "Number of Slice Registers"),
             "ise_pairs": number(mrp, "Number of LUT Flip Flop pairs used"),
             "ise_slices": number(mrp, "Number of occupied Slices")}

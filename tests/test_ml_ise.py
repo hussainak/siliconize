@@ -24,6 +24,7 @@ from . import test_ml_norm as N  # noqa: E402
 from . import test_ml_nonlinear as L  # noqa: E402
 from . import test_ml_recurrent as R  # noqa: E402
 from .test_ml import _generate  # noqa: E402
+from .test_ml_attention import board_transformer  # noqa: E402,F401  (a fixture)
 from .test_ml_bram import mlp  # noqa: E402
 
 
@@ -111,6 +112,37 @@ def test_ise_netlist_matches_python(name, tmp_path, ise_dir, record_property):
 @pytest.mark.parametrize("name", FITS)
 def test_ise_timing_met_at_50mhz(name, tmp_path, ise_dir, record_property):
     r = harness.ise_timing(_built(name, tmp_path, ise_dir), 50.0)
+    assert r.report is not None, r.summary
+    assert r.ok, r.summary
+    record_property("timing", r.summary)
+
+
+def _built_transformer(board_transformer, ise_dir):
+    """The tiny transformer generated for the ISE board's device and compiled with that board's own options (clock, device)."""
+    from siliconize.board_design import board_defaults
+
+    board, path = board_transformer
+    return harness.build(path, "tiny_transformer", name="tiny_transformer", options=board_defaults(board), vectors=3,
+                         out_dir=ise_dir / "b")
+
+
+@pytest.mark.skipif(harness.needs_ise is not None, reason=str(harness.needs_ise))
+def test_ise_netlist_matches_python_tiny_transformer(board_transformer, ise_dir, record_property):
+    """Python = XST netlist (UNISIM) on the full transformer: the loops over RAM tensors, the shared multipliers, the
+    multi-cycle divider and the block-RAM ROMs, on the ISE board's device."""
+    b = _built_transformer(board_transformer, ise_dir)
+    r = harness.netlist(b)
+    assert r.ok, r.summary
+    record_property("xst", f"{harness.xst_utilization(b)} {r.summary.splitlines()[-1]}")
+
+
+@pytest.mark.skipif(harness.needs_ise_timing is not None, reason=str(harness.needs_ise_timing))
+def test_ise_timing_met_at_the_board_clock_tiny_transformer(board_transformer, ise_dir, record_property):
+    """The transformer places and routes in the board's device at the board's clock (`scripts/hw_regress.py` builds the
+    whole board design, `tiny_transformer`)."""
+    from siliconize import boards
+
+    r = harness.ise_timing(_built_transformer(board_transformer, ise_dir), boards.get(board_transformer[0]).clock_hz / 1e6)
     assert r.report is not None, r.summary
     assert r.ok, r.summary
     record_property("timing", r.summary)

@@ -9,6 +9,10 @@
   place-and-route use open-source tools that `pip` installs.
 * **Any FPGA.** The output is plain Verilog-2001: no vendor primitives, no SystemVerilog. `--board` adds the
   USB-serial bridge, pin constraints and build scripts for your board.
+* **A VS Code extension.** [Siliconize Studio](https://marketplace.visualstudio.com/items?itemName=hussainak.siliconize-studio)
+  compiles from the editor, shows the generated hardware as a schematic, and loads a board once every check has
+  passed. Install it from the Marketplace (`hussainak.siliconize-studio`); its source is
+  [hussainak/siliconize-studio](https://github.com/hussainak/siliconize-studio).
 
 Contents: [Put a trained model on an FPGA](#put-a-trained-model-on-an-fpga) |
 [Or start from plain Python](#or-start-from-plain-python) |
@@ -171,8 +175,8 @@ pooling, LSTM and GRU, lookup-table activations (GELU, sigmoid, tanh, SiLU, Hard
 Softmax, LayerNorm, RMSNorm and BatchNorm (folded), residual connections, Add / Mul / MatMul of activations,
 Transpose / Reshape / Concat / Split / Slice, token embeddings and attention (PyTorch, ONNX), plus tree ensembles.
 Weights can be `int8` or `int4`. A layer outside this list is refused with an error that names it; nothing is
-approximated silently. Transformers import and simulate bit-exactly, but a transformer block does not yet fit a
-small FPGA ([roadmap](https://github.com/hussainak/siliconize/blob/main/docs/ROADMAP.md)). The full guide, with quantization, resource use and troubleshooting, is
+approximated silently. The tiny transformer example (embedding, attention,
+LayerNorm, GELU MLP) runs on a Spartan-6 XC6SLX9 board in 4,900 of its 5,720 LUTs, with every result matching Python. The full guide, with quantization, resource use and troubleshooting, is
 [docs/MODEL_IMPORT.md](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md).
 
 A small convolutional network for handwritten digits, as hardware grouped by the Python line each block came
@@ -276,9 +280,10 @@ build (icestorm): icestorm: siliconize_top.bin; timing met; Fmax 43.0 MHz (targe
 ## See the hardware in VS Code
 
 [Siliconize Studio](https://marketplace.visualstudio.com/items?itemName=hussainak.siliconize-studio)
-(`hussainak.siliconize-studio`) is a VS Code extension on top of this package: compile from a CodeLens, read
-size and speed next to the code, open the hardware view, import a model file, and load a board once every
-check has passed.
+(`hussainak.siliconize-studio`, source: [hussainak/siliconize-studio](https://github.com/hussainak/siliconize-studio))
+is a VS Code extension on top of this package: compile from a CodeLens, read size and speed next to the code, open
+the hardware view, import a model file, and load a board once every check has passed. Install it from the VS Code
+Extensions view (search "Siliconize Studio") or with `code --install-extension hussainak.siliconize-studio`.
 
 | | |
 |---|---|

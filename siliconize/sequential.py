@@ -1206,11 +1206,11 @@ class _Lowering:
         unbounded = {lf.index for lf in free if not _inside(N[lf.index], Rw[lf.index])}
         R = Rw
         for _ in range(NARROW_ROUNDS):
-            _, N = step(R)
+            info, N = step(R)
             R2 = dict(R)
             for lf in free:
                 if lf.index not in unbounded:
-                    a, b = init[lf.index], N[lf.index]
+                    a, b = init[lf.index], _assigned_range(info["next"][lf.index], info["regs"][lf.index]) or N[lf.index]
                     R2[lf.index] = (min(a[0], b[0]), max(a[1], b[1]))
             if R2 == R:
                 break
@@ -1277,7 +1277,7 @@ class _Lowering:
             # per row): with the accumulators bounded, the range from their start values up is a fixed point.
             for lf in derived:
                 R[lf.index] = init[lf.index]
-            for _ in range(ASCEND_ROUNDS):
+            for _ in range(ASCEND_LIMIT):
                 _, N = step(R)
                 R2 = dict(R)
                 for lf in derived:
@@ -1290,6 +1290,19 @@ class _Lowering:
             for lf in derived:
                 how[show(lf)] = "holds or copies bounded accumulators"
         return R, how, (T if trips is None else None)
+
+
+def _assigned_range(node, reg):
+    """Range of the values a register is *assigned*: its next value `node` without the branches that hold it (``if c:
+    x = f(...)`` is ``mux(c, f, x)``, and the hold branch is `x` itself). The register is its start value or one of
+    those assigned values at every iteration, so it stays in the hull of the two, even where the widened range of `x`
+    itself is unbounded (a clamped counter that only counts up while a condition holds). A mux with no hold branch is
+    taken whole (its range is tighter than its arms'). None: nothing is assigned."""
+    if node is reg:
+        return None
+    if node.op == "mux" and (node.args[1] is reg or node.args[2] is reg):
+        return _assigned_range(node.args[2 if node.args[1] is reg else 1], reg)
+    return node.lo, node.hi
 
 
 def _threshold_widen(step, prev, R, free, tries: int | None = None):

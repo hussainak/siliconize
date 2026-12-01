@@ -84,6 +84,18 @@ def ml_source(name: str) -> Path:
     return qm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", **kw)
 
 
+def ml_example(script: str) -> Path:
+    """An example of examples/ml generated for the board being built: its train script takes `--board` (the weight
+    layout and the loop forms depend on the device, siliconize.ml.layout), so the module is made for the board's
+    device, never for the one the committed module documents. Training is deterministic."""
+    out = BUILD / "ml_src" / script.replace("train_", "").replace(".py", "_fpga.py")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    code, log = run([PY, str(ROOT / "examples" / "ml" / script), str(out), "--board", BOARD])
+    if code != 0:
+        raise RuntimeError(f"{script} --board {BOARD}: failed\n{log[-1500:]}")
+    return out
+
+
 # name: (source, top or None, extra compile flags). Every design must meet timing at the board's clock and
 # match Python on the board, built exactly as a user would build it: `--board BOARD` alone, which
 # targets the board's clock and device (no per-design tuning). The only flags left are
@@ -148,7 +160,8 @@ DESIGNS = {
     "ocr8_jax": ("examples/ml/ocr8_jax_fpga.py", "ocr8_jax", []),
     "ocr8_cnn4": ("examples/ml/ocr8_cnn4_fpga.py", "ocr8_cnn4", []),
     # 0.2.0 operators: LSTM time loop, nonlinear tables + LayerNorm + Softmax, int4 weights + sigmoid table, a transformer
-    "seq_lstm": ("examples/ml/seq_lstm_fpga.py", "seq_lstm", []),
+    "seq_lstm": (lambda: ml_example("train_seq_lstm.py"), "seq_lstm", []),
+    "tiny_transformer": (lambda: ml_example("train_tiny_transformer.py"), "tiny_transformer", []),
     "ml_nonlinear": (lambda: ml_source("nonlinear"), "ml_nonlinear", []),
     "ml_softmax": (lambda: ml_source("softmax"), "ml_softmax", []),
     "ml_layernorm": (lambda: ml_source("layernorm"), "ml_layernorm", []),
@@ -174,7 +187,10 @@ def prepare(name, source, top, flags) -> dict:
     out = BUILD / name
     shutil.rmtree(out, ignore_errors=True)
     if callable(source):
-        source = source()
+        try:
+            source = source()
+        except RuntimeError as e:       # (the module could not be generated: this design fails, the others run)
+            return {"design": name, "target": BOARD, "status": "FAIL (generate)", "log": str(e)[-2000:]}
     cmd = [PY, "-m", "siliconize", source, "--board", BOARD, "-o", str(out), "--sim", *flags]
     if top:
         cmd += ["--top", top]

@@ -14,6 +14,11 @@ coefficients were fitted (linear programme: the estimate is never below the ISE 
 and its overestimate is smallest where it matters, weighted by the design's size) to ISE 14.7 *map* results
 of 42 XC6SLX9 board builds, the reference designs of scripts/hw_regress.py (tests/data/ise_map_luts.json;
 regenerate with scripts/calibrate_fit.py; tests/test_fit.py pins ``estimate >= ISE map`` on all of them).
+Constant tables: Yosys leaves a ROM written as a ``case`` (the weights of a Dense layer in block RAM, the lookup
+tables of a transformer) in LUTs, where XST puts it into block RAM, so each bit of such a table (`rom_bits`) takes
+back a small credit; without it a model whose ROMs are most of its LUTs (the tiny transformer: 49 kbit) is refused
+at about 5,900 LUTs where ISE maps it in 4,900.
+
 Terms of earlier fits that no longer earned their place were dropped: the frame size (the wrapper's frame
 registers are flip-flops, which are counted anyway) and the XST multiply-accumulate workaround (a guarded
 sum at most costs a DSP block's multiplier in the fabric; since the accumulator exits read their registers,
@@ -30,6 +35,7 @@ families are reported but not enforced."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -38,7 +44,7 @@ from .scheduling import DEVICES
 from .tools import cell_counts, find_yosys, synthesize
 
 CALIBRATED = ("spartan6",)
-CONSTANT, PER_YOSYS_LUT, PER_YOSYS_FF, PER_CARRY4 = 112, 0.64, 0.307, 2.06
+CONSTANT, PER_YOSYS_LUT, PER_YOSYS_FF, PER_CARRY4, PER_ROM_BIT = 111.59, 0.642, 0.313, 1.971, -0.021
 
 
 @dataclass(frozen=True)
@@ -64,11 +70,26 @@ class Measure(NamedTuple):
     luts: int          # LUTs and inverters
     ffs: int           # flip-flops
     carry: int         # CARRY4 cells
+    rom_bits: int = 0  # bits of the design's constant `case` tables (see :func:`rom_bits`)
+
+
+def rom_bits(verilog: str) -> int:
+    """Bits of the constant tables of generated Verilog: every ``case`` of at least 16 arms that only assigns constants
+    to one register (`entries` x the register's width)."""
+    widths = {m[2]: int(m[1]) + 1 if m[1] else 1
+              for m in re.finditer(r"^\s*reg (?:signed )?(?:\[(\d+):0\] )?(\w+);", verilog, re.M)}
+    total = 0
+    for body in re.findall(r"^\s*case \(.*?\n(.*?)^\s*endcase", verilog, re.M | re.S):
+        arms = re.findall(r"^\s*[\w']+: (\w+) = [\w']+;", body, re.M)
+        if len(arms) >= 16 and arms[0] in widths:
+            total += len(arms) * widths[arms[0]]
+    return total
 
 
 def estimate(m: Measure) -> int:
     """LUTs the vendor map will use, from the Yosys count of the full board design."""
-    return round(CONSTANT + PER_YOSYS_LUT * m.luts + PER_YOSYS_FF * m.ffs + PER_CARRY4 * m.carry)
+    return round(CONSTANT + PER_YOSYS_LUT * m.luts + PER_YOSYS_FF * m.ffs + PER_CARRY4 * m.carry
+                 + PER_ROM_BIT * m.rom_bits)
 
 
 def measure(out: Path, design: str, wrapper: str, top: str, family: str) -> Measure | None:
@@ -80,7 +101,8 @@ def measure(out: Path, design: str, wrapper: str, top: str, family: str) -> Meas
         return None
     cells = cell_counts(r.summary)
     return Measure(sum(n for c, n in cells.items() if c.startswith("LUT") or c == "INV"),
-                   sum(n for c, n in cells.items() if c.startswith("FD")), cells.get("CARRY4", 0))
+                   sum(n for c, n in cells.items() if c.startswith("FD")), cells.get("CARRY4", 0),
+                   rom_bits((Path(out) / design).read_text()))
 
 
 def check(out: Path, design: str, wrapper: str, top: str, device: str):

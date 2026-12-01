@@ -3,7 +3,7 @@
 """A tiny transformer encoder, trained in PyTorch, exported to ONNX and turned into siliconize hardware.
 
     pip install -e '.[ml]'            # torch, onnx, onnxruntime (no download: the task is synthetic)
-    python examples/ml/train_tiny_transformer.py
+    python examples/ml/train_tiny_transformer.py [--board <your-board>]
     python -m siliconize examples/ml/tiny_transformer_fpga.py --board <your-board> --sim
 
 The task: a sequence of 8 digit tokens (vocabulary 8); the class is how often the first token appears again later
@@ -16,15 +16,17 @@ is what attention does. The network is one encoder block (post-norm) behind a to
 The importer reads the ONNX file only (the attention is the exporter's Reshape / Transpose / MatMul / Softmax
 pattern), so any framework that exports ONNX takes the same path. Deterministic: fixed seeds, one thread.
 
-Size (M13.9a): the generated module is the loop layout, chosen by siliconize.ml.layout for the ECP5-25F default device: the five
-Dense layers (weights in block RAM), the two attention MatMuls, the Softmax and the two LayerNorms are hardware loops. It compiles
-in about a minute, takes 19,502 cycles (0.39 ms at 50 MHz) and is verified at full size: Python = IR = Verilator RTL, bit for bit
-(tests/test_ml_attention.py). It still does NOT fit a mid-size FPGA (Yosys: 67k LUTs and 55k flip-flops for the XC6SLX9's 5.7k / 11k):
-the element-wise stages, the norm and Softmax rows and the activation tensors are still logic and registers; see docs/ML.md,
-"Transformer capacity (M13.9a)", for the measured numbers and what is still needed.
+Size: `--board` picks the device the module is laid out for (siliconize.ml.layout; without it the largest known device).
+The committed module was generated with `--board ulx3s_25f` (ECP5-25F): the Dense layers (weights in block RAM), the MatMuls,
+norms, Softmax, GELU table and residual Adds are hardware loops over RAM tensors; the output layer and the embedding stay
+unrolled because the model fits. Yosys, whole board design: 9.5k LUT4 (+ carry cells), 27,609 cycles (0.55 ms at 50 MHz),
+verified at full size: Python = IR = Verilator RTL, bit for bit (tests/test_ml_attention.py). For a smaller device, generate
+it for that board: `--board mojo_v3` (XC6SLX9, 5,720 LUTs) makes every stage a loop and the board design takes 4,900 LUTs in
+the ISE map (85%), 55,433 cycles (1.1 ms), timing met at 50 MHz (docs/ML.md, "Transformer capacity"; scripts/hw_regress.py
+generates it for the board it builds).
 """
 
-import sys
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +34,7 @@ import torch
 from torch import nn
 
 import siliconize.ml as ml
-from siliconize.ml import report
+from siliconize.ml import layout, report
 
 SEED = 0
 VOCAB, SEQ, D_MODEL, HEADS, FFN, CLASSES = 8, 8, 16, 2, 32, 3
@@ -86,7 +88,7 @@ def train():
     return model.eval()
 
 
-def main(out=None):
+def main(out=None, board=None):
     model = train()
     onnx_path = Path(out).with_suffix(".onnx") if out else Path(__file__).resolve().with_name("tiny_transformer.onnx")
     torch.onnx.export(model, torch.zeros(1, SEQ, dtype=torch.int64), str(onnx_path), input_names=["tokens"],
@@ -104,8 +106,12 @@ def main(out=None):
     qm = ml.from_onnx(onnx_path, calib_x=data[0][:500])
     return report.finish(qm, float_logits, data, out or Path(__file__).resolve().with_name("tiny_transformer_fpga.py"),
                          "tiny_transformer", "synthetic digit sequences, PyTorch float model (ONNX)",
-                         "Tiny transformer (8 tokens -> attention block -> 3 classes)", CLASS_NAMES)
+                         "Tiny transformer (8 tokens -> attention block -> 3 classes)", CLASS_NAMES, device=layout.board_device(board))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else None)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("out", nargs="?", help="output module (default: tiny_transformer_fpga.py next to this script)")
+    parser.add_argument("--board", help="board whose device the module is laid out for (default: the largest known device)")
+    args = parser.parse_args()
+    main(args.out, board=args.board)

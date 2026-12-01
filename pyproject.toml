@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "siliconize"
-version = "0.2.0"
+version = "0.3.0"
 description = "Compile Python functions into portable, self-verifying Verilog for any FPGA"
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,6 +27,8 @@ Homepage = "https://github.com/hussainak/siliconize"
 Documentation = "https://github.com/hussainak/siliconize/tree/main/docs"
 Source = "https://github.com/hussainak/siliconize"
 Issues = "https://github.com/hussainak/siliconize/issues"
+"VS Code extension" = "https://marketplace.visualstudio.com/items?itemName=hussainak.siliconize-studio"
+"VS Code extension source" = "https://github.com/hussainak/siliconize-studio"
 
 [project.optional-dependencies]
 # What the editor extension installs for each feature (`siliconize doctor` says which is missing). Verilator and

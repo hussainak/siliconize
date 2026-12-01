@@ -25,8 +25,12 @@ with the layer. The rule is the Dense layers' rule: the gates stay logic unless 
 
 M13.9a adds the stages of a transformer, with the same rule: a per-row Dense layer (the same weights for every row of a
 tensor: ``_dense_rom`` with ``rows``), the MatMul of two activations (``_matmul_rom``: one multiply-accumulate per cycle), and
-LayerNorm / RMSNorm and Softmax of every row (``_norm_rows``, ``_softmax_rows``: one row per iteration). Their tensors stay
-registers; the element-wise stages (lookup tables, Add, Mul) stay unrolled and only count (``elementwise_luts``).
+LayerNorm / RMSNorm and Softmax of every row. M13.10 makes the rest loops too, one element per iteration: LayerNorm / RMSNorm
+(``_norm_stats``: the sums, then the square root digit by digit, ``_norm_apply``), Softmax (``_softmax_stats``,
+``_softmax_apply``), the lookup tables, Add, Mul and rescale (``_lut_loop`` ... ``_rescale_loop``) and the embedding
+(``_embed_loop``). A loop writes its result tensor into a RAM (``memory.py``: a tensor of at least ``timing.RAM_MIN_BITS``) and
+the later loops read it there, so the tensors cost no registers or multiplexers (``tensor_luts``): one unit of each kind,
+whatever the tensor sizes. Wiring (Transpose, Slice) is address arithmetic in the reading loop.
 
 One capacity: ``device_ram_bits`` (``scheduling.DEVICES``) is the on-chip RAM of a device, for this module and for the SDRAM
 decision of M13.6 (``streamed.streams_weights``).
@@ -44,10 +48,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .. import timing
 from ..ir import csd_digits
 from ..scheduling import DEVICES
 from ..types import signed_width
-from .quantize import QBinary, QDense, QLut, QMatMul, QNorm, QRecurrent, QRescale, QSoftmax
+from .quantize import QBinary, QDense, QEmbed, QLut, QMatMul, QNorm, QRecurrent, QRescale, QSoftmax
 
 DEFAULT_DEVICE = max(DEVICES, key=lambda d: DEVICES[d]["luts"])
 
@@ -60,14 +65,24 @@ def device_ram_bits(name: str) -> int:
     return d["ram_blocks"] * d["ram_block_bits"]
 
 
+def board_device(board) -> str | None:
+    """The ``scheduling.DEVICES`` entry of a board's FPGA, from its part number (a board name or a ``Board``;
+    None: no board, or its FPGA is not in the table). The layout's ``device`` for ``--board``."""
+    if board is None:
+        return None
+    from .. import boards
+
+    part = boards.get(board).part.lower()
+    return next((d for d in DEVICES if part.startswith(d)), None)
+
+
 def board_ram_bits(board) -> int | None:
     """:func:`device_ram_bits` of a board's FPGA (None: the device is not in the table). ``board.device["ram_bits"]``
     overrides it for a board whose FPGA is not listed there."""
     override = board.device.get("ram_bits")
     if override is not None:
         return override
-    part = board.part.lower()
-    name = next((d for d in DEVICES if part.startswith(d)), None)
+    name = board_device(board)
     return None if name is None else device_ram_bits(name)
 
 # Per family: the scale of the adder model for unrolled layers, and the LUTs of a RAM layer =
@@ -77,7 +92,7 @@ def board_ram_bits(board) -> int | None:
 FAMILY_COST = {
     #            unrolled scale, RAM base, RAM per input/output
     "ice40": (1.15, 1236, 15),
-    "ecp5": (0.65, 378, 7),
+    "ecp5": (0.65, 600, 7),
     "spartan6": (0.60, 231, 4),
     "xilinx7": (0.60, 231, 4),
     "max10": (0.60, 231, 4),            # (as spartan6: not measured)
@@ -94,6 +109,20 @@ OP_COST = {
     "spartan6": (50, 180, 300),
     "xilinx7": (50, 180, 300),
     "max10": (50, 180, 300),
+}
+
+
+# The loop forms of LayerNorm / RMSNorm (`_norm_stats`, `_norm_apply`) and Softmax (`_softmax_stats`, `_softmax_apply`), in LUT
+# equivalents per family (the tiny transformer's, Yosys, docs/ML.md "Transformer capacity": a LayerNorm is one integer square
+# root (28 bits, unrolled), a divider and 5 multipliers; a Softmax a divider and the exp table). iCE40: scaled from ECP5 by
+# the multiplier cost, not measured.
+LOOP_COST = {
+    #            norm, softmax
+    "ice40": (9000, 5000),
+    "ecp5": (2700, 2300),
+    "spartan6": (1700, 900),
+    "xilinx7": (1700, 900),
+    "max10": (1700, 900),              # (as spartan6: not measured)
 }
 
 
@@ -115,7 +144,7 @@ RECURRENT_COST = {
 @dataclass(frozen=True)
 class Layout:
     device: str
-    ram_layers: frozenset          # id() of the stages that run as loops (folded._dense_rom, _matmul_rom, _norm_rows ...)
+    ram_layers: frozenset          # id() of the stages that run as loops (folded._dense_rom, _matmul_rom, _norm_stats ...)
     luts: int                      # estimated LUTs of the model's Dense, MatMul, norm and Softmax stages in this layout
     ram_bits: int                  # block RAM used by the weights (whole blocks per layer)
     fits: bool                     # on chip: the LUTs and the block RAM are within the device
@@ -142,6 +171,8 @@ def unrolled_luts(stage, family: str) -> int:
             if stage.requant:
                 luts += (len(csd_digits(stage.requant[n][0])) - 1) * (width + 8)
         return round(luts * stage.rows * FAMILY_COST[family][0])
+    if isinstance(stage, ELEMENTWISE):
+        return elementwise_luts(stage, family)
     mac, norm_elem, soft_elem = OP_COST[family]
     if isinstance(stage, QMatMul):
         batch, m, k, n = stage.dims
@@ -152,34 +183,53 @@ def unrolled_luts(stage, family: str) -> int:
 LUT_BITS = {"ice40": 16, "ecp5": 16, "max10": 16, "spartan6": 64, "xilinx7": 64}     # table bits of one LUT
 
 
-def elementwise_luts(stage, family: str) -> int:
-    """LUTs of a stage that has no loop form yet and stays unrolled (one copy of its logic per element): a lookup-table
-    activation (256 entries of 8 bits per element), the two constant multiplications of a residual Add, a product of two
-    tensors, a rescale. Everything else (wiring, embeddings) costs nothing here."""
-    n = len(stage.out_ranges)
+ELEMENTWISE = (QLut, QBinary, QRescale, QEmbed)
+ELEMENT_EMBED = 4        # LUTs of one element of an unrolled embedding (a mux of the rows, and the register behind it)
+LOOP_LUTS = 50           # the counter, the exit check and the addresses of one element-wise loop
+
+
+def elementwise_luts(stage, family: str, n: int | None = None) -> int:
+    """LUTs of an element-wise stage unrolled (one copy of its logic per element, `n` elements: the stage's own by
+    default): a lookup-table activation (256 entries of 8 bits per element), the two constant multiplications of a
+    residual Add, a product of two tensors, a rescale, an embedding (a mux of the rows). Wiring costs nothing."""
+    n = len(stage.out_ranges) if n is None else n
     if isinstance(stage, QLut):
         return n * (256 * 8 // LUT_BITS[family])
     if isinstance(stage, QBinary):
         return n * (OP_COST[family][0] if stage.op == "mul" else ELEMENT_ADD)
     if isinstance(stage, QRescale):
         return n * ELEMENT_ADD // 2
+    if isinstance(stage, QEmbed):
+        return n * ELEMENT_EMBED
     return 0
 
 
+def tensor_luts(per_unit: int, n: int, from_input: bool = False) -> int:
+    """LUTs of a tensor of `n` int8 elements that a loop reads or writes: a register file and its multiplexer
+    (`per_unit` per element) where it stays registers (the model's input ports, and a tensor below
+    ``timing.RAM_MIN_BITS``, `memory.py`), nothing where it is a RAM (the common case: a loop writes its result into one
+    and the later loops read it there)."""
+    return per_unit * n if from_input or n * 8 < timing.RAM_MIN_BITS else 0
+
+
 def ram_luts(stage, family: str) -> int:
-    """LUTs of the loop form. Dense: multiply-accumulate and requantization, input multiplexer, result registers
-    (the tensors are registers, `per_unit` LUTs per element). MatMul: one multiply-accumulate and the registers of
-    its three tensors. LayerNorm / Softmax: one row's arithmetic and the registers of the tensor in and out."""
+    """LUTs of the loop form. Dense: multiply-accumulate and requantization, plus the tensors that stay registers
+    (`tensor_luts`). MatMul: one multiply-accumulate. LayerNorm / Softmax: the statistics loop (a divider, a square
+    root or the exp table) and the normalising one (`LOOP_COST`). Element-wise stages: one element's arithmetic."""
     _, base, per_unit = FAMILY_COST[family]
-    mac, norm_elem, soft_elem = OP_COST[family]
+    mac = OP_COST[family][0]
+    from_input = stage.src[0] == 0
+    if isinstance(stage, ELEMENTWISE):
+        return LOOP_LUTS + elementwise_luts(stage, family, 1)
     if isinstance(stage, QDense):
-        return base + per_unit * stage.rows * (stage.in_features + stage.out_features)
+        return (base + tensor_luts(per_unit, stage.rows * stage.in_features, from_input)
+                + tensor_luts(per_unit, stage.rows * stage.out_features))
     if isinstance(stage, QMatMul):
         batch, m, k, n = stage.dims
-        return base + mac + per_unit * (batch * m * k + batch * k * n + batch * m * n)
-    isnorm = isinstance(stage, QNorm)
-    return base + (stage.n if isnorm else stage.width) * (norm_elem if isnorm else soft_elem) \
-        + per_unit * 2 * len(stage.in_ranges)
+        return (base + mac + tensor_luts(per_unit, batch * m * k, from_input)
+                + tensor_luts(per_unit, batch * k * n, stage.src[1] == 0) + tensor_luts(per_unit, batch * m * n))
+    cost = LOOP_COST[family][0 if isinstance(stage, QNorm) else 1]
+    return cost + tensor_luts(per_unit, len(stage.in_ranges), from_input) + tensor_luts(per_unit, len(stage.in_ranges))
 
 
 def ram_bits(stage, device: dict, weight_bits: int = 8) -> int:
@@ -215,22 +265,40 @@ def recurrent_ram_bits(stage: QRecurrent, device: dict) -> int:
     return 4 * -(-stage.hid * (stage.feats + stage.hid) * 8 // block) * block
 
 
+# The loops of one design share the multipliers and the divider (siliconize.scheduling), so a second stage of a kind
+# (the fourth Dense loop, the second LayerNorm) costs only its control, counters and phase registers: this share of
+# the first one. Fitted to the tiny transformer (15 loops): ISE map 5,109 -> 5,007 LUTs of the board design on the
+# XC6SLX9 against the layout's 6,525 without it, Yosys on the ECP5-25F 18.1k against 20.4k.
+REPEAT_SHARE = 0.6
+
+
+def _repeat_discount(layers, family: str) -> dict:
+    """{id(stage): LUTs of its loop form} with the repeat discount (`REPEAT_SHARE`) for every stage of a kind after the
+    first one in the model."""
+    seen, costs = set(), {}
+    for s in layers:
+        cost = ram_luts(s, family)
+        costs[id(s)] = round(cost * REPEAT_SHARE) if type(s) in seen else cost
+        seen.add(type(s))
+    return costs
+
+
 def choose_layout(q, device: str | None = None) -> Layout:
-    """Decide for every stage that has a loop form (Dense, MatMul, LayerNorm / RMSNorm, Softmax) of the quantized
-    model `q` (see the module docstring)."""
+    """Decide for every stage that has a loop form (Dense, MatMul, LayerNorm / RMSNorm, Softmax, lookup tables, Add, Mul
+    and rescale) of the quantized model `q` (see the module docstring)."""
     name = device or DEFAULT_DEVICE
     if name not in DEVICES:
         raise ValueError(f"unknown device {name!r}; known: {', '.join(DEVICES)}")
     dev = DEVICES[name]
     family = dev["family"]
-    layers = [s for s in q.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax))]
+    layers = [s for s in q.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax, *ELEMENTWISE))]
     recurrent = [s for s in q.stages if isinstance(s, QRecurrent)]
     # per stage: LUTs unrolled / in logic and as a loop / with the weights in block RAM, and the block RAM that takes
     logic = {id(s): unrolled_luts(s, family) for s in layers} | {id(s): gate_luts(s, family) for s in recurrent}
-    in_ram = {id(s): ram_luts(s, family) for s in layers} | {id(s): recurrent_ram_luts(s, family) for s in recurrent}
+    in_ram = _repeat_discount(layers, family) | {id(s): recurrent_ram_luts(s, family) for s in recurrent}
     need = {id(s): ram_bits(s, dev, getattr(q, "weight_bits", 8)) for s in layers} | {
         id(s): recurrent_ram_bits(s, dev) for s in recurrent}
-    luts = sum(logic.values()) + sum(elementwise_luts(s, family) for s in q.stages)
+    luts = sum(logic.values())
     ram, ram_used = set(), 0
     capacity = device_ram_bits(name)
     # the stages that save the most LUTs first, while the model does not fit and the block RAM lasts
