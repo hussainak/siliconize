@@ -395,7 +395,7 @@ def _main_stream(args, c, out, clock_mhz) -> int:
     print(f"siliconize: compiled {args.source}:{top}(Stream[{elem}]) -> Stream[{res}]  "
           f"[stream, {steps.operation_count(graph)} operations]")
     print(f"  {str(out / design):<34} design (`{top}` stream top level, `{top}_yield` yield datapath"
-          + (f", `{top}_next_comb` register update)" if graph.state else ")"))
+          + (f", `{top}_next_comb` register update)" if graph.state and graph.update_plan is None else ")"))
     for line in graph.describe():
         print(f"  {line}")
     print(f"  {str(out / tb):<34} self-checking stream testbench (random in_valid gaps and out_ready stalls)")
@@ -408,7 +408,11 @@ def _main_stream(args, c, out, clock_mhz) -> int:
     else:
         print(f"  timing: latency 1 cycle, yield datapath estimated Fmax {1000.0 / sd.yield_period:.1f} MHz "
               f"({delay_model_label(c.board)})")
-    if graph.state:
+    if sd.update_plan is not None:
+        print(f"  register update: does not fit one clock period (a loop-carried dependency): "
+              f"{sd.update_plan.latency} cycles per element (initiation interval {sd.update_plan.latency}), "
+              "back-pressure through in_ready")
+    elif graph.state:
         print(f"  register update (one cycle per element): estimated {sd.update_ns:.1f} ns")
         if sd.update_warning:
             print(f"warning: {sd.update_warning}", file=sys.stderr)

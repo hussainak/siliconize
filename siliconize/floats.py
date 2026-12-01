@@ -31,6 +31,7 @@ import functools
 import hashlib
 import math
 import numbers
+import re
 import struct
 import sys
 import tempfile
@@ -442,6 +443,11 @@ def _callee(ftype: FloatType, kind: str, int_type, dst):
     return Compiler(path)._compile(name)
 
 
+def unit_graph(ftype, kind: str, int_type=None, dst=None):
+    """The integer graph of one operation: its compiled soft-float function (inputs: the operands' bit patterns)."""
+    return _callee(ftype, kind, int_type, dst)
+
+
 def splice(g, sub, args: list):
     """The result of the integer graph `sub` applied to the nodes `args`, built in `g`."""
     env = dict(zip((n.id for n in sub.inputs), args))
@@ -452,11 +458,42 @@ def splice(g, sub, args: list):
     return g.op("cast", env[out.id], type=t)
 
 
-def lower_graph(graph):
-    """`graph` with every ``fop`` node replaced by the integer logic of its soft-float algorithm.  A graph without
-    float operations is returned unchanged.  The result keeps the float-level graph as ``float_ir``.  Dataflow graphs,
-    multi-cycle (FSM) graphs, stream designs and cycle-level designs are lowered (the scheduler or the pipeliner
-    then splits the integer logic to the clock)."""
+# The operations that run on another operation's unit (siliconize.scheduling shares float units): a subtraction is an
+# addition of the operand with its sign bit flipped (softfloat's `sub` is exactly that), `a > b` is `b < a`, `a >= b`
+# is `b <= a` and `a != b` is `not (a == b)` (a NaN makes all of them false but `!=`, which is the inverse of `==`).
+_UNIT_OP = {"sub": "add", "gt": "lt", "ge": "le", "ne": "eq"}
+
+
+def unit_kind(attrs: dict) -> str:
+    """The soft-float operation of the unit that runs an ``fop`` (``add`` for a ``sub``)."""
+    return _UNIT_OP.get(attrs["kind"], attrs["kind"])
+
+
+def unit_class(attrs: dict) -> str:
+    """The name of the shared-unit class of an ``fop`` (operation and format: ``fop_add_Float32``): the
+    operations of one class run on the same hardware unit (siliconize.scheduling)."""
+    unit = {**attrs, "kind": unit_kind(attrs)}
+    return "fop_" + re.sub(r"\W+", "_", describe_fop(unit)[4:]).strip("_")
+
+
+def unit_op(g, n, args: list):
+    """The node of graph `g` that runs the ``fop`` `n` (operands `args`, already in `g`) on its unit's operation."""
+    kind, a = n.attrs["kind"], n.attrs
+    if kind == "sub":
+        args = [args[0], g.op("xor", args[1], g.const(1 << (a["ftype"].width - 1)))]
+    elif kind in ("gt", "ge"):
+        args = args[::-1]
+    r = g._new("fop", args, n.lo, n.hi, {**a, "kind": _UNIT_OP.get(kind, kind)}, src=n.src)
+    r.name = n.name
+    return g.op("eq", r, g.const(0)) if kind == "ne" else r
+
+
+def lower_graph(graph, keep=frozenset()):
+    """`graph` with every ``fop`` node replaced by the integer logic of its soft-float algorithm, except the
+    operations whose :func:`unit_class` is in `keep` (they stay opaque; the scheduler runs them on shared units).  A
+    graph without float operations is returned unchanged.  The result keeps the float-level graph as ``float_ir``.
+    Dataflow graphs, multi-cycle (FSM) graphs, stream designs and cycle-level designs are lowered (the scheduler or
+    the pipeliner then splits the integer logic to the clock)."""
     import copy
 
     from .sequential import SeqGraph
@@ -470,10 +507,10 @@ def lower_graph(graph):
         return graph
     if streamlike:      # cycle-level designs are stream designs too
         step = copy.copy(graph.step)
-        new = graph.with_step(step, _rebuild(graph.step, graph.live_nodes(), step))
+        new = graph.with_step(step, _rebuild(graph.step, graph.live_nodes(), step, keep))
     else:
         new = copy.copy(graph)
-        env = _rebuild(graph, graph.live_nodes(), new)
+        env = _rebuild(graph, graph.live_nodes(), new, keep)
         new.outputs = [(name, env[node.id], t) for name, node, t in graph.outputs]
         if type(graph) is SeqGraph:
             _remap_fsm(graph, new, env)
@@ -485,9 +522,9 @@ def lower_graph(graph):
     return new
 
 
-def _rebuild(old, live, new):
+def _rebuild(old, live, new, keep=frozenset()):
     """Copy the `live` nodes of the graph `old` (every input port too) into the empty graph `new`, splicing the integer
-    logic of each ``fop``; returns the map from old node ids to new nodes."""
+    logic of each ``fop`` not in `keep`; returns the map from old node ids to new nodes."""
     env = {}
     new.nodes, new.inputs, new._cse, new.const_products = [], [], {}, {}
     for n in old.inputs:  # every port stays, used or not
@@ -504,7 +541,10 @@ def _rebuild(old, live, new):
         elif n.op == "fop":
             a = n.attrs
             with ir.source(n.src):
-                env[n.id] = splice(new, _callee(a["ftype"], a["kind"], a.get("int_type"), a.get("dst")), args)
+                if unit_class(a) in keep:
+                    env[n.id] = unit_op(new, n, args)
+                else:
+                    env[n.id] = splice(new, _callee(a["ftype"], a["kind"], a.get("int_type"), a.get("dst")), args)
         else:
             env[n.id] = c = new._new(n.op, args, n.lo, n.hi, dict(n.attrs), src=n.src)
             c.name = n.name

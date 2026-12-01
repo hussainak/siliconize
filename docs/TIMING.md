@@ -289,6 +289,17 @@ ISE slack at 50 MHz on the reference-board build, every design whose generated V
 | fixed_neuron, mul_booth_s, mul_wallace_u | met | met (+8.4, +11.7, +13.1) |
 | div_var_50mhz, mlp_fit, systolic4, fir | met | met (+4.7, +2.0, +5.6, +8.7) |
 
+### Stream designs: a recurrence longer than the clock
+
+A `Stream[T]` design whose register update (the loop-carried dependency, e.g. a float running sum) is estimated longer
+than the clock period (`critical path + register overhead + input delay > period`) cannot overlap elements: element
+k+1 needs the register element k is still computing. The pipeliner then cuts the whole step (the yields and the next
+register values, so the operations are shared) for the clock like any datapath, and the stream accepts one element per
+`latency` cycles (the initiation interval): `in_ready` is low while an element is inside, the registers load when its
+result leaves the datapath, and the end marker loads the initial values. Float32 running sum: 7 cycles per element at 50 MHz
+(Spartan-6 model); Float32 moving average: 19; a stream without a register stays at one element per cycle. A recurrence
+whose update fits the period keeps its single-cycle update (byte-identical Verilog).
+
 ## 7. Pipelined loops (modulo scheduling)
 
 A hardware loop whose iteration takes D+1 > 1 cycles (phases from `--clock`, shared units, RAM reads) is also scheduled

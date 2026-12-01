@@ -813,7 +813,7 @@ class NumpyLowering:
             if handler is None:
                 raise self.error(f"np.{getattr(obj, '__name__', '?')} is not supported in hardware (supported: "
                                  "dtype conversions such as np.int8(x), np.dot, np.matmul, np.sum, np.max, np.min, "
-                                 "np.any, np.all, np.maximum, np.minimum, np.clip, np.where, np.zeros, np.array)", e)
+                                 "np.any, np.all, np.maximum, np.minimum, np.clip, np.where, np.zeros, np.array, and np.sqrt of floats)", e)
             return handler(e, env, None)
         if isinstance(e.func, ast.Attribute):
             base = self.lower_expr(e.func.value, env)
@@ -826,7 +826,7 @@ class NumpyLowering:
                 np.max: self._np_call_reduce, np.min: self._np_call_reduce, np.any: self._np_call_reduce,
                 np.all: self._np_call_reduce, np.maximum: self._np_call_minmax, np.minimum: self._np_call_minmax,
                 np.clip: self._np_call_clip, np.where: self._np_call_where, np.zeros: self._np_call_zeros,
-                np.array: self._np_call_array}
+                np.array: self._np_call_array, np.sqrt: self.npf_call_sqrt}
 
     def _np_method(self, base, attr, e, env):
         """a.f(args): methods with a NumPy function equivalent are that function with `a` first."""

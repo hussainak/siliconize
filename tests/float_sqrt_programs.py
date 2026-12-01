@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from siliconize import Float8E4M3FN, Float16, Float32, Float64
+from siliconize import Float8E4M3FN, Float16, Float32, Float64, NDArray
 
 
 def f_pow_half(x: Float32) -> Float32:
@@ -57,5 +57,17 @@ def f_fn_to_int(a: Float8E4M3FN) -> Float16:
     return Float16(a) + Float16(int(a))
 
 
+def f_npsqrt_scalar(x: np.float32, y: np.float32) -> np.float32:
+    return np.sqrt(x) + y                           # a negative x gives NaN (with a NumPy warning)
+
+
+def f_npsqrt_f16(x: np.float16) -> np.float16:
+    return np.sqrt(x)
+
+
+def f_npsqrt_array(x: NDArray[np.float32, 4], y: NDArray[np.float32, 4]) -> NDArray[np.float32, 4]:
+    return np.sqrt(x * x + y)
+
+
 ALL = [f_pow_half, f_pow_half16, f_math_sqrt, f_math_sqrt_converted, f_math_sqrt64, f_np_sqrt, f_fn, f_fn_div,
-       f_fn_promote, f_fn_convert, f_fn_sqrt, f_fn_to_int]
+       f_fn_promote, f_fn_convert, f_fn_sqrt, f_fn_to_int, f_npsqrt_scalar, f_npsqrt_f16, f_npsqrt_array]

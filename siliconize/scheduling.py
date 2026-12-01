@@ -81,10 +81,12 @@ Python) and from the command line (``--clock``, ``--lanes``, ``--max-multipliers
 from __future__ import annotations
 
 import copy
+import functools
 import heapq
 import math
 from dataclasses import dataclass, replace
 
+from . import floats as fl
 from . import memory, srcmap, timing
 from .ir import M2_OPS, Graph, Node, div_range, evaluate, merge_src, mod_range
 from .sequential import SeqGraph, Transition, ready_function
@@ -209,6 +211,8 @@ def options_for(fn, override: dict | None = None, defaults: dict | None = None) 
 # Scheduled graph
 # ---------------------------------------------------------------------------
 def resource_class(n: Node) -> str | None:
+    if n.op == "fop":      # a float operation kept opaque (float_units): one class per operation and format
+        return fl.unit_class(n.attrs)
     if n.op == "mul":
         return "mul"
     if n.op in ("floordiv", "mod") and not n.args[1].is_const:
@@ -224,13 +228,19 @@ def mem_class(n: Node) -> str | None:
 
 
 def _slot_key(n: Node):
-    if n.op == "mul":
-        return ("mul", n.id)
+    if n.op in ("mul", "fop"):
+        return (n.op, n.id)
     if n.op == "memrd":
         return ("rd", *(a.id for a in n.args))     # the same address in the same cycle is one read
     if n.op == "memwr":
         return ("wr", n.id)
     return ("div", n.args[0].id, n.args[1].id)  # // and % of the same operands share one divider
+
+
+def occupancy(g, cls: str, cycles: int) -> int:
+    """Cycles a unit of class `cls` is busy per operation of `cycles` cycles: a pipelined float unit takes a new
+    operation every cycle."""
+    return g.mc[cls].get("II", cycles) if cls in g.mc else cycles
 
 
 def dsp_count(n: Node, fam: timing.Family) -> int:
@@ -298,7 +308,7 @@ class Unit:
 
     @property
     def kind(self) -> str:
-        return self.cls.split("_")[0]   # "mul" or "div"
+        return self.cls.split("_")[0]   # "mul", "div" or "fop"
 
 
 class ScheduledGraph(SeqGraph):
@@ -607,6 +617,12 @@ class ScheduledGraph(SeqGraph):
                     if u.mc:
                         lines.append(f"    {u.cls[:3]}{u.index}: multi-cycle, {u.mc['L']} cycles per operation "
                                      f"({u.mc['what']}; est. {'/'.join(f'{d:.1f}' for d in u.mc['delays'])} ns)")
+        for cls in sorted({u.cls for u in self.units if u.kind == "fop"}):
+            units = [u for u in self.units if u.cls == cls]
+            geo = units[0].mc
+            lines.append(f"  shared float unit {cls[4:]}: {len(units)} unit(s) for {sum(len(u.bindings) for u in units)} "
+                         f"operation(s) (was {self.unshared[cls]} copies), {geo['L']} cycles, {geo['what']}; "
+                         f"est. {'/'.join(f'{d:.1f}' for d in geo['delays'])} ns")
         for b in self.blocks:
             worst = max(b.delays, default=0.0)
             if self.options.clock and worst + self.fam.reg_overhead > 1000.0 / self.options.clock:
@@ -667,8 +683,14 @@ def is_multicycle(graph) -> bool:
     return bool(getattr(graph, "stages", None)) or bool(getattr(graph, "scheduled", False))
 
 
+def _family(opts: Options) -> timing.Family:
+    return timing.family(opts.family or (DEVICES[opts.fit]["family"] if opts.fit else "spartan6"))
+
+
 def apply(graph: Graph, opts: Options) -> Graph:
-    """Schedule `graph` with `opts`; returns it unchanged when there is nothing to do."""
+    """Schedule `graph` with `opts`; returns it unchanged when there is nothing to do (float operations are lowered
+    to integer logic first, except those that run on shared units, see float_units)."""
+    graph = fl.lower_graph(graph, float_units(graph, opts))
     if getattr(graph, "is_stream", False):  # stream designs: --clock pipelines their yield datapath
         # (`fit`, e.g. the board's device by default, is a budget, not a request: streams do not share units, and
         # the vendor tool reports a design that needs more DSP blocks than the device has)
@@ -680,7 +702,7 @@ def apply(graph: Graph, opts: Options) -> Graph:
     if not opts.active:
         return graph
     seq = bool(getattr(graph, "stages", None))
-    fam = timing.family(opts.family or (DEVICES[opts.fit]["family"] if opts.fit else "spartan6"))
+    fam = _family(opts)
     if seq:
         graph = memory.apply(graph, fam)    # lists carried by a loop move into RAM where that is cheaper
     blocks = _block_roots(graph)
@@ -690,6 +712,7 @@ def apply(graph: Graph, opts: Options) -> Graph:
         limits["mul"] = opts.multipliers
     if opts.dividers is not None and counts["div"] > opts.dividers:
         limits["div"] = opts.dividers
+    limits.update({c: 1 for c in counts if c not in ("mul", "div")})   # float units (float_units): one each
     notes = []
     if opts.fit is not None and "mul" not in limits:
         budget = DEVICES[opts.fit]["dsp"] // opts.lanes
@@ -726,6 +749,66 @@ def apply(graph: Graph, opts: Options) -> Graph:
                 break
             bits = need
     return _build(graph, opts, fam, limits, budget, blocks, counts, notes, bits)
+
+
+# -- shared float units -------------------------------------------------------------------------------
+def _unit_input_delay(n: Node, sources: float, state_bits: int, fam) -> float:
+    """When (ns after the clock edge) the operands of a shared unit are ready at its first stage: the operand
+    multiplexer behind the state's select lines, as _delay prices a shared operation."""
+    return round(_select_levels(sources, state_bits) * fam.lut
+                 + timing.fanout_delay(sum(a.width for a in n.args if not a.is_const), fam), 2)
+
+
+@functools.lru_cache(maxsize=None)
+def _float_pipeline(ftype, kind, int_type, dst, clock, family, input_delay):
+    from .pipeline import pipeline
+
+    return pipeline(fl.unit_graph(ftype, kind, int_type, dst), clock, family, input_delay=input_delay)
+
+
+def float_plan(n: Node, opts: Options, fam, sources: float, state_bits: int):
+    """The pipelined integer logic of the float operation `n` for the clock: one stage per phase, the operand
+    multiplexer (`sources` operations on the unit) counted into the first one (siliconize.pipeline.Plan)."""
+    a = n.attrs
+    return _float_pipeline(a["ftype"], fl.unit_kind(a), a.get("int_type"), a.get("dst"), opts.clock, fam.name,
+                           _unit_input_delay(n, sources, state_bits, fam))
+
+
+def float_units(graph, opts: Options) -> frozenset:
+    """The unit classes (floats.unit_class: operation and format) of the float operations that run on a shared unit.
+
+    In a design with hardware loops and a clock, the operations of one class are the same logic many times over (a
+    float adder is hundreds of LUTs); they are bound to one unit, as multipliers are: the operands are multiplexed by
+    the FSM state, and the unit is the soft-float function pipelined for the clock (siliconize.pipeline), so it takes
+    a new operation every cycle and one unit serves them all.  A class is shared when it has two or more operations and
+    does not fit one clock cycle (the unit has two or more stages); an operation that fits one phase (a compare in a
+    small format) stays inline logic, as does everything without loops or without a clock.  A division stays lowered
+    too: its array divider would be the whole unit (2,400 LUTs for a Float32), while lowered, its divisions run on the
+    shared iterative divider (one unit, a few LUTs, see mc_geometry) and only the small rest is repeated."""
+    if not (opts.clock and getattr(graph, "stages", None)) or getattr(graph, "is_stream", False):
+        return frozenset()
+    fam = _family(opts)
+    groups: dict[str, list[Node]] = {}
+    for n in graph.live_nodes():
+        if n.op == "fop":
+            groups.setdefault(fl.unit_class(n.attrs), []).append(n)
+    return frozenset(c for c, ns in groups.items()
+                     if len(ns) > 1 and not _divides(ns[0]) and float_plan(ns[0], opts, fam, len(ns), 1).latency > 1)
+
+
+def _divides(n: Node) -> bool:
+    """Does the soft-float function of the ``fop`` `n` contain a run-time integer division?"""
+    a = n.attrs
+    return any(resource_class(x) == "div" for x in fl.unit_graph(a["ftype"], fl.unit_kind(a), a.get("int_type"),
+                                                                  a.get("dst")).live_nodes())
+
+
+def _float_geometry(plan) -> dict:
+    """The multi-cycle geometry (see mc_geometry) of a unit running `plan`; it is pipelined, so `II` = 1: the next
+    operation may start in the cycle after the previous one."""
+    d = plan.stage_delays
+    return dict(L=plan.latency, II=1, delays=(d[0], max(d[1:-1], default=0.0), d[-1]), plan=plan,
+                what=f"{plan.latency} pipeline stage(s), one operation per cycle")
 
 
 def phase_budget(clock_mhz: float, fam) -> float:
@@ -769,13 +852,15 @@ def _resource_nodes(graph, blocks) -> dict[str, list[Node]]:
         for n in _cone(it + _exit_roots(t)):
             c = resource_class(n)
             if c:
-                found[c][n.id] = n
+                found.setdefault(c, {})[n.id] = n
     return {c: list(v.values()) for c, v in found.items()}
 
 
 def _resource_counts(graph, blocks) -> dict[str, int]:
     nodes = _resource_nodes(graph, blocks)
-    return {"mul": len(nodes["mul"]), "div": len({_slot_key(n) for n in nodes["div"]})}
+    counts = {c: len(ns) for c, ns in nodes.items()}      # (float classes: one operation each)
+    counts["div"] = len({_slot_key(n) for n in nodes["div"]})   # // and % of the same operands share a divider
+    return counts
 
 
 def _levels(n: float, k: int) -> int:
@@ -792,12 +877,19 @@ def _select_levels(sources: float, state_bits: int) -> int:
     return max(1, _levels(sources, 4)) + _levels(state_bits, 6) + _levels(sources, 6)
 
 
+@functools.lru_cache(maxsize=None)
+def _float_path(ftype, kind, int_type, dst, family) -> float:
+    return timing.critical_path(fl.unit_graph(ftype, kind, int_type, dst), family)
+
+
 def _delay(n: Node, fam, shared) -> float:
     """Delay of one node. `shared`: False, or True / the LUT levels of the operand multiplexer of the shared unit
     it runs on. The state's select lines drive every bit of both operand multiplexers, so a shared operation also
     pays the fanout delay of that net (`timing.fanout_delay`, calibrated on bitonic16)."""
     if n.op in _WIRING:
         return 0.0
+    if n.op == "fop":     # the unpipelined soft-float logic (the unit's stages cut it to the clock)
+        return _float_path(n.attrs["ftype"], fl.unit_kind(n.attrs), n.attrs.get("int_type"), n.attrs.get("dst"), fam.name)
     d = timing.op_delay(n, fam)
     if shared:
         d += int(shared) * fam.lut + timing.fanout_delay(sum(a.width for a in n.args if not a.is_const), fam)
@@ -886,7 +978,10 @@ def mc_geometry(kind: str, nodes: list[Node], fam, budget: float) -> dict:
 
 def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_bits=1) -> ScheduledGraph:
     g = ScheduledGraph.__new__(ScheduledGraph)
-    g.state_bits = state_bits       # width of the FSM state register the select decode is priced for
+    # The width of the FSM state register the select decode is priced for: a design without a shared multiplier or
+    # divider prices them (not shared) for a one-bit state, as before float units; a float unit takes the real width.
+    g.state_bits = state_bits if {"mul", "div"} & set(limits) else 1
+    g.float_state_bits = state_bits
     g.__dict__.update(graph.__dict__)
     g.warnings = list(getattr(graph, "warnings", []))
     if not getattr(graph, "stages", None):
@@ -906,7 +1001,8 @@ def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_b
     mc_nodes: dict[int, str] = {}
     if budget < math.inf:
         found = _resource_nodes(graph, block_roots)
-        for kind, nodes in found.items():
+        for kind in ("mul", "div"):
+            nodes = found[kind]
             levels = _select_levels(g.unshared.get(kind, 1) / limits.get(kind, 1), g.state_bits)
             longs = [n for n in nodes if _delay(n, fam, levels) > budget]
             if not longs:
@@ -921,6 +1017,11 @@ def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_b
             g.limits[cls] = limits.get(kind, len({_slot_key(n) for n in longs}))
             for n in longs:
                 mc_nodes[n.id] = cls
+        for cls, nodes in found.items():      # float units: the pipelined soft-float function
+            if cls not in ("mul", "div"):
+                g.mc[cls] = _float_geometry(float_plan(nodes[0], opts, fam, g.unshared[cls], g.float_state_bits))
+                for n in nodes:
+                    mc_nodes[n.id] = cls
     unit_map: dict[tuple[str, int], Unit] = {}
     for kind, stage, it_roots, t in block_roots:
         b = Block(kind, stage)
@@ -945,7 +1046,7 @@ def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_b
                 u = unit_map[(cls, slot)] = Unit(cls, slot, g.mc.get(cls))
                 g.units.append(u)
             u.bindings.append((b.state_at(p0), node))
-            u.spans.append(([b.state_at(q) for q in range(p0, p1 + 1)], node))
+            u.spans.append(([b.state_at(q) for q in range(p0, p0 + occupancy(g, cls, p1 - p0 + 1))], node))
     g.units.sort(key=lambda u: (u.cls, u.index))
     # a unit serves at most one operation (one operand pair) per state
     for u in g.units:
@@ -1162,7 +1263,8 @@ def _schedule_block(g, b: Block, it_roots, t: Transition, fam, limits, budget, m
     lazy_fin: dict[int, float] = {}
     if any(n.op in ("memrd", "memwr") for n in cone):
         shared_ops = [(n, c) for n in cone if (c := resource_class(n)) in limits]
-        worst_shared = max((_delay(n, fam, _select_levels(g.unshared.get(c, 1) / limits[c], g.state_bits))
+        worst_shared = max((g.mc[c]["delays"][0] if n.op == "fop" else
+                            _delay(n, fam, _select_levels(g.unshared.get(c, 1) / limits[c], g.state_bits))
                             for n, c in shared_ops), default=0.0)
         for n in cone:
             if (n.op not in ("memrd", "memwr", "input") and resource_class(n) is None and n.id not in mc_nodes
@@ -1265,7 +1367,7 @@ def _schedule_block(g, b: Block, it_roots, t: Transition, fam, limits, budget, m
                 ok = not (movable > 0 and start + d0 > budget)   # else no later phase is better: place it (a long op)
                 if cls and ok:
                     key = _slot_key(n)
-                    span = range(p, p + (1 if ram else L))
+                    span = range(p, p + (1 if ram else occupancy(g, cls, L)))
                     choice = None
                     if (ram or not dep_) and (ii is None or len(span) <= ii):
                         for i in range(units_of(cls)):
@@ -1475,7 +1577,7 @@ def _modulo_schedule(g, b: Block, cone, it_cone, it_roots, sels, commit, ends, p
     for n in it_nodes:
         cls = shared(n)
         if cls:
-            L = 1 if mem_class(n) else cost(n, cls)[2]
+            L = 1 if mem_class(n) else occupancy(g, cls, cost(n, cls)[2])
             use.setdefault(cls, {})[_slot_key(n)] = L
             longest = max(longest, L)
     ii = max([longest] + [-(-sum(v.values()) // units_of(c)) for c, v in use.items()])
@@ -1592,6 +1694,7 @@ class ScheduleEmitter(VerilogEmitter):
             for _, n in u.bindings:
                 self.unit_of[n.id] = u
         self.unit_out: dict[tuple[str, int], dict] = {}
+        self.fop_modules: dict[str, list[str]] = {}      # the pipelined module of each float unit class
         # a pipelined loop: one valid bit per stage (an iteration is in it), which gates its RAM writes
         self.valid: dict[int, list[str]] = {}
         self.wr_gate: dict[int, str] = {}
@@ -1612,6 +1715,8 @@ class ScheduleEmitter(VerilogEmitter):
              "`default_nettype none", ""]
         L += [f"// {line}" for line in g.describe()]
         L += self.emit_core()
+        for lines in self.fop_modules.values():
+            L += [""] + lines
         if g.lanes > 1:
             L.append("")
             L += self.emit_lanes()
@@ -1934,6 +2039,8 @@ class ScheduleEmitter(VerilogEmitter):
         takes the (state-multiplexed) operands; its state registers carry the work from cycle to
         cycle; its result is valid in the operation's last state. Every operation of the unit
         lasts u.mc["L"] consecutive FSM states (the scheduler reserves them)."""
+        if u.kind == "fop":
+            return self._fop_unit(u)
         geo, out = u.mc, []
         base = self.namer.fresh(f"{u.cls}{u.index}")
         firsts = [s for s, _ in u.bindings]
@@ -1945,6 +2052,34 @@ class ScheduleEmitter(VerilogEmitter):
             self._mc_div(u, out, base, first)
         else:
             self._mc_mul(u, out, base, first)
+        return out
+
+    def _fop_unit(self, u: Unit) -> list[str]:
+        """A shared float unit: an instance of the operation's pipelined soft-float module (siliconize.pipeline), its
+        operands multiplexed by the FSM state. It advances every cycle; the result of an operation that took its
+        operands in state s is valid in the cycle L - 1 after s (the scheduler reads it there)."""
+        from .pipeline import pipe_module
+
+        geo, out = u.mc, []
+        plan = geo["plan"]
+        em = plan._emitter
+        base = self.namer.fresh(f"{u.cls}{u.index}")
+        out.append(f"// shared float unit {u.cls[4:]} {u.index} ({geo['L']} cycles, {geo['what']}): operands taken in "
+                   + ", ".join(s for s, _ in u.bindings))
+        lines, module, enable = pipe_module(plan, f"{self.g.name}_{u.cls}_pipe")
+        self.fop_modules.setdefault(u.cls, lines)
+        conns = [".clk(clk)", f".{enable}(1'b1)"]
+        ns = [n for _, n in u.bindings]
+        for i, port in enumerate(em.in_names):
+            wire = self._operand_mux(out, f"{base}_a{i}", u.bindings, lambda n, i=i: n.args[i],
+                                     min(n.args[i].lo for n in ns), max(n.args[i].hi for n in ns))
+            conns.append(f".{port}({wire})")
+        t = plan.graph.outputs[0][2]
+        res = self.namer.fresh(base + "_r")
+        out.append(f"wire {decl(t)} {res};")
+        conns.append(f".{em.out_names[0]}({res})")
+        out.append(f"{module} {base} ({', '.join(conns)});")
+        self.unit_out[(u.cls, u.index)] = {"f": (res, t.signed)}
         return out
 
     def _reg(self, out, hint, width, signed):
@@ -2038,6 +2173,8 @@ class ScheduleEmitter(VerilogEmitter):
         o = self.unit_out[(u.cls, u.index)]
         if u.kind == "mul":
             src = o["p"]
+        elif u.kind == "fop":
+            src = self._wsop(*o["f"])
         else:
             name, signed = o["q"] if n.op == "floordiv" else o["r"]
             src = self._wsop(name, signed)

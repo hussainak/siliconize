@@ -254,6 +254,48 @@ def test_language_ir_and_lowered_hardware_match_python(name):
         assert graph.float_ir.interpret(*args) == got
 
 
+NPSQRT = ["f_npsqrt_scalar", "f_npsqrt_f16", "f_npsqrt_array"]
+
+
+@pytest.mark.parametrize("name", NPSQRT)
+def test_np_sqrt_ir_matches_python(name):
+    """np.sqrt of NumPy floats (scalar and array): NumPy's result, a negative input is the canonical NaN."""
+    graph, compiler = compile_file(PROGRAMS, name)
+    inputs, _ = generate_inputs(graph, 300, seed=5)
+    fn = getattr(compiler.module, name)
+    with np.errstate(all="ignore"):
+        wants = golden_outputs(fn, graph, inputs)
+    for args, want in zip(inputs, wants):
+        got = graph.interpret(*args)
+        assert (got if isinstance(got, tuple) else (got,)) == want, (name, args)
+        assert graph.float_ir.interpret(*args) == got
+
+
+def test_np_sqrt_negative_is_nan():
+    graph, _ = compile_file(PROGRAMS, "f_npsqrt_f16")
+    assert graph.interpret(0xBC00) == 0x7E00 and graph.interpret(0x8000) == 0x8000   # sqrt(-1) = NaN, sqrt(-0) = -0
+
+
+@pytest.mark.parametrize("name", NPSQRT)
+@needs_sim
+def test_np_sqrt_rtl_matches_python(tmp_path, name):
+    graph, compiler = compile_file(PROGRAMS, name)
+    inputs, _ = generate_inputs(graph, 500, seed=3)
+    write_design(tmp_path, graph, getattr(compiler.module, name), inputs)
+    check_rtl(tmp_path, name)
+
+
+@pytest.mark.parametrize("src, message", [
+    ("def f(a: UInt[8]) -> np.float32:\n    return np.sqrt(a)\n", "only supported for NumPy float"),
+    ("def f(a: Float32) -> Float32:\n    return np.sqrt(a)\n", "only supported for NumPy float"),
+])
+def test_np_sqrt_errors(tmp_path, src, message):
+    path = tmp_path / "p.py"
+    path.write_text("import numpy as np\nfrom siliconize import *\n" + src)
+    with pytest.raises(CompileError, match=message):
+        Compiler(path)._compile("f")
+
+
 @needs_sim
 @pytest.mark.parametrize("name", ["f_pow_half", "f_pow_half16", "f_math_sqrt", "f_math_sqrt_converted", "f_np_sqrt", "f_fn",
                                   "f_fn_div", "f_fn_promote", "f_fn_convert", "f_fn_sqrt", "f_fn_to_int"])

@@ -3,6 +3,41 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [0.6.0] - 2026-12-02
+
+Smaller and faster floating point. On a Spartan-6 board (Mojo V3), every result equals Python: a float16 neural network
+folded into loops in 1,680 LUTs (it needed 48,204 unrolled), a Float32 Newton square root in 2,678 LUTs (was 3,363) and a
+Float32 moving-average stream at 76 MHz.
+
+### Added
+
+* Stream designs with a loop-carried update longer than the clock (a float running sum, a moving average) meet the
+  board clock: the stream takes `k` cycles per element (initiation interval `k`, from the timing model and the clock;
+  the update and the yields are one pipelined datapath, `in_ready` is low while an element is inside), instead of a
+  timing warning. Float32 running sum 7 cycles per element at 50 MHz, Float32 exponential moving average 19. Streams whose
+  update fits the clock are byte-identical.
+* `np.sqrt` on `np.float16/32/64` scalars and `NDArray`s (correctly rounded, NaN for a negative input).
+* Folded float inference (M14.9): a model imported with `weight_format="float16" | "bfloat16" | "float32"` now follows
+  the same layout rule as int8 (`ml.layout.choose_layout`, from the device's LUTs and block RAM): a Dense or Conv layer that
+  would not fit unrolled becomes a hardware loop doing one float multiply-add per iteration with its weights as float bit
+  patterns in a ROM (`folded._fconv`), pooling becomes a loop too (`folded._fpool`), ReLU is fused into the layer's loop.
+  Same golden arithmetic (left-to-right accumulation, a rounding after every product and sum). The Iris 4-8-3 MLP in
+  float16 takes 2,231 LUTs on the Mojo V3 flow (was 48,204 unrolled) and the digits CNN 3,794 LUTs (was at least 0.67 M):
+  it fits the XC6SLX9 (5,720 LUTs). A model that does not fit even as loops is reported (`ModelDoesNotFit`), never moved
+  to another format. int8 output is unchanged (byte-identical generated modules).
+### Changed
+
+* Shared float units in loops (M14.8): in a `while`-loop design with a clock (the board's by default), the float
+  operations of one kind and format that do not fit one clock cycle run on one shared unit instead of one copy of the
+  soft-float logic each: the operation pipelined for the clock (a new operation every cycle), its operands multiplexed
+  by the FSM state, like a shared multiplier. A subtraction runs on the adder, `a > b` on the `<` unit; divisions stay on
+  the scheduler's iterative divider, and operations that fit one phase or occur once stay plain logic. No per-design
+  option. Float32 Newton square root (`examples/float_newton.py`): 4303 -> 3282 LUTs on Spartan-6 (Yosys, bare design), 6578
+  -> 5387 on iCE40, 3678 -> 2829 on ECP5, +3% cycles per call; the other float loops lose 38 to 67% of their LUTs for 9 to
+  33% more cycles (docs/FLOAT.md, "Floats in loops: shared units"). Combinational, pipelined, stream and integer designs
+  compile to the same Verilog as before; `scripts/float_loop_cost.py` measures a design through the board flow.
+* `multipliers=` / `dividers=` bound the integer units; a float multiplier on a float unit is not one of them.
+
 ## [0.5.0] - 2026-12-01
 
 Floating point everywhere: square root, the ML float8 format, arrays, loops, streams and opt-in float inference for

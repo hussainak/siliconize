@@ -17,7 +17,8 @@ from siliconize.verilog import emit_verilog
 from .helpers import HERE, check_rtl, needs_sim, sim_cache, write_design  # noqa: F401  (autouse fixture)
 
 PROGRAMS = HERE / "float_loop_programs.py"
-LOOPS = ["newton_sqrt", "newton_recip", "accumulate_until", "halvings", "products", "list_loop", "list_carry"]
+LOOPS = ["newton_sqrt", "newton_recip", "accumulate_until", "halvings", "products", "list_loop", "list_carry",
+         "compare_loop", "convert_loop", "sqrt_loop", "divide_loop"]
 STREAMS = ["float_running_sum", "scale_offset", "ema"]
 
 
@@ -70,19 +71,71 @@ def test_a_loop_body_is_cut_into_phases_that_fit_the_clock():
 
 
 @needs_sim
-def test_float_multiplications_share_units_like_integer_ones(tmp_path):
-    """`multipliers=1`: the six float multiplications of the loop body (24x24 and 11x11-bit mantissa products)
-    run on one multiplier unit; the dividers likewise.  A float adder is plain logic (no unit), as an integer adder."""
-    free, _ = compile_file(PROGRAMS, "products", dict(clock=50))
-    graph, compiler = compile_file(PROGRAMS, "products", dict(clock=50, multipliers=1))
+def test_float_multiplications_share_integer_multipliers_without_a_clock(tmp_path):
+    """`multipliers=1` and no clock (so no float units, see below): the multiplications of the loop body (24x24 and 11x11-bit
+    mantissa products of the lowered float multiplications) run on one multiplier unit."""
+    graph, compiler = compile_file(PROGRAMS, "products", dict(multipliers=1))
     muls = [u for u in graph.units if u.kind == "mul"]
     assert len(muls) == 1 and len(muls[0].bindings) == graph.unshared["mul"] >= 3
-    assert not [u for u in free.units if u.kind == "mul"]
+    assert not [u for u in graph.units if u.kind == "fop"]
     inputs, _ = generate_inputs(graph, 120, seed=2)
     for args, w in zip(inputs, golden_outputs(compiler.module.products, graph, inputs)):
         assert result(graph.run(*args)[0]) == w
     write_design(tmp_path, graph, compiler.module.products, inputs)
     check_rtl(tmp_path, "products")
+
+
+# -- shared float units (M14.8) -----------------------------------------------------------------------------------
+
+def float_units(graph):
+    return {u.cls: len(u.bindings) for u in getattr(graph, "units", []) if u.kind == "fop"}
+
+
+def test_float_operations_of_a_loop_share_one_pipelined_unit_per_operation_and_format():
+    """Every float operation of one kind and format in a loop body is bound to one unit, instead of one copy of the
+    soft-float logic each; the unit is the operation pipelined to the clock and takes an operation every cycle."""
+    graph, _ = compile_file(PROGRAMS, "products", dict(clock=50))
+    assert float_units(graph) == {"fop_add_Float16": 3, "fop_mul_Float16": 4}
+    assert all(u.mc["II"] == 1 and u.mc["L"] >= 2 for u in graph.units)
+    assert not any(n.op in ("mul", "floordiv") for n in graph.live_nodes())     # no copy of the logic is left
+    assert graph.float_ir is not None and graph.float_ops["fop.mul<Float16>"] == 4
+    assert "shared float unit add_Float16" in "\n".join(graph.describe())
+
+
+def test_a_subtraction_runs_on_the_adder_and_x_greater_y_on_the_less_than_unit():
+    graph, _ = compile_file(PROGRAMS, "newton_sqrt", dict(clock=50))
+    assert float_units(graph) == {"fop_add_Float32": 2}         # x + a / x and x - y
+    graph, _ = compile_file(PROGRAMS, "compare_loop", dict(clock=200))
+    assert float_units(graph) == {"fop_lt_Float32": 2}          # x > y and x < y (>= and != are one operation each)
+
+
+def test_conversions_and_roots_share_units_and_divisions_stay_on_the_integer_dividers():
+    graph, _ = compile_file(PROGRAMS, "convert_loop", dict(clock=50))
+    assert float_units(graph) == {"fop_add_Float32": 3, "fop_convert_Float16_Float32": 2,
+                                  "fop_convert_Float32_Float16": 2, "fop_to_int_Float32_SInt_17": 2}
+    assert float_units(compile_file(PROGRAMS, "sqrt_loop", dict(clock=50))[0]) == {"fop_sqrt_Float16": 2}
+    graph, _ = compile_file(PROGRAMS, "divide_loop", dict(clock=50))
+    assert not float_units(graph) and len([u for u in graph.units if u.kind == "div"]) == 2
+
+
+def test_a_single_operation_and_designs_without_loops_or_a_clock_are_not_shared():
+    assert float_units(compile_file(PROGRAMS, "newton_recip", dict(clock=50))[0]) == {"fop_add_Float32": 2, "fop_mul_Float32": 3}
+    graph, _ = compile_file(PROGRAMS, "halvings", dict(clock=50))      # one multiplication, one comparison
+    assert not float_units(graph)
+    graph, _ = compile_file(PROGRAMS, "products", dict(multipliers=2))     # no clock: one cycle per phase is not a unit
+    assert not float_units(graph) and "fop" not in {n.op for n in graph.live_nodes()}
+    graph, _ = compile_file(HERE.parent / "examples" / "float_axpy.py", None, dict(clock=50))   # no loop
+    assert not float_units(graph) and "fop" not in {n.op for n in graph.live_nodes()}
+
+
+def test_float_unit_results_equal_python_across_loop_pipelining_and_lanes():
+    """Units under modulo scheduling (II < iteration length) and under lanes: the reference model equals Python."""
+    for name in ("products", "newton_recip", "convert_loop"):
+        for options in (dict(clock=50), dict(clock=100), dict(clock=50, lanes=2)):
+            graph, compiler = compile_file(PROGRAMS, name, options)
+            inputs, _ = generate_inputs(graph, 40, seed=7)
+            for args, w in zip(inputs, golden_outputs(getattr(compiler.module, name), graph, inputs)):
+                assert result(graph.run(*args)[0]) == w, (name, options, args)
 
 
 def test_loop_carried_float_needs_a_typed_start(tmp_path):
@@ -139,13 +192,16 @@ def test_stream_ports_are_float_ports():
     assert [str(r.type) for r in g.state] == ["UInt[16]"]      # the bit pattern of the Float16 accumulator
 
 
-def test_stream_register_update_is_not_pipelined_so_a_float_feedback_is_warned_about():
-    """The register update of one element is one clock cycle (it is the loop-carried dependency): a float
-    accumulator at the board clock is reported by the timing check, not silently built."""
+def test_stream_float_feedback_takes_several_cycles_per_element_at_the_board_clock():
+    """The register update of one element (the loop-carried dependency) is longer than the 50 MHz period: the
+    stream takes k cycles per element (tests/test_stream_multicycle.py has the full checks)."""
     c = steps.compile_design(PROGRAMS, "float_running_sum", board="mojo_v3")
+    from siliconize.board_design import design_verilog
     from siliconize.stream import next_state_delay
 
     assert next_state_delay(c.graph, "spartan6") > 1000 / 50
+    design_verilog(c.graph, c.compiler, "p.py", None, "mojo_v3")
+    assert c.graph.update_plan is not None and c.graph.update_plan.latency > 1
 
 
 @needs_sim

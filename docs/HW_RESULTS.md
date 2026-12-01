@@ -11,10 +11,12 @@ and the board). Last full run: 2026-12-01.
 Link retries: how often the CRC-checked UART link had to re-send (0 = no link fault seen; `?` = the
 design uses the pins directly and has no framed link). Resources as ISE reports them.
 
-All 61 designs pass on link protocol 4 (CRC-16), including the model layers since 0.2.0: LSTM (`seq_lstm`), GELU
+All 63 designs pass on link protocol 4 (CRC-16), including the model layers since 0.2.0: LSTM (`seq_lstm`), GELU
 (`ml_nonlinear`), Softmax (`ml_softmax`), LayerNorm (`ml_layernorm`), int4 weights with a sigmoid table (`ml_int4_sigmoid`)
 and a tiny transformer (`tiny_transformer`: token embedding, attention, LayerNorm, GELU MLP and residuals, added
-2026-12-01 and run with `seq_lstm` against the same commit). `float_axpy` (Float32 `a * x + y`, IEEE-754 bit-exact, M14) was added and run on 2026-12-01. `float_newton` (Float32 Newton square root in a `while` loop, M14.6) likewise.
+2026-12-01 and run with `seq_lstm` against the same commit). `float_axpy` (Float32 `a * x + y`, IEEE-754 bit-exact, M14) was added and run on 2026-12-01. `float_newton` (Float32 Newton square root in a `while` loop, M14.6) likewise. `float_moving_average` (a Float32 stream whose update takes several cycles per element, M14.10) and `ml_float16`
+(float16 inference folded into loops, M14.9) were added and run on 2026-12-02. `float_newton` and `ml_float16` were rerun after M14.8
+(float units shared inside loops): 3,363 -> 2,678 and 2,168 -> 1,680 LUTs.
 
 | Design | Result | Timing met | Fmax (MHz) | LUTs | FFs | DSP/mult | BRAM | Build | Link retries | Board (vs Python) |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -24,7 +26,9 @@ and a tiny transformer (`tiny_transformer`: token embedding, attention, LayerNor
 | neuron_array | PASS | met | 111.3 | 478 | 302 | 0 | 2 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (1804 calls/s, 64 in flight, 0 link retries) |
 | gcd | PASS | met | 124.8 | 475 | 259 | 0 | 2 | built | 0 | PASS: 65536/65536 results from the FPGA matched Python (2131 calls/s, 64 in flight, 0 link retries) |
 | float_axpy | PASS | met | 63.4 | 1876 | 1100 | 4 | 2 | built | 0 | PASS: 1506/1506 results from the FPGA matched Python (1530 calls/s, 64 in flight, 0 link retries) |
-| float_newton | PASS | met | 56.0 | 3363 | 1683 | 4 | 2 | built | 0 | PASS: 1041/1041 results from the FPGA matched Python (1911 calls/s, 64 in flight, 0 link retries) |
+| float_newton | PASS | met | 58.1 | 2678 | 1494 | 4 | 2 | built | 0 | PASS: 1041/1041 results from the FPGA matched Python (1759 calls/s, 64 in flight, 0 link retries) |
+| float_moving_average | PASS | met | 75.9 | 2437 | 1433 | 0 | 2 | built | 0 | PASS: 6/6 streams from the FPGA matched Python (1002 elements in, 1002 out, 1206 elements/s, chunks of 64, 0 link retries) |
+| ml_float16 | PASS | met | 75.2 | 1680 | 1114 | 1 | 2 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (1667 calls/s, 64 in flight, 0 link retries) |
 | rom_big | PASS | met | 134.5 | 434 | 242 | 0 | 2 | built | 0 | PASS: 64/64 results from the FPGA matched Python (638 calls/s, 64 in flight, 0 link retries) |
 | sort4 | PASS | met | 123.1 | 451 | 258 | 0 | 2 | built | 0 | PASS: 65536/65536 results from the FPGA matched Python (1907 calls/s, 64 in flight, 0 link retries) |
 | wraps | PASS | met | 110.9 | 422 | 239 | 0 | 2 | built | 0 | PASS: 65536/65536 results from the FPGA matched Python (2099 calls/s, 64 in flight, 0 link retries) |

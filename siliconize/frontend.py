@@ -228,7 +228,7 @@ class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
         overridden by `options`, e.g. from the command line) are applied by siliconize.scheduling."""
         self._options = options
         self.notes = []
-        graph = fl.lower_graph(self._compile(top))   # float operations become integer logic (siliconize.softfloat)
+        graph = self._compile(top)   # (schedule.apply lowers the float operations to integer logic, siliconize.softfloat)
         from . import scheduling as schedule
 
         try:

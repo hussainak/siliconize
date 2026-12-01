@@ -425,8 +425,16 @@ def _minimise_registers(sigs, stage, consumers, outs, n_stages, budget, input_de
             break
 
 
-def _emit(plan: Plan) -> str:
+def pipe_module(plan: Plan, module: str | None = None) -> tuple[list[str], str, str]:
+    """The pipelined datapath of `plan` as a module (`module`, default ``<graph name>_pipe``): (lines, module name,
+    name of its enable port).  Ports: ``clk``, the enable (every register advances while it is 1), the graph's inputs
+    and its outputs, which are valid ``plan.latency - 1`` clock edges after the inputs (the last stage's logic is
+    combinational behind the registers).  The scheduler instantiates it as a shared float unit."""
     g, em, stage = plan.graph, plan._emitter, plan._stage
+    module = module or f"{g.name}_pipe"
+    cache = plan.__dict__.setdefault("_pipe", {})      # (the emitter's namer moves on with every call)
+    if module in cache:
+        return cache[module]
     sigs, consumers, outs = plan._sigs, plan._consumers, plan._outs
     L = plan.latency
     namer = em.namer
@@ -459,7 +467,7 @@ def _emit(plan: Plan) -> str:
         "/* verilator lint_off UNUSEDSIGNAL */",
         "/* verilator lint_off WIDTHEXPAND */",
         "/* verilator lint_off WIDTHTRUNC */",
-        f"module {g.name}_pipe (",
+        f"module {module} (",
         *em._port_list(ports),
         ");",
     ]
@@ -485,7 +493,14 @@ def _emit(plan: Plan) -> str:
         lines.append("    " + subst(f"assign {name} = {em.sop(node)};", L - 1, "") + em.note(name, node))
     lines += ["endmodule", "/* verilator lint_on WIDTHTRUNC */", "/* verilator lint_on WIDTHEXPAND */",
               "/* verilator lint_on UNUSEDSIGNAL */"]
+    cache[module] = lines, module, ce
+    return cache[module]
 
+
+def _emit(plan: Plan) -> str:
+    g, em = plan.graph, plan._emitter
+    L = plan.latency
+    lines, module, ce = pipe_module(plan, f"{g.name}_pipe")
     top = ["    input  wire clk", "    input  wire rst", "    input  wire in_valid", "    output wire in_ready"]
     top += [f"    input  wire {decl(n.attrs['type'])} {name}" for n, name in zip(g.inputs, em.in_names)]
     top += ["    output reg  out_valid", "    input  wire out_ready"]
@@ -502,7 +517,7 @@ def _emit(plan: Plan) -> str:
     conns = [".clk(clk)", f".{ce}({ce})"] + [f".{name}({name})" for name in em.in_names]
     conns += [f".{name}({name}_next)" for name in em.out_names]
     t.append(f"    wire {ce} = !out_valid || out_ready;  // global enable: stall while a result waits")
-    t.append(f"    {g.name}_pipe u_pipe ({', '.join(conns)});")
+    t.append(f"    {module} u_pipe ({', '.join(conns)});")
     t.append("")
     t.append(f"    assign in_ready = {ce};  // an input every cycle unless stalled")
     t.append("")

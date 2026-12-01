@@ -335,8 +335,12 @@ variables carried from one element to the next (`taps`) become registers:
   above becomes five Q1.15 registers).
 * **Throughput** is one element per clock cycle while an element yields at most one value and the
   consumer is ready. The yield values are a separate combinational datapath that `--clock`
-  pipelines like any other design; the register update (the loop-carried dependency) must fit one
-  cycle, and the compiler warns when its estimate does not.
+  pipelines like any other design. The register update (the loop-carried dependency) cannot overlap
+  itself: when its estimated delay exceeds the clock period (a float running sum, a moving average),
+  the stream takes `k` cycles per element instead (an initiation interval `k`, derived from the
+  timing model and the clock: the pipeliner cuts the update, computed together with the yields, into
+  stages for the clock) and `in_ready` goes low while an element is inside; there is no option. An
+  update that fits one cycle is unchanged (II = 1).
 * **Not supported** (compile errors): `yield` before the loop, `break`/`return` inside it, other
   parameters next to the stream, hardware loops (data-dependent `while`) inside the stream loop.
 
@@ -532,6 +536,10 @@ floats are described under "Arrays of floats" below.
   `Float` of the same format or convert it, `Float32(math.sqrt(x))`), it is refused for formats that Python's double
   precision would round twice (use `x ** 0.5`), and, as in Python, `math.sqrt` of a negative number raises `ValueError` in the
   Python function: guard it (`math.sqrt(x) if x >= 0.0 else ...`). The hardware returns NaN there. Cost: [FLOAT.md](FLOAT.md#square-root).
+  `np.sqrt(x)` works on `np.float16/32/64` scalars and on `NDArray` of them (elementwise, the dtype is kept): NumPy's
+  square root is correctly rounded too, and a negative input is NaN (NumPy warns, the hardware returns the canonical
+  NaN, which is what the golden model compares). `np.sqrt` of integers (NumPy computes it in float64) is refused:
+  convert first, `np.sqrt(x.astype(np.float32))`.
 * `SInt[N](x)` / `UInt[N](x)` convert to an integer: truncate towards zero, NaN becomes 0, out of range and
   infinities saturate at the type's range (unlike the wrapping cast of an integer). `int(x)` is the same with
   `SInt[32]`, like the `int` annotation (not available for `np.float*`, whose Python `int()` raises on NaN).
@@ -593,11 +601,14 @@ sizeable circuit: see [FLOAT.md](FLOAT.md) for the cost of each operation.
   conditions work (`while x < limit:`, `while n < 20 and abs(x - y) > 0.001:`), and so do float values mixed with
   integer counters and results. The float operations are lowered to integer logic inside the loop body, and the
   scheduler cuts the body into phases that fit the clock (the board's clock by default): one iteration of a Newton
-  step `(x + a / x) * 0.5` in Float32 is 35 cycles at 50 MHz. The units are shared by the scheduler's existing rule,
-  there is no float-specific one: the big circuits of a float operation are its integer multiplier (mantissa product)
-  and divider (mantissa quotient), which are the shared `mul` and `div` units (`multipliers=` / `dividers=`, or the
-  device's DSP blocks by default; one unit serves every float multiplication of the loop). A float adder, comparator or
-  converter is plain logic, as an integer adder is: it exists once per use in the source and its result is held in
+  step `(x + a / x) * 0.5` in Float32 is 36 cycles at 50 MHz. Float operations of the same kind and format that do not fit
+  one clock cycle (every add, multiply, conversion, root of Float32, say) run on **one shared unit** each: the
+  soft-float circuit pipelined for the clock, its operands multiplexed by the FSM state, a new operation every cycle
+  (a subtraction runs on the adder, `a > b` on the `<` unit; [FLOAT.md, "Floats in loops: shared units"](FLOAT.md#floats-in-loops-shared-units)
+  has the rule and the savings). A division stays lowered: its mantissa quotient is the scheduler's shared iterative
+  `div` unit (`dividers=`), and its integer multiplier the shared `mul` unit (`multipliers=`, or the device's DSP blocks)
+  where float multiplications are not on a unit. An operation that fits one phase (a comparison, a negation) or occurs
+  once in the loop is plain logic, as an integer adder is, and its result is held in
   phase registers between phases. The proven latency bound of such a loop is the size of its state space (2^32 per
   Float32 register), so it is astronomically large and only the testbench watchdog uses it; the real latency is
   data dependent (`latency 36..736 cycles` in the report). A float loop that does not terminate in Python does not
@@ -605,11 +616,15 @@ sizeable circuit: see [FLOAT.md](FLOAT.md) for the cost of each operation.
 * *`Stream[Float32]` designs.* The element types and the yields are floats, the golden stream is the Python generator on
   float values, and the test streams use valid float patterns (corner values and random ones). Float operations on the
   yielded values are in the yield datapath, which `--clock` pipelines like any combinational design (a Float32
-  scale-and-offset is 13 pipeline stages at 50 MHz), with back-pressure. A float *loop-carried* register (`acc = acc +
-  x`, an exponential moving average) is the register update of one element, which is one clock cycle and cannot be
-  pipelined: the design is correct in simulation, but the compile report warns that the update takes longer than the
-  clock period (about 80 ns for a Float16 addition, 225 ns for the moving average), so such a design needs a lower
-  clock. Use a `while`-loop design (above) when a multi-cycle float recurrence has to run at the board's clock.
+  scale-and-offset is 13 pipeline stages at 50 MHz), with back-pressure, one element per cycle. A float *loop-carried*
+  register (`acc = acc + x`, an exponential moving average) is a recurrence: its update (about 80 ns for a Float16
+  addition, 225 ns for the moving average) does not fit the 20 ns period of a 50 MHz board and cannot overlap itself, so
+  the stream takes `k` cycles per element, `k` being the number of pipeline stages the timing model needs for the clock
+  (a Float32 running sum is 7 cycles per element at 50 MHz, an exponential moving average in Float32 is 19), with
+  back-pressure through the valid / ready handshake. The yields and the update share the same operations. No timing
+  warning, nothing to set. Work that does not depend on a register (`x * scale + offset`) is the yield datapath of a
+  stream without such a register and runs at one element per cycle; inside a recurrent stream it is part of the
+  same `k` cycles.
 * *Cycle-level designs.* A cycle-level design is one clock cycle per `yield`, and the pins are integers (`In[UInt[8]]`);
   floats can be used inside it as arithmetic on values (`acc = acc + Float32(sample.value)`, `UInt[16](acc)`), correct in
   simulation against the Python model. A float operation takes far longer than a 50 MHz cycle, so the compile report

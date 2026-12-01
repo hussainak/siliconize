@@ -2,7 +2,7 @@
 # Copyright 2026 Hussain Khan and contributors
 """Floating point in while loops, stream designs and cycle-level designs (M14.6): test programs."""
 
-from siliconize import Array, Float16, Float32, In, Out, Stream, UInt
+from siliconize import Array, Float16, Float32, In, Out, SInt, Stream, UInt
 
 
 def newton_sqrt(a: Float32) -> Float32:
@@ -77,6 +77,54 @@ def list_carry(xs: Array[Float16, 3], n: UInt[3]) -> Float16:
         ys[k] = xs[k] * 2.0
         k += 1
     return ys[0] + ys[1] + ys[2]
+
+
+def compare_loop(x: Float32, y: Float32) -> UInt[8]:
+    """Comparisons of every kind and a subtraction in one loop body (> >= < != run on the < <= == units)."""
+    c = UInt[8](0)
+    i = 0
+    while i < 5 and c < 100:
+        if x > y:
+            c = UInt[8](c + 1)
+        if x >= y:
+            c = UInt[8](c + 2)
+        if x < y:
+            c = UInt[8](c + 4)
+        if x != y:
+            c = UInt[8](c + 8)
+        x = x * 0.5 - y
+        i += 1
+    return UInt[8](c)
+
+
+def convert_loop(x: Float32, k: SInt[16], n: UInt[3]) -> SInt[17]:
+    """Conversions between formats and to integers in one loop body."""
+    a = Float32(k)
+    s = Float32(0.0)
+    i = 0
+    while i < n:
+        s = s + Float32(Float16(x)) - Float32(Float16(a))
+        a = a + 1.0
+        i += 1
+    return SInt[17](SInt[17](s) + SInt[17](a))
+
+
+def sqrt_loop(x: Float16, n: UInt[3]) -> Float16:
+    """Two square roots per iteration (one unit, a deep pipeline)."""
+    i = 0
+    while i < n:
+        x = x ** 0.5 + (x * 0.5) ** 0.5
+        i += 1
+    return x
+
+
+def divide_loop(x: Float16, y: Float16, n: UInt[3]) -> Float16:
+    """Two divisions per iteration: they stay on the shared iterative integer dividers, not on a float unit."""
+    i = 0
+    while i < n:
+        x = x / y + y / x
+        i += 1
+    return x
 
 
 def float_running_sum(xs: Stream[Float16]) -> Stream[Float16]:

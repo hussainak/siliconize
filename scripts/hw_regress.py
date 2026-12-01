@@ -78,6 +78,11 @@ def ml_source(name: str) -> Path:
     elif name == "layernorm":
         layers = [dense(4, 4), ml.LayerNorm(0.5 + rng.rand(4), 0.2 * rng.randn(4), 1e-5), ml.ReLU(), dense(3, 4)]
         qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+    elif name == "float16":
+        from siliconize.ml import layout
+        layers = [dense(8, 4), ml.ReLU(), dense(3, 8)]
+        fm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_format="float16")
+        return fm.write(BUILD / "ml_src" / "ml_float16.py", "ml_float16", device=layout.board_device(BOARD))
     else:
         layers = [dense(16, 4), ml.Activation("sigmoid"), dense(3, 16)]
         qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_bits=4), {}
@@ -108,6 +113,8 @@ DESIGNS = {
     "gcd": ("examples/gcd.py", None, []),
     "float_axpy": ("examples/float_axpy.py", None, []),         # Float32 a * x + y (IEEE, M14)
     "float_newton": ("examples/float_newton.py", None, []),     # Float32 Newton sqrt in a while loop (M14.6)
+    "float_moving_average": ("examples/float_moving_average.py", None, []),  # Float32 stream, multi-cycle update (M14.10)
+    "ml_float16": (lambda: ml_source("float16"), "ml_float16", []),  # float16 inference, folded (M14.9)
     "rom_big": ("tests/programs.py", "rom_big", []),
     "sort4": ("tests/programs.py", "sort4", []),
     "wraps": ("tests/programs.py", "wraps", []),                      # 1-byte results (USB ZLP case)

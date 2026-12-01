@@ -29,6 +29,10 @@ the form the compiler handles well: no multiplier, no DSP block, and the pipelin
 has at least `m + 2` bits; the remainder being non-zero is the sticky bit, and the shared rounding routine of the other
 operations rounds and packs it (so subnormal results and the tie cases are the same code as in `add` and `mul`).
 
+`np.sqrt` of NumPy floats (`np.float16/32/64` scalars and `NDArray`s) is the same operation: NumPy's square root is correctly
+rounded (float16 is computed in float32 and rounded, which is innocuous for a root), `np.sqrt(-1.0)` is NaN with a warning,
+and the hardware gives the canonical NaN (tests/test_float8_sqrt.py: Python = IR = Verilator RTL, scalar and array).
+
 Cost (`scripts/float_cost.py --ops sqrt`, whole combinational function, no pipelining, Yosys counts):
 
 | op | Spartan-6 (xc6s) | iCE40 | ECP5 (no DSP) | path, Spartan-6 model |
@@ -101,3 +105,75 @@ schedule (`@share(dividers=...)`).
 
 (Spartan-6 LUT counts are the sum of the LUT1..LUT6 cells.) The float64 operations compile (add, mul and div are in the
 test matrix at RTL level) but were not synthesized for this table.
+
+## Floats in loops: shared units
+
+In a `while`-loop design (an FSM with hardware loops) every float operation used to become its own copy of the soft-float
+logic, cut into phases for the clock: a Float32 adder is about 670 LUTs (table above), so a loop body with a few of them
+was mostly adders. Since M14.8 the float operations of one kind and format in such a design run on **one shared unit**,
+the way multipliers do ([REFERENCE.md, scheduling](REFERENCE.md#floating-point)).
+
+**Design.** `siliconize.floats.lower_graph` keeps the operations of the shared classes as opaque `fop` nodes;
+`siliconize.scheduling` treats each class as a multi-cycle shared unit (the scheduler's existing `mc` machinery for
+multipliers and dividers):
+
+* The unit is the class's soft-float function, compiled as for the combinational designs, **pipelined for the clock with
+  the datapath pipeliner** (`siliconize.pipeline`: the same stage cuts, the same timing model; the operand multiplexer
+  is charged to the first stage). It is emitted as a module `<design>_fop_<op>_<format>_pipe` and instantiated once in
+  the FSM core. Its operands are multiplexed by the FSM state exactly like a shared multiplier's; its registers advance
+  every cycle.
+* An operation takes its operands in some phase `p` and its result is read in phase `p + L - 1` (`L` = the unit's
+  stages, 5 to 9 for the Float16/Float32 operations at 50 MHz). The unit is **pipelined**: it accepts an operation
+  every cycle (initiation interval 1), so independent operations queue behind each other by one cycle, not by `L`. The
+  scheduler reserves only the cycle in which the operands are taken, also under modulo scheduling (pipelined loops).
+* **Which operations.** Classes with two or more operations in the design, no run-time integer division in their
+  function, and `L >= 2` at the clock. A subtraction is an addition of the operand with its sign flipped (what
+  `softfloat.sub` is), so it runs on the adder; `a > b`, `a >= b`, `a != b` run on the `<`, `<=`, `==` units (with the
+  operands swapped / the result inverted: a NaN gives false for all but `!=`, which is the inverse of `==`). Conversions
+  (per source and destination format), `to_int` (per integer type), `sqrt`, `mul`, `add` and so on are classes of their
+  own. An operation that fits one clock cycle (a Float32 compare, `neg`, `abs`) is plain logic as before, and the sharing
+  would cost more multiplexers than it saves.
+* **Division stays lowered.** A pipelined float divider is the array divider, 2,400 LUTs for a Float32; lowered, the
+  divisions of the loop run on the scheduler's shared iterative `div` unit (3 quotient bits per cycle, a few LUTs), and
+  only the small rest of the function is repeated. The multiplier of a lowered multiplication is the shared integer `mul`
+  unit; with two or more float multiplications on a clock the whole multiplication (normalisation, rounding) is a
+  float unit instead, and `multipliers=` does not apply to it (one unit per class and format).
+* **How many units.** One per class. The pipelined unit already takes an operation per cycle, so a second one would only
+  save the one-cycle queueing of independent operations, and the area is the point of sharing; the clock decides the depth
+  of the unit (a faster clock gives more stages and more cycles per iteration, as before). Not shared: designs without
+  loops (combinational and pipelined designs keep one pipeline per operation, and their Verilog is unchanged), designs
+  without a clock (one-cycle phases), stream and cycle-level designs.
+* **Exactness.** The unit computes the same function as the lowered copy (it is the same compiled function). The
+  reference model evaluates a unit's operation at its result phase from the operands of its first phase, like the other
+  multi-cycle units, and every design is checked Python = float-level IR = scheduled model = Verilator RTL
+  (`tests/test_float_loops.py`).
+
+**Measured** (`scripts/float_loop_cost.py`: the board flow with the board's defaults - the board's clock (50 MHz for
+all three) and device - then Yosys cell counts of the bare design (`synth_xilinx -family xc6s`, `synth_ice40`, `synth_ecp5`;
+LUT6/LUT4 plus inverters), and the average cycles of one call over 20 generated inputs from the cycle-accurate model):
+
+| design (clock 50 MHz) | shared units | xc6s LUT / DSP before -> after | ice40 LUT4 before -> after | ecp5 LUT4 before -> after | cycles / call before -> after (xc6s) |
+|---|---|---|---|---|---|
+| `examples/float_newton.py` (Float32 Newton sqrt) | add (add + sub) | 4303 / 4 -> 3282 / 4 (-24%) | 6578 -> 5387 (-18%) | 3678 -> 2829 (-23%) | 328.6 -> 338.0 (+3%) |
+| `newton_recip` (Float32, `x * (2 - d * x)`) | add (2), mul (3) | 5068 / 2 -> 2269 / 4 (-55%) | 7715 -> 4129 (-46%) | 4635 -> 2104 (-55%) | 840.3 -> 919.0 (+9%) |
+| `accumulate_until` (Float32 accumulator) | add (2) | 2170 / 0 -> 1343 / 0 (-38%) | 2674 -> 1550 (-42%) | 2053 -> 1121 (-45%) | 231.3 -> 308.1 (+33%) |
+| `products` (Float16, 3 add, 4 mul per iteration) | add (3), mul (4) | 3187 / 3 -> 1041 / 1 (-67%) | 4363 -> 1534 (-65%) | 2685 -> 932 (-65%) | 75.0 -> 96.0 (+28%) |
+
+(`tests/float_loop_programs.py` has the last three.) Newton has one operation of every other class, so only the adder
+and the subtractor share. The cycles go up by the queueing of independent operations at the unit and by the extra phase
+register in front of a dependent operation (a unit's result is read at the end of its last stage, so an operation that
+uses it starts in the next phase); the area drops by 24 to 67%. The numbers are the Yosys counts of
+the bare design with the generic per-family synthesis (no wrapper; the board flow maps iCE40 multipliers to SB_MAC16 blocks, so its
+LUT4 counts are lower: 3,673 for the Newton design). For the Spartan-6 board (Mojo V3) the compile report's estimate
+for the whole board design (`fit`, wrapper included) of the Newton square root goes from 4,631 to 3,788 of 5,720 LUTs (66%).
+The shared-unit Newton design passes the full board flow on the Mojo V3, iCEBreaker and ULX3S: lint, RTL simulation,
+board (UART) simulation and the Yosys netlist simulation of the family's cell models against the Python vectors (ISE and the real board were
+not run).
+
+**Not changed:** combinational (non-loop) float designs, integer designs and loop designs without float operations
+compile to byte-identical Verilog (compared before and after on float_axpy, the Newton and `products` loops without a clock,
+gcd, fir, horner, mlp_shared, digit_sum, gcd_lanes, a float dot product and two stream designs).
+
+**Limits.** The DSP blocks inside a float multiplier unit are not counted in the device's multiplier budget (`fit`); with
+one unit per class and format a device has to be tiny, or the design to use many formats, for this to matter. A float
+loop with the clock unset has no units. A second unit per class when the device has the room is not built.

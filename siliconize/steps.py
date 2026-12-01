@@ -166,6 +166,7 @@ class StreamDesign:
     update_ns: float | None          # estimated register update (one cycle per element), None: no state
     update_warning: str | None
     clock_mhz: float | None
+    update_plan: object = None       # a multi-cycle design: the pipelined datapath (pipeline.Plan); II = its latency
 
 
 def generate_stream(c: Compiled, out: Path, vectors: int, seed: int, clock_mhz: float | None) -> StreamDesign:
@@ -195,13 +196,15 @@ def generate_stream(c: Compiled, out: Path, vectors: int, seed: int, clock_mhz: 
     if graph.state:
         fam_o = timing.family(fam)
         update_ns = nd + fam_o.reg_overhead + fam_o.input_delay
-        if period and update_ns > period:
+        if graph.update_plan is not None:        # a recurrence longer than the clock: k cycles per element
+            update_ns = None
+        elif period and update_ns > period:
             update_warning = (f"timing: the register update of {top} takes ~{update_ns:.1f} ns, more than the "
                               f"{period:.2f} ns period; it cannot be pipelined (it is the loop-carried dependency); "
                               "simplify it or lower the clock")
             graph.warnings.append(update_warning)
     return StreamDesign(design, tb, fin, fout, plan, verilog, streams, examples, expected, ni, no, yield_period,
-                        update_ns, update_warning, clock_mhz)
+                        update_ns, update_warning, clock_mhz, graph.update_plan)
 
 
 def board_stream_inputs(c: Compiled, sd: StreamDesign, seed: int):

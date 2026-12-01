@@ -191,6 +191,99 @@ def _matmul_rom(a, b, batch, m, k, n, mult, shift, acc_bits):
     return out
 
 
+def _fconv(x, weights, biases, zero, relu, cin, h, w, kh, kw, sh, sw, ph, pw, cout):
+    """Float Conv2D (a Dense layer is the 1x1 case on (n, 1, 1)) of a (cin, h, w) map into (cout, oh, ow), the weights a
+    flat ROM of floats in block RAM, one multiply-add per iteration (cout * oh * ow * cin * kh * kw iterations).
+
+    The golden order of `floatmodel`: acc = bias, then for the taps in the order (input channel, kernel row, kernel
+    column) acc = acc + w * x, the product and the sum each rounded to the format; a tap in the zero padding is not
+    added (its iteration runs but changes nothing). The odometer of counters (dx, dy, ci, then the output column c, row r
+    and channel ch) walks the taps of one output and then the next output; `wa` is the ROM address, which goes back to
+    the filter's first weight at the next output of the same channel. `zero` is a typed 0.0 (the format), `relu` fuses
+    ReLU (x if x > 0 else 0). The clamps never act: they bound the counters for the range analysis (see `_dense_rom`); the loop bound is written
+    in the parameters only, as a hardware loop requires.
+    """
+    oh = (h + 2 * ph - kh) // sh + 1
+    ow = (w + 2 * pw - kw) // sw + 1
+    taps = cin * kh * kw
+    n = cout * oh * ow
+    out = [zero] * n
+    acc = biases[0]
+    dx = 0
+    dy = 0
+    ci = 0
+    c = 0
+    r = 0
+    ch = 0
+    o = 0
+    wa = 0
+    for t in range(max(cout * ((h + 2 * ph - kh) // sh + 1) * ((w + 2 * pw - kw) // sw + 1) * cin * kh * kw + 1, 1025)):
+        if t == n * taps:                   # the exit check comes first: the loop leaves with every result stored
+            break
+        y = r * sh + dy - ph
+        z = c * sw + dx - pw
+        if y >= 0 and y < h and z >= 0 and z < w:
+            acc = acc + weights[max(min(wa, cout * taps - 1), 0)] * x[max(min((ci * h + y) * w + z, cin * h * w - 1), 0)]
+        ldx = dx >= kw - 1
+        ldy = ldx and dy >= kh - 1
+        last = ldy and ci >= cin - 1
+        lc = last and c >= ow - 1
+        lch = lc and r >= oh - 1
+        if last:
+            out[max(min(o, n - 1), 0)] = zero if relu and not acc > 0.0 else acc
+            o = max(min(o + 1, n - 1), 0)
+        dx = 0 if ldx else max(min(dx + 1, kw - 1), 0)
+        dy = (0 if ldy else max(min(dy + 1, kh - 1), 0)) if ldx else dy
+        ci = (0 if last else max(min(ci + 1, cin - 1), 0)) if ldy else ci
+        c = (0 if lc else max(min(c + 1, ow - 1), 0)) if last else c
+        r = (0 if lch else max(min(r + 1, oh - 1), 0)) if lc else r
+        ch = max(min(ch + 1, cout - 1), 0) if lch else ch
+        wa = max(min(wa - (taps - 1) if last and not lch else wa + 1, cout * taps - 1), 0)
+        if last:
+            acc = biases[ch]
+    return out
+
+
+def _fpool(x, zero, c, h, w, kh, kw, sh, sw, is_max, inv):
+    """Float max or average pooling of a (c, h, w) map, one window element per iteration: the first of equal values for
+    the maximum; the average is the window sum (left to right, each addition rounded) times `inv` (1 / (kh * kw)
+    rounded to the format). `zero` is a typed 0.0 (the format)."""
+    oh = (h - kh) // sh + 1
+    ow = (w - kw) // sw + 1
+    n = c * oh * ow
+    out = [zero] * n
+    best = x[0]
+    dx = 0
+    dy = 0
+    q = 0
+    r = 0
+    p = 0
+    o = 0
+    for t in range(max(c * ((h - kh) // sh + 1) * ((w - kw) // sw + 1) * kh * kw + 1, 1025)):
+        if t == n * kh * kw:
+            break
+        v = x[max(min((p * h + r * sh + dy) * w + q * sw + dx, c * h * w - 1), 0)]
+        if dx == 0 and dy == 0:
+            best = v
+        elif is_max:
+            best = v if v > best else best
+        else:
+            best = best + v
+        ldx = dx >= kw - 1
+        last = ldx and dy >= kh - 1
+        lq = last and q >= ow - 1
+        lr = lq and r >= oh - 1
+        if last:
+            out[max(min(o, n - 1), 0)] = best if is_max else best * inv
+            o = max(min(o + 1, n - 1), 0)
+        dx = 0 if ldx else max(min(dx + 1, kw - 1), 0)
+        dy = (0 if last else max(min(dy + 1, kh - 1), 0)) if ldx else dy
+        q = (0 if lq else max(min(q + 1, ow - 1), 0)) if last else q
+        r = (0 if lr else max(min(r + 1, oh - 1), 0)) if lq else r
+        p = max(min(p + 1, c - 1), 0) if lr else p
+    return out
+
+
 def _lut_loop(xs, table, n):
     """`codegen._LUT` as a hardware loop, one element per iteration: the tensor is read and written through RAM, so the
     table is one ROM, not one copy per element. (The exit check comes first, so the loop leaves with every element

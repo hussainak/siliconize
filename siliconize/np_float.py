@@ -143,6 +143,21 @@ class NumpyFloatLowering:
             return FloatNode(self.fl_to(base.node, t, where), t)
         return self.npf_array(base.shape, t, [self.fl_to(x, t, where) for x in self.np_elements(base)])
 
+    def npf_call_sqrt(self, e: ast.Call, env: dict, self_value):
+        """``np.sqrt(x)`` of a NumPy float scalar or array: correctly rounded in NumPy too (a negative x is NaN, with a
+        warning, where the hardware gives the canonical NaN).  The result keeps the dtype."""
+        x = self.lower_expr(e.args[0], env) if self_value is None else self_value
+        if len(e.args) != (1 if self_value is None else 0) or e.keywords:
+            raise self.error("np.sqrt takes exactly one value", e)
+        if is_float_array(x):
+            t = fl.np_float_type(x.dtype)
+            return self.npf_array(x.shape, t, [self.fop("sqrt", t, n) for n in x.items])
+        if isinstance(x, FloatNode) and x.ftype.np:
+            self.fl_unambiguous(x, e)
+            return FloatNode(self.fop("sqrt", x.ftype, x.node), x.ftype)
+        raise self.error("np.sqrt is only supported for NumPy float values (np.float16/32/64 scalars and arrays); "
+                         "NumPy computes it in float64 for integers: convert first, e.g. np.float32(x)", e)
+
     # -- refusals ---------------------------------------------------------------------------
     @staticmethod
     def npf_refusal(name: str) -> str:

@@ -749,7 +749,7 @@ and a model that does not fit is reported, not moved to a narrower format.
 fm = ml.from_torch(model, calib_x, normalize=(mean, std), weight_format="float16")   # a FloatModel
 fm.write("iris_fp16.py", "iris")        # inputs x_0..x_3: Float16 ports, outputs: 3 Float16 logits and the class
 fm.forward(x), fm.predict(x)            # the NumPy reference (bit-exact to the module)
-fm.fit_estimate(layout.board_device("<board>"))   # lower bound of the LUTs and DSP blocks; write(device=...) refuses above it
+fm.fit_estimate(layout.board_device("<board>"))   # the layout's LUT / DSP / RAM estimate; write(device=...) refuses a model that does not fit
 ```
 
 **Layers.** Dense, Conv (any stride and padding), MaxPool, AvgPool, ReLU, Flatten/Reshape, Add (two activations or a
@@ -767,16 +767,28 @@ bfloat16 that is 8 significant bits) and returns one port per logit plus the cla
 this in NumPy (float64 arithmetic, rounded to the format after every operation: exact for these formats) and the tests
 check it equals the generated module for every format and layer.
 
-**Weights.** They are constants in the generated Python (shortest decimal literals that round to the format value), 16 bits
-each for float16 / bfloat16. Arrays of floats exist as lists in unrolled code only (docs/REFERENCE.md "Floating point"), so
-the weights cannot be a block-RAM ROM like the int8 ones, and there is no folded hardware loop for convolutions yet: the
-layers are unrolled, with one float multiplier and adder per weight use. `FloatModel.weight_ram_bits(device)` gives the
-block RAM the weights would take as ROMs (whole blocks per layer, 16 bits per weight) for when float arrays arrive.
+**Layout: loops, like int8 (M14.9).** The layers are placed by the same rule as the int8 ones, `layout.choose_layout`, from the
+target device's LUTs and block RAM (`--board` gives the device, `layout.board_device`; without one the largest known device is
+assumed, where a small model stays unrolled): a layer stays unrolled (one float multiplier and adder per weight use) while the
+model fits; otherwise the layers that save the most LUTs become hardware loops until it does, as far as the block RAM lasts.
+A Dense or Conv layer as a loop (`folded._fconv`, one loop for both: a Dense layer is the 1x1 case) does one float
+multiply-add per iteration, `cout * oh * ow * cin * kh * kw` iterations; its weights are a flat ROM of float bit patterns
+(`L0_WEIGHTS = [Float16(v) for v in [...]]`, whole RAM blocks of 16 bits per weight) read at a counter, the activations a
+list read at a computed address (a RAM from 512 bits, as in the int8 loops), and a ReLU after the layer is fused into the
+loop. Max and average pooling are loops too (`folded._fpool`, one window element per iteration). Taps in the zero padding
+are skipped (their iterations change nothing). The multiplier is the scheduler's shared unit and the adder is one logic
+adder per loop (M14.8 shares adders across loops). The accumulation order is the same as unrolled, left to right with a
+rounding after the product and after the sum, so the module, `FloatModel.forward` and the RTL stay bit-identical
+(`tests/test_ml_float.py`, folded Iris in float16 and bfloat16 and a stride / padding / two-pool CNN in float16, Python =
+Verilator RTL). The `weight_format` is never changed to make a model fit: a model that does not fit even as loops (weights
+beyond the block RAM, or the LUTs of the loops' control) raises `ModelDoesNotFit` with the layout's numbers; ReLU / Add layers
+that cannot fuse (after an Add, say) and Argmax stay unrolled.
 
-**Fit.** `fit_estimate(device)` is a lower bound: every multiply and add at the cost of one stand-alone operator (docs/FLOAT.md,
-Yosys on Spartan-6; bfloat16 add 263 / mul 213 LUTs, 1 DSP). `write(..., device=)` raises `ModelDoesNotFit` with the numbers
-when even that exceeds the device, and the module header always states the bound. The real figure comes from the board flow
-(`--board` runs the fit check of `siliconize/fit.py`, which refuses what overmaps on Spartan-6).
+**Fit.** `fit_estimate(device)` is the layout's estimate (LUTs from `floatmodel.FLOAT_COST`: the stand-alone operators of
+docs/FLOAT.md plus the per-loop control fitted to the generated designs below; it is conservative by 5 to 20% on the measured
+ones), the DSP blocks (one multiplier for loops) and the weights' block RAM; `write(..., device=)` raises when it does not fit
+and the module header states the layout. The real figure comes from the board flow (`--board` runs the fit check of
+`siliconize/fit.py`, which refuses what overmaps on Spartan-6).
 
 **Results** (`tests/test_ml_float.py`; held-out sets: Iris 30 rows, digits 360 rows; the float32 column is the framework's
 own model):
@@ -790,23 +802,29 @@ own model):
 0.962.) Python = IR = Verilator RTL simulation is bit-exact for the Iris MLP in float16 and bfloat16 and for a small CNN
 layer stack (Conv 3x3 with padding, ReLU, MaxPool, Dense) in float16; the ISE netlist simulation and the Mojo board were not run for float models.
 
-**Cost against int8** (Yosys `synth_xilinx` Spartan-6, the whole design built for the Mojo V3 flow at 50 MHz,
-`benchmarks/harness`; the Iris MLP of `tests/test_ml_float.py`):
+**Cost against int8** (Yosys `synth_xilinx` Spartan-6, the whole design built for the Mojo V3 flow at 50 MHz, `benchmarks/harness`,
+`write(device=layout.board_device(board))` for a Spartan-6 XC6SLX9 board, 5,720 LUTs):
 
-| Iris 4-8-3 MLP | LUT | FF | DSP | latency (cycles) | estimated path |
-|---|---|---|---|---|---|
-| int8 | 1,523 | 299 | 6 | 5 | 16.6 ns |
-| float16 | 48,204 | 21,042 | 15 | 67 | 16.9 ns |
-| bfloat16 | 37,828 | 16,995 | 1 | 70 | 16.8 ns |
+| model | layout | LUT | FF | DSP | RAM8 | cycles per result |
+|---|---|---|---|---|---|---|
+| Iris 4-8-3 MLP, int8 | unrolled | 1,523 | 299 | 6 | 0 | 5 |
+| Iris, float16 | unrolled (M14.7) | 48,204 | 21,042 | 15 | 0 | 67 |
+| Iris, bfloat16 | unrolled (M14.7) | 37,828 | 16,995 | 1 | 0 | 70 |
+| Iris, float16 | 2 loops | 2,231 | 1,180 | 2 | 0 | 304 |
+| Iris, bfloat16 | 2 loops | 1,902 | 1,038 | 2 | 0 | 304 |
+| Iris, float32 | 2 loops | 4,898 | 2,528 | 2 | 0 | 375 |
+| digits CNN 8x8, int8 | folded | 2,917 | 2,645 | 14 | | |
+| digits CNN, float16 | conv, pool, Dense loops | 3,794 | 3,657 | 2 | 1 | 6,485 |
+| digits CNN, float16 | conv, Dense loops, pooling unrolled | 10,418 | 5,406 | 2 | 0 | 6,239 |
 
-The digits CNN was not synthesized in float (1,242 multiplies and 1,242 adds, 198 comparisons; the lower bound is 0.67 M LUTs);
-its int8 figures are in the table of the folded layout above.
-
-Float arithmetic is far larger than int8 for the same model: an int8 weight is a few shifts and adds, a float16 weight use
-is a rounded multiplier and a rounded adder (about 240 + 300 LUTs stand-alone, docs/FLOAT.md). The Iris MLP does not fit
-the Mojo V3's XC6SLX9 (5,720 LUTs) in float16, and the digits CNN (1,242 multiplies and 1,242 adds, at least 0.6 M LUTs) fits
-nothing in the catalog; the compiler reports this and stops, it never falls back to int8. What float inference is for today:
-small models on large devices, and as the accuracy reference between float32 and int8 on the same hardware flow.
+The Iris float16 model is 22 times smaller as loops than unrolled and fits the XC6SLX9 (39%); the digits CNN, which needed at
+least 0.67 M LUTs unrolled (1,242 multiplies and 1,242 adds), fits it too (66%, 6,485 cycles = 130 us per image at 50 MHz). The
+price is time: one multiply-add per iteration instead of every product in parallel. The ROMs are small enough that Yosys keeps
+the Iris ones in LUTs (no RAM cell); the digits ROMs and activations use one RAMB8. Pooling is a loop only when the layout
+needs it (the placement stops as soon as the model fits): with `lfe5u-25f` as the target the digits CNN keeps its pooling
+unrolled, and the 10,418-LUT figure above is what that costs on the Spartan-6 flow, which is why the pooling comparisons are
+priced at 90 LUTs each in the estimate. Float arithmetic is still far larger than int8 for the same model, and the ISE
+netlist simulation and the Mojo board were not run for float models.
 
 ## Recurrent layers, transposed convolution and upsampling
 
