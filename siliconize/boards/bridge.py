@@ -41,6 +41,7 @@ import random
 from pathlib import Path
 
 from ..fixed import port_formats
+from ..floats import FloatType
 from ..ir import Graph
 from ..testbench import _corners
 from ..types import ceil_div, field_slices
@@ -79,6 +80,11 @@ def fifo_bytes(frame_bytes: int, depth: int) -> int:
     return 1 << (depth * (frame_bytes + 1) - 1).bit_length()
 
 
+def format_field(f) -> dict:
+    """The layout entry that tells the host how to read a field: ``frac`` (fixed point) or ``float`` ([E, M])."""
+    return {"float": [f.e, f.m]} if isinstance(f, FloatType) else {"frac": f.frac_bits}
+
+
 def port_fields(graph: Graph) -> tuple[list, list, int, int]:
     """(input fields, output fields, input bits, output bits): the board-independent part of the frame layout."""
     in_names, out_names = port_names(graph)
@@ -87,15 +93,15 @@ def port_fields(graph: Graph) -> tuple[list, list, int, int]:
     for node, name, f in zip(graph.inputs, in_names, in_formats):
         t = node.attrs["type"]
         ins.append({"name": name, "width": t.width, "signed": t.signed, "offset": off})
-        if f is not None:  # fixed point: the field is the raw value * 2**frac
-            ins[-1]["frac"] = f.frac_bits
+        if f is not None:  # fixed point: the field is the raw value * 2**frac; floating point: the bit pattern
+            ins[-1].update(format_field(f))
         off += t.width
     in_bits = off
     outs, off = [], 0
     for (_, _, t), name, f in zip(graph.outputs, out_names, out_formats):
         outs.append({"name": name, "width": t.width, "signed": t.signed, "offset": off})
         if f is not None:
-            outs[-1]["frac"] = f.frac_bits
+            outs[-1].update(format_field(f))
         off += t.width
     return ins, outs, in_bits, off
 

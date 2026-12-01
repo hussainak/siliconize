@@ -42,6 +42,8 @@ from .boards import sdram
 
 from .board_design import compile_board_design
 from .frontend import compile_file
+from .fixed import port_formats
+from .floats import FloatType
 from .host import pack_word, unpack_word
 from .testbench import generate_inputs, golden_outputs
 
@@ -60,6 +62,7 @@ class Device:
         self.name = graph.name
         self.in_types = [n.attrs["type"] for n in graph.inputs]
         self.out_types = [t for _, _, t in graph.outputs]
+        self.in_formats, self.out_formats = port_formats(graph)   # FloatType: the port takes / gives float values
 
     # -- public API -------------------------------------------------------------
     def call(self, *args: int):
@@ -72,7 +75,11 @@ class Device:
         checked = [self._check(a) for a in arg_list]
         if not checked:
             return []
-        return [self._shape(r) for r in self._run(checked)]
+        return [self._shape(self._decode(r)) for r in self._run(checked)]
+
+    def _decode(self, raw: tuple) -> tuple:
+        """Raw port values -> what the Python function returns (float ports: float values)."""
+        return tuple(f.from_raw(v) if isinstance(f, FloatType) else v for v, f in zip(raw, self.out_formats))
 
     @property
     def is_stream(self) -> bool:
@@ -112,12 +119,19 @@ class Device:
         return f"<siliconize {self.target} device {self.name}({', '.join(map(str, self.in_types))})>"
 
     # -- helpers ----------------------------------------------------------------
-    def _check(self, args) -> tuple[int, ...]:
+    def _check(self, args, raw: bool = False) -> tuple[int, ...]:
+        """The arguments as raw port values; a float port takes any number (`raw`: its bit pattern)."""
         args = tuple(args)
         if len(args) != len(self.in_types):
             raise TypeError(f"{self.name} expects {len(self.in_types)} arguments, got {len(args)}")
         out = []
-        for node, t, v in zip(self.graph.inputs, self.in_types, args):
+        for node, t, v, f in zip(self.graph.inputs, self.in_types, args, self.in_formats):
+            if isinstance(f, FloatType) and not raw:
+                try:
+                    out.append(f.raw_of(v))
+                except TypeError:
+                    raise TypeError(f"argument {node.name} of {self.name} must be a number for {f}, got {v!r}") from None
+                continue
             if isinstance(v, bool) or not isinstance(v, int):
                 if not hasattr(v, "__index__"):
                     raise TypeError(f"argument {node.name} of {self.name} must be an integer, got {v!r}")
@@ -287,7 +301,7 @@ def check_against_python(dev: Device, count: int = 1000, seed: int = 1, vectors=
             vectors = [vectors[int(i * step)] for i in range(count)]
     vectors = [tuple(v) for v in vectors]
     expected = [dev._shape(e) for e in golden_outputs(dev.fn, dev.graph, vectors)]
-    got = dev.call_many(vectors)
+    got = [dev._shape(r) for r in dev._run([dev._check(v, raw=True) for v in vectors])]   # raw bits: NaN-safe
     bad = [(v, g, e) for v, g, e in zip(vectors, got, expected) if g != e]
     if bad:
         lines = [f"  {dev.name}{v}: {dev.target} gave {g}, Python gives {e}" for v, g, e in bad[:10]]

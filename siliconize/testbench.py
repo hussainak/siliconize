@@ -20,6 +20,7 @@ import warnings
 from pathlib import Path
 
 from .fixed import port_formats, to_python_args
+from .floats import FloatType, corner_patterns, domain, domain_size, random_pattern
 from .tools import RUN_TIMEOUT
 from .ir import Graph
 from .types import HWType
@@ -45,11 +46,15 @@ def generate_inputs(graph: Graph, count: int, seed: int) -> tuple[list[tuple[int
     the port type, narrowed by the range asserts at the top of the function (the Python golden model
     raises on anything else)."""
     ranges = [n.attrs.get("range", (n.lo, n.hi)) for n in graph.inputs]
-    if math.prod(hi - lo + 1 for lo, hi in ranges) <= 1 << EXHAUSTIVE_LIMIT_BITS:
-        return list(itertools.product(*[range(lo, hi + 1) for lo, hi in ranges])), True
+    in_formats, _ = port_formats(graph)
+    floats = [f if isinstance(f, FloatType) else None for f in in_formats]   # float ports: bit patterns, no NaN payloads
+    sizes = [domain_size(f) if f else hi - lo + 1 for f, (lo, hi) in zip(floats, ranges)]
+    if math.prod(sizes) <= 1 << EXHAUSTIVE_LIMIT_BITS:
+        values = [domain(f) if f else range(lo, hi + 1) for f, (lo, hi) in zip(floats, ranges)]
+        return list(itertools.product(*values)), True
     rng = random.Random(seed)
     vectors: list[tuple[int, ...]] = []
-    corner_sets = [_range_corners(lo, hi) for lo, hi in ranges]
+    corner_sets = [corner_patterns(f) if f else _range_corners(lo, hi) for f, (lo, hi) in zip(floats, ranges)]
     n_combos = 1
     for c in corner_sets:
         n_combos *= len(c)
@@ -60,7 +65,8 @@ def generate_inputs(graph: Graph, count: int, seed: int) -> tuple[list[tuple[int
     else:  # e.g. array arguments: sample corner combinations instead of listing them all
         combos = sorted({tuple(rng.choice(c) for c in corner_sets) for _ in range(512)})
     vectors += combos
-    vectors += [tuple(rng.randint(lo, hi) for lo, hi in ranges) for _ in range(count)]
+    vectors += [tuple(random_pattern(f, rng) if f else rng.randint(lo, hi) for f, (lo, hi) in zip(floats, ranges))
+                for _ in range(count)]
     return vectors, False
 
 

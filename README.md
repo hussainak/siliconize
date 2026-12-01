@@ -218,6 +218,7 @@ language goes well beyond adders:
 | Generators over `Stream[T]` | streaming designs with valid/ready back-pressure |
 | Generators where each `yield` is a clock cycle | cycle-level designs on pins (UART, I2C) |
 | `SFixed` / `UFixed`, NumPy integer types | fixed point; NumPy's exact wrap-around |
+| `Float16`, `BFloat16`, `Float32`, `Float64`, any `Float[E, M]`, `np.float16/32/64` | IEEE-754 floating point, bit-exact (round to nearest even, subnormals, infinities, NaN), pipelined to the clock |
 
 To call the hardware from your own program, decorate the function:
 

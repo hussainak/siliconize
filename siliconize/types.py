@@ -45,7 +45,13 @@ class HWType:
         return value
 
     def __call__(self, value: int) -> int:
-        """``UInt[4](x)``: explicit truncation/wrap - works in Python *and* hardware."""
+        """``UInt[4](x)``: explicit truncation/wrap - works in Python *and* hardware.  A float value (siliconize
+        ``Float[E, M]`` or NumPy float) is truncated towards zero and saturated instead (NaN is 0)."""
+        if not isinstance(value, int):
+            from .floats import is_float_value, to_int_saturating
+
+            if is_float_value(value):
+                return to_int_saturating(value, self)
         return self.wrap(int(value))
 
     def __eq__(self, other):

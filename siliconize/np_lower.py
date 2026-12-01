@@ -85,8 +85,8 @@ def as_dtype(obj):
         return None
     dt = np.dtype(obj)
     if dt.kind not in "iub":
-        raise ValueError(f"NumPy type {dt} is floating-point, which is not supported in hardware: only NumPy integer "
-                         "types (np.int8 ... np.uint64) and np.bool_ are")
+        raise ValueError(f"NumPy type {dt} is floating-point: arrays of floats are not supported yet (np.float16/32/64 "
+                         "scalars are); NumPy integer types are np.int8 ... np.uint64 and np.bool_")
     return dt
 
 
@@ -140,6 +140,10 @@ def np_annotation(ann):
     np = _loaded()
     if np is not None and ann is np.ndarray:
         raise ValueError("a NumPy array annotation needs a dtype and a fixed shape: use NDArray[np.int8, (4,)]")
+    from .floats import float_annotation
+
+    if float_annotation(ann) is not None:  # np.float16/32/64: a float port (siliconize.floats)
+        return float_annotation(ann)
     dt = as_dtype(ann)
     return None if dt is None else NpScalarType(dt)
 

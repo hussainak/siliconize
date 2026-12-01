@@ -11,10 +11,10 @@ and the board). Last full run: 2026-12-01.
 Link retries: how often the CRC-checked UART link had to re-send (0 = no link fault seen; `?` = the
 design uses the pins directly and has no framed link). Resources as ISE reports them.
 
-All 59 designs pass on link protocol 4 (CRC-16), including the model layers since 0.2.0: LSTM (`seq_lstm`), GELU
+All 60 designs pass on link protocol 4 (CRC-16), including the model layers since 0.2.0: LSTM (`seq_lstm`), GELU
 (`ml_nonlinear`), Softmax (`ml_softmax`), LayerNorm (`ml_layernorm`), int4 weights with a sigmoid table (`ml_int4_sigmoid`)
 and a tiny transformer (`tiny_transformer`: token embedding, attention, LayerNorm, GELU MLP and residuals, added
-2026-12-01 and run with `seq_lstm` against the same commit).
+2026-12-01 and run with `seq_lstm` against the same commit). `float_axpy` (Float32 `a * x + y`, IEEE-754 bit-exact, M14) was added and run on 2026-12-01.
 
 | Design | Result | Timing met | Fmax (MHz) | LUTs | FFs | DSP/mult | BRAM | Build | Link retries | Board (vs Python) |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -23,6 +23,7 @@ and a tiny transformer (`tiny_transformer`: token embedding, attention, LayerNor
 | fixed_neuron | PASS | met | 87.5 | 589 | 339 | 0 | 2 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (1729 calls/s, 64 in flight, 0 link retries) |
 | neuron_array | PASS | met | 111.3 | 478 | 302 | 0 | 2 | built | 0 | PASS: 1512/1512 results from the FPGA matched Python (1804 calls/s, 64 in flight, 0 link retries) |
 | gcd | PASS | met | 124.8 | 475 | 259 | 0 | 2 | built | 0 | PASS: 65536/65536 results from the FPGA matched Python (2131 calls/s, 64 in flight, 0 link retries) |
+| float_axpy | PASS | met | 63.4 | 1876 | 1100 | 4 | 2 | built | 0 | PASS: 1506/1506 results from the FPGA matched Python (1530 calls/s, 64 in flight, 0 link retries) |
 | rom_big | PASS | met | 134.5 | 434 | 242 | 0 | 2 | built | 0 | PASS: 64/64 results from the FPGA matched Python (638 calls/s, 64 in flight, 0 link retries) |
 | sort4 | PASS | met | 123.1 | 451 | 258 | 0 | 2 | built | 0 | PASS: 65536/65536 results from the FPGA matched Python (1907 calls/s, 64 in flight, 0 link retries) |
 | wraps | PASS | met | 110.9 | 422 | 239 | 0 | 2 | built | 0 | PASS: 65536/65536 results from the FPGA matched Python (2099 calls/s, 64 in flight, 0 link retries) |

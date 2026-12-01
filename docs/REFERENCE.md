@@ -6,6 +6,7 @@ The full guide to the supported Python subset, the command-line switches and the
 Contents: [The command line](#the-command-line) | [The guarantee](#the-guarantee-hardware--python) |
 [Supported Python](#supported-python) | [Multi-cycle designs](#multi-cycle-designs) | [Streams](#streams) |
 [Cycle-level designs and pins](#cycle-level-designs-and-pins) | [Fixed point](#fixed-point) |
+[Floating point](#floating-point) |
 [The handshake](#the-handshake) | [NumPy types](#using-numpy-types) |
 [Models](#models-from-pytorch-keras-jax-and-onnx) | [Testing](#testing-your-design-on-every-target) |
 [Waveforms](#waveforms-vcd) | [Running on a board](#running-on-a-board) | [Meeting timing](#meeting-timing) |
@@ -496,6 +497,63 @@ def dot(x0: SFixed[4, 4], x1: SFixed[4, 4], x2: SFixed[4, 4]) -> UFixed[4, 4]:
   takes and prints decimals for fixed ports.
 
 See [examples/fixed_neuron.py](../examples/fixed_neuron.py) for a fixed-point ReLU layer.
+
+## Floating point
+
+```python
+from siliconize import Float32
+
+def axpy(a: Float32, x: Float32, y: Float32) -> Float32:
+    return a * x + y
+```
+
+**Types.** `Float[E, M]` has `E` exponent bits and `M` stored mantissa bits (IEEE-754 binary layout: sign, exponent
+with bias `2**(E-1) - 1`, subnormals, infinities, NaN), `1 + E + M` bits in all. Aliases: `Float16 = Float[5, 10]`,
+`BFloat16 = Float[8, 7]`, `Float32 = Float[8, 23]`, `Float64 = Float[11, 52]`, `Float8E5M2 = Float[5, 2]`.
+`np.float16`, `np.float32` and `np.float64` annotations name the same formats; there the function receives NumPy
+scalars (NumPy rounds every operation too, and the result is checked to equal the hardware bit for bit). Arrays of
+floats (`Array[Float32, 4]`, `NDArray[np.float32, ...]`) are not supported yet; lists of floats and loops that unroll are.
+
+**Semantics (identical in Python, in the IR and in the hardware).**
+
+* Every operation rounds to the declared format, to nearest, ties to even. Any NaN result is the canonical quiet NaN
+  (sign 0, exponent all ones, mantissa MSB 1, the rest 0), so results compare bit for bit. NaN inputs are always the
+  canonical NaN too (host and test vectors never send other NaN payloads).
+* Comparisons are IEEE: a NaN compares false (except `!=`), `+0 == -0`. `bool(x)` is `x != 0`.
+* Operators: `+ - * /`, unary `-`, `abs()`, comparisons, `min()` and `max()` (Python's: they keep the first of equal
+  values, so `max(nan, 1.0)` is the NaN), `Float32(x)`-style conversions between formats, from integers and from
+  float literals. `sum()` starts from the integer 0 like Python. `//`, `%`, `**` and shifts are errors.
+* `SInt[N](x)` / `UInt[N](x)` convert to an integer: truncate towards zero, NaN becomes 0, out of range and
+  infinities saturate at the type's range (unlike the wrapping cast of an integer). `int(x)` is the same with
+  `SInt[32]`, like the `int` annotation (not available for `np.float*`, whose Python `int()` raises on NaN).
+* Integers and float literals mixed with a float adopt its format (rounded to nearest even, like NumPy's NEP 50
+  weak scalars): `x * 2`, `x + 0.1`, `x * n` with `n: SInt[12]`. Hardware integers are converted by a conversion unit
+  (constants at compile time).
+* Two float formats promote to the one with both the larger exponent and the larger mantissa field
+  (`Float16 + Float32` is `Float32`). If neither dominates (`Float16` with `BFloat16`) it is a compile error that asks
+  for an explicit conversion, e.g. `Float32(x)`. NumPy floats and `Float[E, M]` values do not mix, and neither do
+  NumPy integers and floats (convert with `Float32(n)` / `np.float32(n)`).
+* A returned value must have the format of the result port (literals and integers are converted); returning a float
+  through an integer port is an error.
+* A value that is a float on one branch and a literal on the other (`x if x > 0 else 0.0`) has a type that depends on the
+  branch in Python. The literal must be exactly representable in the format, and the result may only be combined with
+  a value of the same format that has no such ambiguity, or be converted first (`Float32(x if x > 0 else 0.0)`);
+  otherwise the compiler refuses instead of letting Python and the hardware round differently.
+* Floating point is not supported in multi-cycle (while-loop) designs, stream or cycle-level designs yet.
+
+**What the hardware is.** Each operation is integer logic generated from the bit-exact algorithms in
+`siliconize.softfloat`, compiled by the same front end (so the pipeliner, the timing model and the whole verification
+chain apply unchanged); a float value is an opaque `1 + E + M` bit pattern and the range analysis does not reason across
+float operations. The IR (`--dump-ir`) shows the float-level operations (`fop.add<Float32>`) and the number of
+integer operations they lower to; the compile report lists the float operations. A 32-bit multiplier or divider is a
+sizeable circuit: see [FLOAT.md](FLOAT.md) for the cost of each operation.
+
+**Ports and testing.** A float port carries the bit pattern (`"float": [E, M]` in the layout JSON). The host and the
+Device API take and give floats: `python -m siliconize.host LAYOUT --call 1.5 inf nan` prints decimal values, and
+`dev.axpy(2.0, 1.5, 0.25)` returns a float value (`float(r)`, `str(r)`). The golden vectors have every corner (+-0,
+subnormals, the minimum normal, the maximum finite value, +-inf, NaN, +-1, values around 1 and around rounding ties)
+combined, then random bit patterns and random ordinary values; a format of at most 16 bits in total over all ports is
+tested exhaustively. Comparison is on the bit pattern.
 
 ## The handshake
 

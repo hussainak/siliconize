@@ -57,8 +57,9 @@ def test_annotations():
     t = NDArray[np.int8, (2, 3)]
     assert isinstance(t, NDArrayType) and t.length == 6 and t.shape == (2, 3) and repr(t) == "NDArray[np.int8, (2, 3)]"
     assert NDArray[np.uint16, 4].shape == (4,) and repr(NDArray[np.uint16, 4]) == "NDArray[np.uint16, 4]"
+    assert str(np_annotation(np.float32)) == "np.float32"   # a float port (siliconize.floats)
     with pytest.raises(ValueError, match="floating"):
-        np_annotation(np.float32)
+        NDArray[np.float32, 4]
     with pytest.raises(ValueError, match="fixed shape"):
         np_annotation(np.ndarray)
     with pytest.raises(ValueError):
@@ -390,9 +391,7 @@ A4 = "x: NDArray[np.int8, 4]"
     ("def f(u: NDArray[np.uint8, 2], s: NDArray[np.int8, 2]) -> NDArray[np.uint8, 2]:\n    u += s\n    return u\n",
      "same_kind"),
     # annotations
-    ("def f(a: np.float32) -> np.int8:\n    return 0\n", "floating"),
     ("def f(a: np.ndarray) -> np.int8:\n    return 0\n", "fixed shape"),
-    ("def f(a: np.int8) -> np.float64:\n    return a\n", "floating"),
     # multi-cycle designs
     (f"def f({I8}) -> np.int8:\n    while a > 0:\n        a -= 1\n    return a\n", "multi-cycle"),
 ])

@@ -160,6 +160,9 @@ def _main_dataflow(args, c, out, clock_mhz) -> int:
 
     ins, outs = steps.signature(graph)
     print(f"siliconize: compiled {args.source}:{top}({ins}) -> {outs}  [{steps.operation_count(graph)} operations]")
+    if getattr(graph, "float_ops", None):
+        ops = ", ".join(f"{n} x {k[4:]}" for k, n in graph.float_ops.items())
+        print(f"  floating point (soft-float, lowered to integer logic; see docs/FLOAT.md): {ops}")
     if built.sequential:
         what = f"FSM with {len(graph.stages)} hardware loop(s)" if graph.stages else "multi-cycle FSM"
         lanes = getattr(graph, "lanes", 1)

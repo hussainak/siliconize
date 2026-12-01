@@ -3,6 +3,33 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [0.4.0] - 2026-12-01
+
+Floating point. Programs can use IEEE-754 binary floating point in any format, bit-exact against Python. `a * x + y` in
+Float32 runs on a Spartan-6 board (Mojo V3): 1,876 LUTs, 4 DSP blocks, 63.4 MHz, 1506 of 1506 results equal to Python.
+
+### Added
+
+* Types `Float16`, `BFloat16`, `Float32`, `Float64`, `Float8E5M2` and any `Float[E, M]`, and `np.float16` / `np.float32` /
+  `np.float64` annotations. Every operation rounds to nearest, ties to even, with subnormals, infinities and one
+  canonical quiet NaN; the Python function stays the golden model (float values in Python round each operation to the
+  declared format).
+* Operators `+ - * /`, unary `-`, `abs`, comparisons, `min`, `max`, conversions between formats and to and from
+  integers (`Float32(n)`, `SInt[16](x)`: truncation toward zero, NaN gives 0, saturating). Python int and float literals
+  adopt the format of the float they meet; mixing formats promotes to the format that holds both, or asks for an explicit
+  conversion.
+* The arithmetic is written in the compiler's own Python subset (`siliconize/softfloat.py`), so float designs are
+  pipelined to the board clock and verified like any other design. It is checked against an exact rational model (every
+  input pair of the 8-bit formats) and NumPy. See [docs/FLOAT.md](docs/FLOAT.md).
+* Board link, `siliconize.host --call` and the Device API take and print floats for float ports.
+* Example: `examples/float_axpy.py` (`a * x + y` in Float32), in the hardware regression.
+
+### Known limits
+
+* No square root yet; no arrays of floats (`Array[Float32, n]`, `NDArray[np.float32, ...]`); floats are refused in
+  `while` loops, stream and cycle-level designs.
+* Yosys (YoWASP 0.71) crashes synthesizing a Float32 divider for iCE40; Spartan-6 and ECP5 synthesize it.
+
 ## [0.3.0] - 2026-12-01
 
 Transformers now fit small FPGAs. The tiny transformer example (token embedding, attention, LayerNorm, GELU MLP,

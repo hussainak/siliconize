@@ -28,7 +28,9 @@ UNARY_OPS = ("neg", "inv", "shl", "shr", "cast")
 #   shlv(a, b) / shrv(a, b)     shifts by a run-time amount; attrs blo/bhi: proven amount range
 #   pow(a)                      a ** k, attrs k >= 2
 #   sel(i, e0, e1, ...)         e[i - lo] (run-time sequence index); attrs lo
-M2_OPS = ("floordiv", "mod", "shlv", "shrv", "pow", "sel")
+#   fop(a, ...)                 a floating-point operation on bit patterns (siliconize.floats): attrs kind, ftype
+#                               (and dst / int_type), lo, hi; replaced by integer logic before scheduling
+M2_OPS = ("floordiv", "mod", "shlv", "shrv", "pow", "sel", "fop")
 
 
 # Source references: every node carries `src`, the sorted tuple of distinct (file basename, line) pairs of the
@@ -99,6 +101,10 @@ class Node:
 
     def __repr__(self):
         args = ", ".join(f"n{a.id}" for a in self.args)
+        if self.op == "fop":
+            from .floats import describe_fop
+
+            return f"n{self.id} = {describe_fop(self.attrs)}({args}) : {self.type} in [{self.lo}, {self.hi}]"
         extra = f" {self.attrs}" if self.attrs else ""
         return f"n{self.id} = {self.op}({args}){extra} : {self.type} in [{self.lo}, {self.hi}]"
 
@@ -173,6 +179,10 @@ def evaluate(op: str, vals: list[int], attrs: dict) -> int:
     if op == "sel":
         k = a - attrs["lo"]
         return vals[1 + k] if 0 <= k < len(vals) - 1 else 0
+    if op == "fop":
+        from .floats import evaluate_fop
+
+        return evaluate_fop(vals, attrs)
     raise ValueError(f"cannot evaluate op {op!r}")
 
 
@@ -240,6 +250,10 @@ def infer_range(op: str, args: list[Node], attrs: dict):
         return pow_range(a.lo, a.hi, attrs["k"])
     if op == "sel":
         return min(x.lo for x in args[1:]), max(x.hi for x in args[1:])
+    if op == "fop":
+        from .floats import fop_range
+
+        return fop_range(attrs)
     raise ValueError(f"no range rule for op {op!r}")
 
 
@@ -456,6 +470,10 @@ class Graph:
         return results[0] if len(results) == 1 else tuple(results)
 
     def dump(self) -> str:
+        float_ir = getattr(self, "float_ir", None)
+        if float_ir is not None:  # floating point: the float-level graph, then what it became
+            ops = sum(1 for n in self.live_nodes() if n.op not in ("input", "const"))
+            return float_ir.dump() + f"\n  (soft-float lowering: {ops} integer operations)"
         lines = [f"graph {self.name}"]
         lines += [f"  {n!r}" for n in self.live_nodes()]
         lines += [f"  output {name} = n{node.id} : {t}" for name, node, t in self.outputs]

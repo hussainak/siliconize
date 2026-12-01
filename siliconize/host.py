@@ -8,7 +8,8 @@
     python -m siliconize.host build/add_board.json --port sim --source examples/add.py   # simulated board
 
 Fixed-point ports (layout fields with a "frac" entry) carry raw integers; with
---call they take and print decimal values (inputs rounded to nearest, ties to even).
+--call they take and print decimal values (inputs rounded to nearest, ties to even).  Float ports ("float":
+[E, M]) carry the bit pattern; with --call they take and print decimal numbers (`inf`, `nan`) of that format.
 
 Calls are pipelined: :meth:`Board.call_many` writes input frames back to back and reads the
 results as they arrive, keeping at most ``window`` frames outstanding.  The window is the
@@ -73,7 +74,11 @@ def unpack_word(word: int, fields) -> tuple[int, ...]:
 
 
 def field_format(f: dict):
-    """The FixedType of a layout field, or None for an integer field."""
+    """The FixedType / FloatType of a layout field, or None for an integer field."""
+    if "float" in f:
+        from .floats import FloatType
+
+        return FloatType(*f["float"])
     if "frac" not in f:
         return None
     from .fixed import FixedType
@@ -82,11 +87,12 @@ def field_format(f: dict):
 
 
 def parse_arg(text: str, f: dict) -> int:
-    """A --call argument as the raw field value (decimals allowed for fixed-point fields)."""
+    """A --call argument as the raw field value (decimals allowed for fixed-point fields; a float field takes
+    any number, `inf` and `nan`, and is rounded to its format)."""
     fmt = field_format(f)
     if fmt is None:
         return int(text)
-    return fmt.raw_of(int(text) if text.lstrip("+-").isdigit() else float(text))
+    return fmt.raw_of(int(text) if text.lstrip("+-").isdigit() and "float" not in f else float(text))
 
 
 def show(raw: int, f: dict) -> str:

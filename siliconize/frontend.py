@@ -43,12 +43,15 @@ import importlib.util
 import itertools
 import inspect
 import sys
+import re
 import typing
 from pathlib import Path
 
 from . import fixed as fx
 from . import ir
 from .fixed_lower import FixedLowering, FixedNode, FloatConst, is_fixed_like
+from . import floats as fl
+from .float_lower import FloatLowering, FloatNode
 from .np_lower import NDArrayType, NpArray, NpScalar, NpScalarType, NumpyLowering, is_np, np_annotation
 from .sequential import contains_return
 from .asserts import parameter_bounds
@@ -163,7 +166,7 @@ def _scaled(xlo: int, xhi: int, xex: set, c: int):
     return lo, hi, {v * c for v in xex}
 
 
-class Compiler(FixedLowering, NumpyLowering):
+class Compiler(FloatLowering, FixedLowering, NumpyLowering):
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.source = SourceInfo(self.path, self.path.read_text())
@@ -225,7 +228,7 @@ class Compiler(FixedLowering, NumpyLowering):
         overridden by `options`, e.g. from the command line) are applied by siliconize.scheduling."""
         self._options = options
         self.notes = []
-        graph = self._compile(top)
+        graph = fl.lower_graph(self._compile(top))   # float operations become integer logic (siliconize.softfloat)
         from . import scheduling as schedule
 
         try:
@@ -259,6 +262,10 @@ class Compiler(FixedLowering, NumpyLowering):
         self._check_signature(fdef)
         from . import cycle, stream
 
+        if (cycle.is_cycle_function(fdef, annotations) or stream.is_stream_function(fdef, annotations)) and any(
+                re.search(r"Float|float(16|32|64)", repr(ann)) for ann in annotations.values()):
+            raise self.error("floating point is not supported in stream and cycle-level designs yet (only in "
+                             "dataflow functions)", fdef)
         if cycle.is_cycle_function(fdef, annotations):   # pins: one clock cycle per `yield`
             from . import scheduling as schedule
 
@@ -277,7 +284,7 @@ class Compiler(FixedLowering, NumpyLowering):
             if t is None and arg.arg in bounds:
                 t = self.asserted_type(arg, ann, bounds[arg.arg])
             if t is None:
-                t = ann if isinstance(ann, ArrayType) else fx.fixed_annotation(ann) or from_annotation(ann)
+                t = ann if isinstance(ann, ArrayType) else fl.float_annotation(ann) or fx.fixed_annotation(ann) or from_annotation(ann)
             if isinstance(t, ArrayType) and fx.fixed_annotation(t.elem) is not None:
                 raise self.error(f"parameter {arg.arg!r}: arrays of fixed-point values are not supported yet", arg)
             if t is None:
@@ -305,6 +312,8 @@ class Compiler(FixedLowering, NumpyLowering):
             uses_np = any(isinstance(t, (NpScalarType, NDArrayType)) for _, t in arg_types) or self._np_out
             np_msg = "NumPy values in multi-cycle designs (hardware loops) are not supported yet"
             has_fixed = any(isinstance(t, fx.FixedType) for _, t in arg_types + out_spec)
+            has_float = any(isinstance(t, fl.FloatType) for _, t in arg_types + out_spec)
+            float_msg = "floating point in multi-cycle (while-loop) designs is not supported yet"
             fixed_msg = ("fixed-point ports in multi-cycle (while-loop) designs are not supported yet; "
                          "pass raw integers (x.raw) or keep the loop unrolled")
             try:
@@ -320,8 +329,12 @@ class Compiler(FixedLowering, NumpyLowering):
                     raise self.error(np_msg, fdef) from None
                 if has_fixed:
                     raise self.error(fixed_msg, fdef) from None
+                if has_float:
+                    raise self.error(float_msg, fdef) from None
                 raise
             if g is not None:
+                if has_float:
+                    raise self.error(float_msg, fdef)
                 if has_fixed:
                     raise self.error(fixed_msg, fdef)
                 if uses_np and getattr(g, "stages", None):
@@ -400,6 +413,9 @@ class Compiler(FixedLowering, NumpyLowering):
             elif isinstance(t, ArrayType):
                 env[name] = Seq([g.input(f"{name}_{i}", t.elem) for i in range(t.length)])
                 g.in_formats += [None] * t.length
+            elif isinstance(t, fl.FloatType):  # the port carries the bit pattern
+                env[name] = FloatNode(g.input(name, t.raw_type), t)
+                g.in_formats.append(t)
             elif isinstance(t, fx.FixedType):  # the port carries the raw integer value * 2**F
                 env[name] = FixedNode(g.input(name, t.raw_type), t.frac_bits)
                 g.in_formats.append(t)
@@ -425,6 +441,13 @@ class Compiler(FixedLowering, NumpyLowering):
         ports = []
         fixed_ports = set()
         for base, value, (length, t) in zip(bases, values, out_spec):
+            if length is None and (isinstance(t, fl.FloatType) or isinstance(value, FloatNode)):
+                if not isinstance(t, fl.FloatType):
+                    raise self.error(f"{base}: a float value is returned through the integer port {t}; convert it "
+                                     "explicitly with SInt[N](x) / UInt[N](x) or declare a float result", where)
+                ports.append((base, self.fl_output(base, value, t, where), t.raw_type))
+                self.graph.out_formats.append(t)
+                continue
             if length is None and (isinstance(t, fx.FixedType) or is_fixed_like(value)):
                 ft = t if isinstance(t, fx.FixedType) else None
                 raw_t = ft.raw_type if ft is not None else t
@@ -472,6 +495,8 @@ class Compiler(FixedLowering, NumpyLowering):
                 nt = np_annotation(a)
             except ValueError as exc:
                 raise self.error(f"return annotation: {exc}", fdef) from None
+            if isinstance(nt, fl.FloatType):
+                return (None, nt)
             if nt is not None:
                 self._np_out = True
                 return (nt.length, nt.elem) if isinstance(nt, NDArrayType) else (None, nt.hw)
@@ -479,7 +504,7 @@ class Compiler(FixedLowering, NumpyLowering):
                 if fx.fixed_annotation(a.elem) is not None:
                     raise self.error("arrays of fixed-point results are not supported yet", fdef)
                 return (a.length, a.elem)
-            ft = fx.fixed_annotation(a)
+            ft = fl.float_annotation(a) or fx.fixed_annotation(a)
             if ft is not None:
                 return (None, ft)
             t = from_annotation(a)
@@ -491,7 +516,7 @@ class Compiler(FixedLowering, NumpyLowering):
             spec = [one(x) for x in typing.get_args(ann)]
             if spec and all(spec):
                 return spec, True
-        raise self.error(f"unsupported return annotation {ann!r}; use UInt[N], SInt[N], SFixed[i, f], UFixed[i, f], "
+        raise self.error(f"unsupported return annotation {ann!r}; use UInt[N], SInt[N], SFixed[i, f], UFixed[i, f], Float32 / Float[E, M], "
                          "Array[T, N], a NumPy type (np.int8, NDArray[np.int8, 4]) or tuple[...] of them", fdef)
 
     # -- statements -------------------------------------------------------
@@ -569,6 +594,8 @@ class Compiler(FixedLowering, NumpyLowering):
         return merged
 
     def select(self, cond, x, y, where):
+        if isinstance(x, FloatNode) or isinstance(y, FloatNode):
+            return self.fl_select(cond, x, y, where)
         if is_np(x) or is_np(y):
             return self.np_select(cond, x, y, where)
         if isinstance(x, Seq) or isinstance(y, Seq):
@@ -604,6 +631,9 @@ class Compiler(FixedLowering, NumpyLowering):
             # checked instead. Use UInt[N](x) / SInt[N](x) to wrap on purpose.
             value = self.lower_expr(stmt.value, env)
             ann_obj = self._annotation_object(stmt.annotation)
+            if self.fl_check_annotation(stmt, value, ann_obj):
+                self.assign(stmt.target, value, env)
+                return
             try:
                 np_ann = np_annotation(ann_obj)
             except ValueError:
@@ -763,7 +793,7 @@ class Compiler(FixedLowering, NumpyLowering):
 
     def assign(self, target: ast.expr, value, env: dict):
         if isinstance(target, ast.Name):
-            node = value.node if isinstance(value, (FixedNode, NpScalar)) else value
+            node = value.node if isinstance(value, (FixedNode, NpScalar, FloatNode)) else value
             if isinstance(node, ir.Node) and node.name is None and node.op not in ("const", "input"):
                 node.name = target.id
             if isinstance(value, NpArray):
@@ -806,6 +836,8 @@ class Compiler(FixedLowering, NumpyLowering):
             return self.binop(e.op, self.lower_expr(e.left, env), self.lower_expr(e.right, env), e)
         if isinstance(e, ast.UnaryOp):
             operand = self.lower_expr(e.operand, env)
+            if isinstance(operand, FloatNode):
+                return self.fl_unary(e.op, operand, e)
             if is_np(operand):
                 return self.np_unary(e.op, operand, e)
             if is_fixed_like(operand):
@@ -826,7 +858,9 @@ class Compiler(FixedLowering, NumpyLowering):
                 if type(op) not in _CMPOPS:
                     raise self.error(f"comparison {type(op).__name__} is not supported", e)
                 right = self.lower_expr(comparator, env)
-                if is_np(left) or is_np(right):
+                if isinstance(left, FloatNode) or isinstance(right, FloatNode):
+                    c = self.fl_compare(_CMPOPS[type(op)], left, right, comparator)
+                elif is_np(left) or is_np(right):
                     c = self.np_compare(_CMPOPS[type(op)], left, right, comparator)
                 elif is_fixed_like(left) or is_fixed_like(right):
                     c = self.fx_compare(_CMPOPS[type(op)], left, right, comparator)
@@ -849,11 +883,11 @@ class Compiler(FixedLowering, NumpyLowering):
             with contextlib.ExitStack() as stack:
                 for v in e.values:
                     value = self.lower_expr(v, env)
-                    if not (is_fixed_like(value) or isinstance(value, NpScalar)):
+                    if not (is_fixed_like(value) or isinstance(value, (NpScalar, FloatNode))):
                         value = self.as_node(value, v)
                     values.append(value)
                     stack.enter_context(self.guarded(self.truthy(value, e), isinstance(e.op, ast.And)))
-            if not any(is_fixed_like(v) or is_np(v) for v in values):
+            if not any(is_fixed_like(v) or is_np(v) or isinstance(v, FloatNode) for v in values):
                 values = [self.as_node(v, src) for v, src in zip(values, e.values)]
             result = values[-1]
             for v in reversed(values[:-1]):
@@ -903,6 +937,9 @@ class Compiler(FixedLowering, NumpyLowering):
         raise self.error(f"name {name!r} is not defined", where)
 
     def from_python(self, obj, name, where):
+        converted = self.fl_from_python(obj)
+        if converted is not NotImplemented:
+            return converted
         converted = self.np_from_python(obj, name, where)
         if converted is not NotImplemented:
             return converted
@@ -921,6 +958,8 @@ class Compiler(FixedLowering, NumpyLowering):
 
     def binop(self, op: ast.operator, left, right, where):
         g = self.graph
+        if isinstance(left, FloatNode) or isinstance(right, FloatNode):
+            return self.fl_binop(op, left, right, where)
         if is_np(left) or is_np(right):
             return self.np_binop(op, left, right, where)
         if isinstance(op, ast.Add) and isinstance(left, Seq) and isinstance(right, Seq):
@@ -965,6 +1004,9 @@ class Compiler(FixedLowering, NumpyLowering):
         g = self.graph
         stmt_level = e is self._stmt_call  # read first: lowering the arguments lowers other statements
         discarded = stmt_level and self._stmt_expr
+        converted = self.fl_lower_call(e, env)  # Float32(x), np.float32(x)
+        if converted is not NotImplemented:
+            return converted
         converted = self.fx_lower_call(e, env)  # SFixed[i, f](x), saturate(x, T), T.from_raw(n), ...
         if converted is not NotImplemented:
             return converted
@@ -973,6 +1015,8 @@ class Compiler(FixedLowering, NumpyLowering):
             if len(e.args) != 1 or e.keywords:
                 raise self.error(f"{cast_type}(...) takes exactly one value", e)
             value = self.lower_expr(e.args[0], env)
+            if isinstance(value, FloatNode):  # truncate towards zero and saturate
+                return self.fl_to_int(value, cast_type, e)
             if is_fixed_like(value):  # like int(x): truncate towards zero, then wrap
                 value = self.fx_to_int(value, e)
             if isinstance(value, NpScalar):  # UInt[N](x) wraps int(x)
@@ -1009,6 +1053,9 @@ class Compiler(FixedLowering, NumpyLowering):
 
         args = [self.lower_expr(a, env) for a in e.args]
         if name in ("min", "max", "abs", "int", "bool", "sum"):
+            result = self.fl_builtin(name, args, e)
+            if result is not NotImplemented:
+                return result
             result = self.np_builtin(name, args, e)
             if result is not NotImplemented:
                 return result
@@ -1458,6 +1505,9 @@ class Compiler(FixedLowering, NumpyLowering):
                              "if Python int semantics are meant", where)
         if isinstance(value, NpArray):
             raise self.error("expected a single number but got a NumPy array", where)
+        if isinstance(value, FloatNode):
+            raise self.error("a float value cannot be used as an integer here; convert it explicitly with "
+                             "SInt[N](x) / UInt[N](x) (truncates towards zero, saturates)", where)
         if isinstance(value, FixedNode):
             raise self.error("a fixed-point value cannot be used here; convert it explicitly "
                              "(int(x) truncates, x.raw is the raw integer)", where)
@@ -1467,6 +1517,8 @@ class Compiler(FixedLowering, NumpyLowering):
         raise self.error("expected a number", where)
 
     def truthy(self, value, where) -> ir.Node:
+        if isinstance(value, FloatNode):
+            return self.fl_truthy(value)
         if is_np(value):
             return self.np_truthy(value, where)
         if is_fixed_like(value):
