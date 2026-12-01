@@ -376,6 +376,14 @@ class FloatValue:
         return f"{self.ftype}({self})"
 
 
+def exp(x: FloatValue) -> FloatValue:
+    """e**x of a float in its own format: `softfloat`'s exponential (within 0.52 ulp of the exact value, exactly the algorithm
+    the hardware runs; docs/FLOAT.md). Not ``math.exp``, which is a double-precision Python float."""
+    if not isinstance(x, FloatValue):
+        raise TypeError("siliconize.exp takes a Float value (Float16, BFloat16, Float32, ...)")
+    return FloatValue(x.ftype, softfloat.python_op(x.ftype.fmt, "exp", x.bits))
+
+
 # -- the IR operation `fop` ---------------------------------------------------------------------------------------
 
 def result_type(attrs: dict) -> FloatType | None:

@@ -128,6 +128,57 @@ def test_a_single_operation_and_designs_without_loops_or_a_clock_are_not_shared(
     assert not float_units(graph) and "fop" not in {n.op for n in graph.live_nodes()}
 
 
+def test_a_float_unit_with_multipliers_takes_its_dsp_blocks_from_the_device_budget():
+    """The Float32 multiplier unit is four DSP blocks; the integer multipliers share what the device has left
+    (ice40up5k: 8 blocks; the five 16-bit products of the loop would need 5 more)."""
+    graph, _ = compile_file(PROGRAMS, "mixed_products", dict(clock=50, fit="ice40up5k"))
+    assert float_units(graph)["fop_mul_Float32"] == 2
+    assert any("4 DSP blocks in the float units" in n for n in graph.notes)
+    assert any("(4 used by float units): sharing 4 multipliers" in n for n in graph.notes)
+    assert len([u for u in graph.units if u.kind == "mul"]) == 4
+    graph, _ = compile_file(PROGRAMS, "mixed_products", dict(clock=50, fit="xc6slx9"))     # 16 blocks: all fit
+    assert float_units(graph)["fop_mul_Float32"] == 2 and "no sharing required" in "\n".join(graph.notes)
+
+
+def test_float_units_that_leave_no_dsp_block_for_the_multipliers_are_lowered():
+    """On a device whose blocks the float multiplier unit takes entirely (ice40up5k, two lanes: 4 per lane), the
+    design's own multipliers would have none: the float multiplications run on the shared integer multiplier instead
+    (the adder, which has no DSP block, stays a unit)."""
+    graph, compiler = compile_file(PROGRAMS, "mixed_products", dict(clock=50, fit="ice40up5k", lanes=2))
+    assert "fop_mul_Float32" not in float_units(graph) and [u for u in graph.units if u.kind == "mul"]
+    inputs, _ = generate_inputs(graph, 30, seed=4)
+    for args, w in zip(inputs, golden_outputs(compiler.module.mixed_products, graph, inputs)):
+        assert result(graph.run(*args)[0]) == w, args
+
+
+def test_a_second_float_unit_is_added_where_it_shortens_the_schedule_and_fits_the_device():
+    one, _ = compile_file(PROGRAMS, "wide_sum", dict(clock=50))             # no device: one unit per class
+    two, compiler = compile_file(PROGRAMS, "wide_sum", dict(clock=50, fit="xc6slx9"))
+    assert len(one.units) == 1 and len(two.units) == 2
+    assert two.blocks[1].cycles_per_iteration <= one.blocks[1].cycles_per_iteration // 2 + 1
+    assert any("more float units, 2 x add_Float32" in n for n in two.notes)
+    tiny, _ = compile_file(PROGRAMS, "wide_sum", dict(clock=50, fit="ice40up5k", lanes=8))   # 660 LUTs per lane
+    assert len(tiny.units) == 1
+    inputs, _ = generate_inputs(two, 60, seed=6)
+    for args, w in zip(inputs, golden_outputs(compiler.module.wide_sum, two, inputs)):
+        assert result(two.run(*args)[0]) == w, args
+
+
+def test_a_unit_that_saves_little_for_its_area_is_not_added():
+    """Eight independent additions: a second adder saves one cycle in nine (and a third nothing), not worth ~600 LUTs."""
+    graph, _ = compile_file(PROGRAMS, "tree_sum", dict(clock=50, fit="xc6slx9"))
+    assert len(graph.units) == 1 and not any("more float units" in n for n in graph.notes)
+
+
+@needs_sim
+def test_two_float_units_in_rtl(tmp_path):
+    c = steps.compile_design(PROGRAMS, "wide_sum", board="mojo_v3")
+    assert len([u for u in c.graph.units if u.kind == "fop"]) == 2 and not c.graph.warnings
+    inputs, _ = generate_inputs(c.graph, 60, seed=8)
+    write_design(tmp_path, c.graph, c.compiler.module.wide_sum, inputs)
+    check_rtl(tmp_path, "wide_sum")
+
+
 def test_float_unit_results_equal_python_across_loop_pipelining_and_lanes():
     """Units under modulo scheduling (II < iteration length) and under lanes: the reference model equals Python."""
     for name in ("products", "newton_recip", "convert_loop"):

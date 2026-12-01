@@ -155,3 +155,43 @@ def pulse_total(sample: In[UInt[8]], total: Out[UInt[16]]):
         yield
         acc = acc + Float32(sample.value)
         total.value = UInt[16](acc)
+
+
+def tree_sum(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32, f: Float32, g: Float32, h: Float32,
+             n: UInt[3]) -> Float32:
+    """Eight independent additions per iteration: a second adder would save one cycle in nine, too little for its area."""
+    acc = Float32(0.0)
+    i = 0
+    while i < n:
+        acc = acc + (((a + b) + (c + d)) + ((e + f) + (g + h)))
+        a = a + b
+        i += 1
+    return acc
+
+
+def wide_sum(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32, f: Float32, g: Float32, h: Float32,
+             n: UInt[3]) -> Float32:
+    """Sixteen independent additions per iteration: one adder is the bottleneck, two halve the iteration."""
+    acc = Float32(0.0)
+    i = 0
+    while i < n:
+        s1 = ((a + b) + (c + d)) + ((e + f) + (g + h))
+        s2 = ((a + c) + (b + d)) + ((e + g) + (f + h))
+        acc = acc + (s1 + s2)
+        a = a + b
+        i += 1
+    return acc
+
+
+def mixed_products(a: Float32, b: Float32, k: UInt[15], m: UInt[15], n: UInt[3]) -> Float32:
+    """Two float multiplications (one unit with DSP blocks) and several integer ones in one loop."""
+    x = a
+    y = b
+    p = UInt[15](0)
+    i = 0
+    while i < n:
+        x = x * b
+        y = y * a
+        p = UInt[15](p + k * m + k * i + m * i + k * k + m * m)
+        i += 1
+    return x + y + Float32(p)

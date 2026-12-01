@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal, getcontext
 from functools import lru_cache
 from string import Template
 
@@ -102,7 +103,7 @@ FLOAT8_E4M3FN = Format(4, 3, fn=True)
 ARITH = ("add", "sub", "mul", "div", "min", "max")
 COMPARE = ("lt", "le", "eq", "ne", "gt", "ge")
 UNARY = ("neg", "abs")
-OPS = ARITH + COMPARE + UNARY + ("sqrt", "from_int", "to_int", "convert")
+OPS = ARITH + COMPARE + UNARY + ("sqrt", "exp", "from_int", "to_int", "convert")
 
 
 def _steps(width: int) -> list[int]:
@@ -192,6 +193,10 @@ _INF = dict(
     sqrt="""\
     if aa == $INF:
         return a
+""",
+    exp="""\
+    if aa == $INF:
+        return 0 if (a >> $WM1) == 1 else a
 """,
     to_int="""\
     if aa == $INF:
@@ -298,6 +303,32 @@ $norm_a
     return rp_${TAG}_${WN}(0, (root << 1) | (1 if rem != 0 else 0), h - $BIAS - $M - $K - 1)
 """
 
+_EXP = """\
+def $name(a: UInt[$W]) -> UInt[$W]:
+    aa = a & $ABSMASK
+    if aa > $NANLIM:
+        return $QNAN
+$inf    sign = a >> $WM1
+    sig, e = sig_exp_$TAG(aa)
+    if e - $BIAS >= $IB:
+        return 0 if sign == 1 else $OVERFLOW
+    t = e - $BIAS - $M + $P
+    xf = (sig << min(max(t, 0), $SHL)) >> min(max(-t, 0), $M + 1)
+    prod = xf * $LOG2E
+    kabs = prod >> $FQ
+    frac = prod & $FMASK
+    neg = 1 if (sign == 1 and frac != 0) else 0
+    k = (-kabs - neg) if sign == 1 else kabs
+    fq = ($FQONE - frac) if neg == 1 else frac
+    fr = fq >> $FQSH
+    i = min(fr >> $RB, $IMAX)
+    r = fr & $RMASK
+    tab = $table
+    p = $c_top
+$horner    val = (tab[i] * p) >> $P
+    return rp_${TAG}_${WN}(0, val, k - $P)
+"""
+
 _COMPARE = """\
 def $name(a: UInt[$W], b: UInt[$W]) -> $ret:
     aa = a & $ABSMASK
@@ -338,6 +369,36 @@ $inf    sig, e = sig_exp_$TAG(aa)
 """
 
 
+EXP_INDEX_BITS = 4      # 2**(i/16) table of the exponential: the residual argument is below 2**-4
+
+
+def _exp_params(fmt: Format) -> dict:
+    """The constants of `exp`. x is converted to fixed point with P = m + 8 fraction bits, multiplied by log2(e) (Q bits) and
+    split into an integer k and a fraction f of P bits; 2**f = 2**(i/16) * 2**r (i the top 4 bits of f) with 2**r from a
+    Horner polynomial of the Taylor series of e**(r ln 2), all unsigned fixed point with P fraction bits."""
+    getcontext().prec = 120
+    ln2 = Decimal(2).ln()
+    p = fmt.m + 8
+    limit = ln2 * (fmt.bias + fmt.m + 2)               # |x| above this overflows / underflows to the last bit
+    ib = (int(limit) + 1).bit_length()
+    q = p + ib + 2
+    rb = p - EXP_INDEX_BITS
+    step = ln2 / (1 << EXP_INDEX_BITS)
+    degree, term, fact = 1, step, Decimal(1)
+    while term * step / (degree + 1) >= Decimal(2) ** -(p + 1):     # the first omitted Taylor term is below 2**-(P + 1)
+        degree += 1
+        term = term * step / degree
+    coeffs = [int((ln2 ** n / Decimal(_factorial(n)) * (1 << p)).to_integral_value()) for n in range(degree + 1)]
+    table = [int((Decimal(2) ** (Decimal(i) / (1 << EXP_INDEX_BITS)) * (1 << p)).to_integral_value()) for i in range(1 << EXP_INDEX_BITS)]
+    return dict(P=p, IB=ib, Q=q, RB=rb, FQ=p + q, FQSH=q, FQONE=1 << (p + q), FMASK=(1 << (p + q)) - 1, RMASK=(1 << rb) - 1, IMAX=(1 << EXP_INDEX_BITS) - 1,
+                SHL=max(ib - 1 - fmt.m + p, 0), LOG2E=int((1 / ln2 * (1 << q)).to_integral_value()), WN=p + 2, table=table,
+                c_top=coeffs[-1], coeffs=coeffs)
+
+
+def _factorial(n: int) -> int:
+    return 1 if n < 2 else n * _factorial(n - 1)
+
+
 def _parse_int_type(int_type: str | None) -> tuple[str, int]:
     mt = re.fullmatch(r"(SInt|UInt)\[(\d+)\]", (int_type or "").replace(" ", ""))
     if not mt:
@@ -374,6 +435,11 @@ def _body(fmt: Format, op: str, int_type: str | None, to: Format | None) -> tupl
         helpers.append(_round_pack(fmt, wn))
         top = Template(_SQRT).substitute(c, WN=wn, K=k, N=n, SHIFT=2 * k, TOP=2 * n - 2, inf=_inf(fmt, "sqrt", c),
                                          norm_a=_normalize("na", fmt.m + 1, "la"))
+    elif op == "exp":
+        ep = _exp_params(fmt)
+        helpers.append(_round_pack(fmt, ep["WN"]))
+        horner = "".join(f"    p = {ep['coeffs'][n]} + ((p * r) >> {ep['P']})\n" for n in range(len(ep["coeffs"]) - 2, -1, -1))
+        top = Template(_EXP).substitute(c | ep, horner=horner, inf=_inf(fmt, "exp", c), OVERFLOW=fmt.qnan if fmt.fn else fmt.inf)
     elif op in ("neg", "abs"):
         expr = f"a ^ {fmt.sign_mask}" if op == "neg" else f"a & {fmt.sign_mask - 1}"
         top = (f"def {c['name']}(a: UInt[{fmt.width}]) -> UInt[{fmt.width}]:\n"

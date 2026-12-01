@@ -44,6 +44,37 @@ So a half-precision root costs about as much as a half-precision adder, and a si
 a single-precision divider, with a long path (one compare-subtract per result bit): the compiler pipelines it for the
 board clock like any other operation, and it is the operation to share when several roots are needed.
 
+### Exponential
+
+`exp` (`siliconize.exp(x)` in programs, op `exp` in softfloat) is `e**x` in the format of `x`, for any `Format(e, m)`, in the
+same compilable integer subset like the other operations. It is **not correctly rounded**: it is
+within 0.52 ulp of the exact value for every format tested and equals the correctly rounded result for about 99.5% of the inputs
+(an error of at most 0.02 ulp more than rounding the exact value; `exp(0) = 1` exactly). `exp(+inf) = +inf`, `exp(-inf) = 0`, a
+NaN gives the canonical NaN, an argument above `ln(max)` is `+inf` (NaN for a `fn` format, which has no infinity) and below the
+half of the smallest subnormal 0; the result is subnormal where the exact value is. Python's `math.exp` is not offered (it is a
+double-precision Python float, and NumPy's `np.exp` is another algorithm): `siliconize.exp` is the one operation, and
+`python_op(fmt, "exp", bits)` runs the very text the hardware is built from.
+
+Algorithm, with `P = m + 8` fraction bits of working precision: the argument becomes a fixed-point number (`P` fraction bits;
+arguments of magnitude beyond `ln(2) * (bias + m + 2)` saturate at once) and is multiplied by `log2(e)` (`P + IB + 2` bits,
+`IB` the integer bits of that bound): the product is `k + f` with `k` an integer and `f` in `[0, 1)` (a negative argument
+takes the complement of the fraction and one off `k`). `2**f` is `T[i] * 2**r`: `i` the top four bits of `f`, `T[i] = 2**(i/16)`
+a 16-entry table, and `2**r` for `r < 1/16` a Horner polynomial of the Taylor series of `e**(r ln 2)` with all-positive
+coefficients and unsigned fixed point (degree 2 for float16 to 5 for float32: the first omitted term is below `2**-(P+1)`).
+The result `T[i] * 2**r * 2**k` goes through the shared rounding routine of the other operations (subnormals and overflow
+included). Accuracy against `math.exp` (`tests/test_float_exp.py`, `ulp` = unit in the last place of the result):
+
+| format | inputs | largest error | correctly rounded |
+|---|---|---|---|
+| float16 | all 65,536 patterns | 0.515 ulp | 99.50% |
+| bfloat16 | all 65,536 patterns | 0.520 ulp | 99.89% |
+| float32 | 32,000 random (wide range, near 0 and +-1e-3) | 0.516 ulp | 99.41% |
+
+Cost (`scripts/float_cost.py --ops exp`, whole combinational function, Yosys, Spartan-6): float16 414 LUT, 11 DSP48A1, path
+157.5 ns; bfloat16 362 LUT, 6 DSP, 128.6 ns; float32 1,079 LUT, 31 DSP, 241.1 ns. The multipliers (range reduction and the
+table and polynomial products) make it the largest float operation in DSP blocks: a Softmax of `n` entries unrolled needs `n`
+of them (docs/ML.md, "Float inference": LayerNorm, RMSNorm and Softmax).
+
 ### Float8E4M3FN
 
 The OCP 8-bit float of machine learning (`Float8E4M3FN`, `Format(4, 3, fn=True)`, as `float8_e4m3fn` in ml_dtypes): 1 sign
@@ -81,9 +112,9 @@ functions.
 * **The compiler**: the generated functions are compiled by the normal front end and checked Python = IR =
   Verilator RTL (lint clean) for every operation on float16 and float32 (plus add/mul/div/min on bfloat16, float64,
   Float[5,2], Float[3,4] and seven conversions), and Python = Yosys netlist simulation (Spartan-6, iCE40 UltraPlus,
-  ECP5 cell models) for float16 add/mul/div/lt/from_int/to_int and float32 add/mul/div/min. Known tool problem:
-  YoWASP Yosys 0.71 `synth_ice40` dies with `wasm trap: call stack exhausted` on float32 `div` (an expected failure in the
-  tests; Spartan-6 and ECP5 pass).
+  ECP5 cell models) for float16 add/mul/div/lt/from_int/to_int and float32 add/mul/div/min. YoWASP Yosys 0.71
+  `synth_ice40` dies with `wasm trap: call stack exhausted` (abc9, about 400 chained carry cells) on the combinational
+  float32 `div`; the synthesis helper repeats such a run with `-noabc`, which passes.
 
 `pytest -n 2 tests/test_softfloat.py`.
 
@@ -138,11 +169,25 @@ multipliers and dividers):
   only the small rest of the function is repeated. The multiplier of a lowered multiplication is the shared integer `mul`
   unit; with two or more float multiplications on a clock the whole multiplication (normalisation, rounding) is a
   float unit instead, and `multipliers=` does not apply to it (one unit per class and format).
-* **How many units.** One per class. The pipelined unit already takes an operation per cycle, so a second one would only
-  save the one-cycle queueing of independent operations, and the area is the point of sharing; the clock decides the depth
-  of the unit (a faster clock gives more stages and more cycles per iteration, as before). Not shared: designs without
+* **How many units.** One per class to begin with: the pipelined unit already takes an operation per cycle, so a second
+  one only saves the queueing of independent operations (and the clock decides the depth of the unit: a faster clock gives
+  more stages and more cycles per iteration, as before). When the schedule is bound by the unit (many independent
+  operations of one class per iteration) and the device has room, the compiler adds units, from the program and the device
+  alone (no flag): it tries one more unit for every class with more operations than units, keeps the one that improves
+  *cycles of a loop iteration x estimated LUTs of the float units* most (two units that halve the cycles qualify; two units
+  that save one cycle in nine do not), and repeats. Limits: the units' estimated LUTs (the unit graph's result bits x 0.3,
+  `scheduling.LUTS_PER_BIT`, calibrated on the Yosys counts above) stay within half of the device's LUTs per lane
+  (`scheduling.FLOAT_LUT_SHARE`; the rest is the FSM, multiplexers, the program's own logic and the wrapper) and their DSP
+  blocks within what the multipliers leave. Without a device (`fit` unset) there is one unit per class. The compile report
+  says `more float units, 2 x add_Float32 (a loop iteration takes 8 cycles instead of 16; ...)`. Not shared: designs without
   loops (combinational and pipelined designs keep one pipeline per operation, and their Verilog is unchanged), designs
   without a clock (one-cycle phases), stream and cycle-level designs.
+* **DSP blocks.** The multipliers inside a unit (a Float32 multiplier is 4 DSP blocks on a Spartan-6, a Float16 one 1) are
+  counted in the device's budget (`fit`, per lane), once per unit: the integer multipliers (`mul`) share what is left
+  (`xc6slx9: 5 of 16 DSP blocks needed (4 used by float units)`, the compile report names the 4). A unit class whose DSP
+  blocks do not fit is lowered (the class with the most blocks first), its multiplications then share the integer
+  multipliers; when the units leave no block for even one of the design's own multipliers, every class with multipliers
+  is lowered (the adders stay units) and the usual one-multiplier error applies if that does not fit either.
 * **Exactness.** The unit computes the same function as the lowered copy (it is the same compiled function). The
   reference model evaluates a unit's operation at its result phase from the operands of its first phase, like the other
   multi-cycle units, and every design is checked Python = float-level IR = scheduled model = Verilator RTL
@@ -174,6 +219,16 @@ not run).
 compile to byte-identical Verilog (compared before and after on float_axpy, the Newton and `products` loops without a clock,
 gcd, fir, horner, mlp_shared, digit_sum, gcd_lanes, a float dot product and two stream designs).
 
-**Limits.** The DSP blocks inside a float multiplier unit are not counted in the device's multiplier budget (`fit`); with
-one unit per class and format a device has to be tiny, or the design to use many formats, for this to matter. A float
-loop with the clock unset has no units. A second unit per class when the device has the room is not built.
+**Streams with a recurrence.** A float register updated inside a `Stream` design (a running sum, a moving average) takes
+`k` cycles per element (`docs/TIMING.md`). The part of the update that does not read the register is hoisted into a front
+pipeline at one element per cycle, found from the registers' cone in the graph (no flag), so `k` is the latency of the
+state-dependent part only: `acc = acc + x * 0.5` in Float16 goes from 10 to 6 cycles per element (Yosys: 1,157 -> 1,214
+LUTs for the full Mojo V3 design, +5%). The float add is one operation on both operands (alignment by the exponent
+difference), so for `acc + x` and `y + (x - y) * 0.25` almost nothing is independent of the register and the interval
+stays 7 and 19 cycles; there is no front pipeline then.
+
+**Limits.** A float loop with the clock unset has no units. The LUT estimate for a further unit is a rough count of the
+unit graph, not the vendor tool's. A class is only duplicated, never split further (a unit is the whole operation);
+`tests/float_loop_programs.py:wide_sum` (16 independent Float32 additions per iteration) is the case where two adders pay:
+a loop iteration 16 -> 8 cycles, 127.8 -> 75.4 cycles per call (xc6s, board flow), 1653 -> 2605 LUTs (Yosys, bare
+design); Newton and the other designs above keep one unit per class (nothing is independent enough to pay for a second).

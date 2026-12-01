@@ -32,3 +32,12 @@ def weighted_sum16(xs: Stream[Float16]) -> Stream[Float16]:
     for x in xs:
         acc = acc + x * 0.5
         yield acc
+
+
+def weighted_sum_scaled16(xs: Stream[Float16]) -> Stream[tuple[Float16, Float16]]:
+    """Also yields the scaled element itself: a yield that does not depend on the register."""
+    acc = Float16(0.0)
+    for x in xs:
+        w = x * 0.5
+        acc = acc + w
+        yield acc, w

@@ -300,6 +300,15 @@ result leaves the datapath, and the end marker loads the initial values. Float32
 (Spartan-6 model); Float32 moving average: 19; a stream without a register stays at one element per cycle. A recurrence
 whose update fits the period keeps its single-cycle update (byte-identical Verilog).
 
+The work that does not read the registers (the product `w * x` of `acc = acc + w * x`, a yield that depends on the
+element only) is not part of the recurrence: the compiler takes the cone of the registers from the graph and cuts
+everything outside it into a *front* pipeline (`<top>_front`, one element per cycle, one global enable). The front's
+results enter the recurrence (`<top>_yield`) behind its registers, so the initiation interval is the latency of the
+state-dependent part alone; `in_ready` is the front's (it stalls while the recurrence is busy and nothing is lost).
+The front is used only when it makes the interval shorter. Float16 `acc + x * 0.5`: 10 -> 6 cycles per element (5
+more cycles of latency); the Float32 running sum and moving average have nothing but the operand classification
+outside the recurrence and keep 7 and 19.
+
 ## 7. Pipelined loops (modulo scheduling)
 
 A hardware loop whose iteration takes D+1 > 1 cycles (phases from `--clock`, shared units, RAM reads) is also scheduled

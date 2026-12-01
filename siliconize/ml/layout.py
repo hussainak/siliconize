@@ -33,7 +33,7 @@ the later loops read it there, so the tensors cost no registers or multiplexers 
 whatever the tensor sizes. Wiring (Transpose, Slice) is address arithmetic in the reading loop.
 
 M14.9: a float model (``weight_format=``, floatmodel.py) follows the same rule (``_place``) over its Dense, Conv and pooling
-layers: unrolled, one float multiplier and adder per weight use (``FLOAT_COST``); as a loop (``folded._fconv``, ``_fpool``) one
+layers (M14.13: its LayerNorm, RMSNorm and Softmax are unrolled units that count toward the LUTs but have no loop form): unrolled, one float multiplier and adder per weight use (``FLOAT_COST``); as a loop (``folded._fconv``, ``_fpool``) one
 multiply-add or comparison per iteration with the weights in a ROM of ``weight_bits`` words in block RAM. The format is never
 changed to make a model fit; one that does not fit even as loops is reported (``floatmodel.ModelDoesNotFit``).
 
@@ -336,7 +336,7 @@ def float_costs(fm, dev: dict) -> tuple:
     blocks of `weight_bits` words. A later loop of the same kind costs `REPEAT_SHARE` of the first (the scheduler shares
     the multiplier)."""
     from .floatmodel import FLOAT_COST
-    from .graph import Conv2D, Dense
+    from .graph import AvgPool, Conv2D, Dense, MaxPool
 
     cost, block = FLOAT_COST[fm.weight_format], dev["ram_block_bits"]
     stages, logic, in_ram, need, seen = [], {}, {}, {}, set()
@@ -347,10 +347,14 @@ def float_costs(fm, dev: dict) -> tuple:
             logic[id(layer)] = uses["mul"] * cost["mul"] + uses["add"] * cost["add"]
             loop = cost["loop"] + cost["mul"] + cost["add"]
             need[id(layer)] = -(-layer.weight.size * fm.weight_bits // block) * block
-        else:
+        elif isinstance(layer, (MaxPool, AvgPool)):
             logic[id(layer)] = uses["cmp"] * cost["cmp"] + uses["add"] * cost["add"] + uses["mul"] * cost["mul"]
             loop = cost["loop"] + (cost["cmp"] if uses["cmp"] else cost["add"] + cost["mul"])
             need[id(layer)] = 0
+        else:                                   # LayerNorm, RMSNorm, Softmax: no loop form (its cost is the same in both)
+            logic[id(layer)] = in_ram[id(layer)] = sum(n * cost[kind] for kind, n in uses.items())
+            need[id(layer)] = 0
+            continue
         in_ram[id(layer)] = round(loop * REPEAT_SHARE) if type(layer) in seen else loop
         if id(layer) in from_input:             # the ports are read through a multiplexer and registered (`tensor_luts`)
             in_ram[id(layer)] += cost["input"] * fm.in_features

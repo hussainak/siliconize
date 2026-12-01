@@ -3,6 +3,48 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-02
+
+Float units sized to the device, faster recurrent float streams, float LayerNorm / RMSNorm / Softmax and `exp`. On a
+Spartan-6 board (Mojo V3) all 63 reference designs pass, bit-exact against Python.
+
+### Added
+
+* Float units and the device budget: the DSP blocks inside shared float units (a Float32 multiplier unit is 4 on a
+  Spartan-6) are counted in the device's DSP budget (`fit`), and the integer multipliers share what is left; the
+  compile report says how many the units use. A class whose blocks do not fit is lowered to the shared integer
+  multipliers.
+* A second (or further) unit of a float class when the loop is bound by it and the device has room: the compiler tries one
+  more unit per class and keeps those that improve the loop iteration's cycles x the units' estimated LUTs, within half
+  of the device's LUTs and the DSP blocks left. No flag; without a device there is one unit per class. A loop iteration of
+  16 independent Float32 additions goes from 16 to 8 cycles with two adders (127.8 -> 75.4 cycles per call).
+  Designs that do not gain stay byte-identical, except that a design whose float units hold DSP blocks gets one more
+  line in its schedule report.
+* Float inference (`weight_format=`) does LayerNorm, RMSNorm and Softmax (last axis, optional mask; a final Softmax leaves the
+  class to its scores). Fixed rounding order, bit-exact NumPy reference (`FloatModel.forward`), unrolled units counted by
+  `choose_layout`. int8 output is unchanged.
+* `siliconize.exp(x)`: the float exponential of any `Float[E, M]` (softfloat op `exp`), within 0.52 ulp of the exact value, the
+  same integer algorithm in Python and hardware (docs/FLOAT.md).
+
+### Changed
+
+* Stream designs with a recurrence longer than the clock: the work that does not read the registers (e.g. the product
+  `w * x` in `acc = acc + w * x`) now runs in a front pipeline at one element per cycle, found from the registers' cone in
+  the graph, so the initiation interval is the latency of the state-dependent part only. Float16 `acc + x * 0.5`: 10 -> 6
+  cycles per element. Designs with nothing to hoist (the Float32 running sum and moving average) and all other streams
+  are byte-identical.
+
+### Fixed
+
+* Yosys synthesis for iCE40 no longer fails on very long combinational carry paths (a Float32 divider): YoWASP Yosys
+  0.71 overflows its stack in the abc9 pass, so a crashed `synth_ice40` run is repeated with `-noabc`.
+* Verilog emission: a right shift of an unsigned wire is written as the logical shift `x >> k` instead of
+  `$signed({1'b0, x}) >>> k` (the same value). Verilator 5.49 evaluated the signed form wrongly when a 32-bit product above
+  2**31 was shifted and the result summed (Icarus was right). Generated Verilog of designs with unsigned right shifts changes
+  textually (38 of the snapshot designs), not in meaning.
+
 ## [0.6.0] - 2026-12-02
 
 Smaller and faster floating point. On a Spartan-6 board (Mojo V3), every result equals Python: a float16 neural network

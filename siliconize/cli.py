@@ -412,6 +412,11 @@ def _main_stream(args, c, out, clock_mhz) -> int:
         print(f"  register update: does not fit one clock period (a loop-carried dependency): "
               f"{sd.update_plan.latency} cycles per element (initiation interval {sd.update_plan.latency}), "
               "back-pressure through in_ready")
+        if graph.front_plan is not None:
+            print(f"  front pipeline: the work that does not read the registers runs ahead at one element per cycle "
+                  f"({graph.front_plan.latency} cycles), timing: {graph.front_plan.summary()}")
+            for w in graph.front_plan.warnings:
+                print(f"warning: {w}", file=sys.stderr)
     elif graph.state:
         print(f"  register update (one cycle per element): estimated {sd.update_ns:.1f} ns")
         if sd.update_warning:

@@ -753,8 +753,9 @@ fm.fit_estimate(layout.board_device("<board>"))   # the layout's LUT / DSP / RAM
 ```
 
 **Layers.** Dense, Conv (any stride and padding), MaxPool, AvgPool, ReLU, Flatten/Reshape, Add (two activations or a
-constant) and a final Argmax. Anything else (Softmax, LayerNorm, lookup-table activations, recurrent layers, Concat,
-attention ...) is refused in float mode with an error naming the layer; import it with the default int8 flow instead.
+constant), LayerNorm, RMSNorm, Softmax (last axis, optional mask; M14.13, below) and a final Argmax. Anything else
+(lookup-table activations, recurrent layers, Concat, attention, a Dense layer applied per row ...) is refused in float mode with
+an error naming the layer; import it with the default int8 flow instead.
 `calib_x` is not used (floats need no calibration; it is only the signature shared with the int8 import).
 
 **Arithmetic (the order is part of the golden model).** `acc = bias`; then for each input in order (Dense: 0, 1, ...;
@@ -766,6 +767,28 @@ logit. The module's top function takes one port per feature (raw features, round
 bfloat16 that is 8 significant bits) and returns one port per logit plus the class index. `FloatModel.forward` repeats
 this in NumPy (float64 arithmetic, rounded to the format after every operation: exact for these formats) and the tests
 check it equals the generated module for every format and layer.
+
+**LayerNorm, RMSNorm and Softmax (M14.13).** Per row of the last axis (`f` features), every operation rounded to the format
+(round to nearest even), sums left to right, in this fixed order (`FloatModel.forward` repeats it in NumPy, bit-exact with the module):
+
+* LayerNorm: `mean = sum(x) / f`, `d = x - mean`, `inv = 1 / sqrt(sum(d * d) / f + eps)`, `y = (d * inv) * weight + bias`;
+  RMSNorm: `inv = 1 / sqrt(sum(x * x) / f + eps)`, `y = (x * inv) * weight`. `eps`, `f`, the weights and biases are rounded to the
+  format first; division and square root are the correctly rounded `div` / `sqrt` of softfloat. Squares overflow float16 beyond
+  |x - mean| = 256: use bfloat16 or float32 (or scale the activations) for such data.
+* Softmax: `best` = first largest entry, `e = exp(x - best)` with `siliconize.exp` (the float exponential of `docs/FLOAT.md`, within
+  0.52 ulp), `p = e * (1 / sum(e))`. The mask (constant, as in the int8 model) leaves entries out: their probability is exactly 0,
+  a row with nothing kept gives zeros. Only the last axis is done (another axis is refused by name).
+* A Softmax that is the last layer leaves the class to its scores, as in the int8 models: the class is the first largest score,
+  and `write(outputs="class")` does not build the Softmax at all (the model's cost estimate still counts it).
+
+These stages are unrolled (one unit per operation: no loop form yet), so `layout.choose_layout` counts their units
+(`FLOAT_COST`: div, sqrt and exp measured with `scripts/float_cost.py`) in the LUTs and they never become loops; the exponential is
+414 LUTs and 11 DSP blocks in float16 (362 / 6 in bfloat16, 1,079 / 31 in float32), so an unrolled Softmax of `n` entries costs `n`
+of them and a model with one will not fit a small device (`fit_estimate` reports the DSP blocks). Tests
+(`tests/test_ml_float_norm.py`): Python module = NumPy reference for a Dense-LayerNorm-Softmax MLP, a convolution with an RMSNorm over
+the rows of the feature map, and a causally masked Softmax, in float16, bfloat16 and float32; Python = IR = Verilator RTL on small
+models in float16; accuracy against the float64 graph (largest output error on the test models: float16 below 5e-3, bfloat16 below
+4e-2, float32 below 2e-6).
 
 **Layout: loops, like int8 (M14.9).** The layers are placed by the same rule as the int8 ones, `layout.choose_layout`, from the
 target device's LUTs and block RAM (`--board` gives the device, `layout.board_device`; without one the largest known device is

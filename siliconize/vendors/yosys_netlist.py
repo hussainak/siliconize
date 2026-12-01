@@ -30,7 +30,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..tools import VERILATOR_BUILD, ToolResult, _run, find_iverilog, find_verilator, find_yosys, find_yosys_datdir
+from ..tools import VERILATOR_BUILD, ToolResult, _run, find_iverilog, find_verilator, find_yosys, find_yosys_datdir, run_yosys
 
 
 @dataclass(frozen=True)
@@ -197,7 +197,7 @@ def synthesize_netlist(build_dir: Path, design: str, top: str, family: str, work
     shutil.copy(Path(build_dir) / design, work / design)
     script = (f"read_verilog {design}; {fam.synth.format(top=top)}; "
               f"delete t:$scopeinfo; opt_clean -purge; stat; write_verilog -noattr {netlist}")
-    code, out = _run([*find_yosys(), "-q", "-l", "synth.log", "-p", script], work)
+    code, out = run_yosys(script, work, "synth.log")
     log_path = work / "synth.log"
     log = log_path.read_text() if log_path.exists() else out
     if code != 0 or not (work / netlist).exists():

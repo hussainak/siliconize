@@ -1,6 +1,6 @@
 # Roadmap
 
-siliconize is early software (version 0.6). This page lists what is known to be missing and what
+siliconize is early software (version 0.7). This page lists what is known to be missing and what
 would make the project more useful. It is a list of intentions, not a promise of dates.
 
 ## Model import: what 0.2 and 0.3 delivered and what is next
@@ -15,9 +15,9 @@ element-wise, norm and Softmax stages as loops. Next:
 
 * **Larger transformers.** Faster inference by sharing fewer stages on bigger devices, and models whose activations
   exceed on-chip RAM.
-* **Floating point, next.** The DSP blocks inside shared float multipliers counted in the device's DSP budget; a second
-  float unit when the device has room; state-independent float work in a recurrent stream moved out of the per-element
-  loop; float layers beyond Dense / Conv / pooling (normalisation, Softmax) for float inference.
+* **Floating point, next.** Float LayerNorm / RMSNorm / Softmax as loops (today they are unrolled, so a float Softmax
+  model needs a larger device than the XC6SLX9); a per-row float Dense for full float transformer blocks; the float
+  adder restructured so a running sum's recurrence is shorter (a Float32 accumulation stream takes 7 cycles per element).
 * **SDRAM on silicon.** The SDR SDRAM weight streaming (ULX3S, MAX1000) is verified in simulation only.
 * **Keras `MultiHeadAttention`** and the TFLite and JAX attention patterns.
 * **DDR3 and PSRAM controllers**, for boards that have no SDR SDRAM.

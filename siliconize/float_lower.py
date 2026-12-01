@@ -229,10 +229,18 @@ class FloatLowering:
             return None
 
     def fl_lower_call(self, e: ast.Call, env: dict):
-        """``Float32(x)`` / ``np.float32(x)`` conversions and ``math.sqrt(x)`` of a float; NotImplemented if `e` is
+        """``Float32(x)`` / ``np.float32(x)`` conversions, ``math.sqrt(x)`` and ``siliconize.exp(x)`` of a float; NotImplemented if `e` is
         neither."""
         t = self.fl_type_of(e.func, env)
         if t is None:
+            if (isinstance(e.func, (ast.Name, ast.Attribute)) and not any(isinstance(n, ast.Name) and n.id in env
+                                                                          for n in ast.walk(e.func))
+                    and self.fl_global(e.func) is fl.exp and len(e.args) == 1 and not e.keywords):
+                v = self.lower_expr(e.args[0], env)
+                if not isinstance(v, FloatNode):
+                    raise self.error("exp is only supported for float values (Float16, Float32, ...)", e)
+                self.fl_unambiguous(v, e)
+                return FloatNode(self.fop("exp", v.ftype, v.node), v.ftype)
             if (isinstance(e.func, (ast.Name, ast.Attribute)) and not any(isinstance(n, ast.Name) and n.id in env
                                                                           for n in ast.walk(e.func))
                     and self.fl_global(e.func) is math.sqrt and len(e.args) == 1 and not e.keywords):

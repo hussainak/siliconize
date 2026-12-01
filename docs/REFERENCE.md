@@ -540,6 +540,11 @@ floats are described under "Arrays of floats" below.
   square root is correctly rounded too, and a negative input is NaN (NumPy warns, the hardware returns the canonical
   NaN, which is what the golden model compares). `np.sqrt` of integers (NumPy computes it in float64) is refused:
   convert first, `np.sqrt(x.astype(np.float32))`.
+* Exponential: `from siliconize import exp`, `exp(x)` of a `Float[E, M]` value, in its own format, within 0.52 ulp of the exact
+  `e**x` (not always the correctly rounded value; algorithm, accuracy and cost in [FLOAT.md](FLOAT.md#exponential)). It is
+  siliconize's own function, not `math.exp` (a double-precision Python float) or `np.exp` (NumPy's algorithm differs): the
+  Python function and the hardware run the same integer algorithm, so they agree bit for bit. `exp(+inf) = +inf`, `exp(-inf) = 0`,
+  an overflow is `+inf` and an underflow 0, NaN gives the canonical NaN.
 * `SInt[N](x)` / `UInt[N](x)` convert to an integer: truncate towards zero, NaN becomes 0, out of range and
   infinities saturate at the type's range (unlike the wrapping cast of an integer). `int(x)` is the same with
   `SInt[32]`, like the `int` annotation (not available for `np.float*`, whose Python `int()` raises on NaN).

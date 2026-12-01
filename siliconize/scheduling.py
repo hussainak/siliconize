@@ -687,10 +687,27 @@ def _family(opts: Options) -> timing.Family:
     return timing.family(opts.family or (DEVICES[opts.fit]["family"] if opts.fit else "spartan6"))
 
 
+class DspShortage(ValueError):
+    """The device has too few DSP blocks left for one multiplier of the design (after the float units')."""
+
+
 def apply(graph: Graph, opts: Options) -> Graph:
     """Schedule `graph` with `opts`; returns it unchanged when there is nothing to do (float operations are lowered
-    to integer logic first, except those that run on shared units, see float_units)."""
-    graph = fl.lower_graph(graph, float_units(graph, opts))
+    to integer logic first, except those that run on shared units, see float_units).  When the float units leave
+    too few DSP blocks for the design's own multipliers, the float operations are lowered after all: their
+    multiplications then share the integer multiplier units (float_units, `dsp=False`)."""
+    units = float_units(graph, opts)
+    try:
+        return _apply(graph, opts, units)
+    except DspShortage:
+        fabric = float_units(graph, opts, dsp=False)
+        if fabric == units:
+            raise
+        return _apply(graph, opts, fabric)
+
+
+def _apply(graph: Graph, opts: Options, units: frozenset) -> Graph:
+    graph = fl.lower_graph(graph, units)
     if getattr(graph, "is_stream", False):  # stream designs: --clock pipelines their yield datapath
         # (`fit`, e.g. the board's device by default, is a budget, not a request: streams do not share units, and
         # the vendor tool reports a design that needs more DSP blocks than the device has)
@@ -714,23 +731,39 @@ def apply(graph: Graph, opts: Options) -> Graph:
         limits["div"] = opts.dividers
     limits.update({c: 1 for c in counts if c not in ("mul", "div")})   # float units (float_units): one each
     notes = []
+    dsp_free = None       # DSP blocks the device leaves per lane after the float units and the multipliers
+    floats: dict[str, Node] = {}
+    fdsp = 0
+    if opts.fit is not None:
+        dsp_free = DEVICES[opts.fit]["dsp"] // opts.lanes
+        floats = _float_examples(graph, blocks)
+        fdsp = sum(_float_dsps(n, fam) for n in floats.values())
+        if fdsp:
+            notes.append(f"{opts.fit}: {fdsp} DSP blocks in the float units (one unit per class)")
+        dsp_free -= fdsp
     if opts.fit is not None and "mul" not in limits:
-        budget = DEVICES[opts.fit]["dsp"] // opts.lanes
+        budget = dsp_free
         muls = _resource_nodes(graph, blocks)["mul"]
         need = sum(dsp_count(n, fam) for n in muls)
+        left = f" ({fdsp} used by float units)" if fdsp else ""
         if need > budget:
             costs = sorted((dsp_count(n, fam) for n in muls), reverse=True)
             if budget < costs[0]:
-                raise ValueError(f"{graph.name}: one multiplier needs {costs[0]} DSP blocks, more than the "
-                                 f"{budget} available per lane on {opts.fit}")
+                raise DspShortage(f"{graph.name}: one multiplier needs {costs[0]} DSP blocks, more than the "
+                                  f"{budget} available per lane on {opts.fit}{left}")
             # Units are as wide as the widest operation bound to them, so n units cost at most the n most
             # expensive operations: take the most units whose worst case fits (one wide operation among
             # many narrow ones must not shrink every unit to the wide one's size).
             limits["mul"] = max(n for n in range(1, len(costs) + 1) if sum(costs[:n]) <= budget)
+            dsp_free = budget - sum(costs[:limits["mul"]])
             notes.append(f"{opts.fit}: {need} DSP blocks needed, {DEVICES[opts.fit]['dsp']} available"
-                         f"{f' ({budget} per lane)' if opts.lanes > 1 else ''}: sharing {limits['mul']} multipliers")
+                         f"{f' ({budget} per lane)' if opts.lanes > 1 else ''}{left}: sharing {limits['mul']} multipliers")
         else:
+            dsp_free = budget - need
             notes.append(f"{opts.fit}: {need} of {DEVICES[opts.fit]['dsp']} DSP blocks needed, no sharing required")
+    elif dsp_free is not None:      # multipliers= given: the units are as wide as the widest operations
+        dsp_free -= sum(sorted((dsp_count(n, fam) for n in _resource_nodes(graph, blocks)["mul"]),
+                               reverse=True)[:limits["mul"]])
     if not seq and not limits:
         # A combinational design is already fully pipelined (one input per cycle); timing-driven
         # pipelining of datapaths is the job of the pipelining pass, not of this scheduler.
@@ -738,6 +771,16 @@ def apply(graph: Graph, opts: Options) -> Graph:
     budget = math.inf if not opts.clock else phase_budget(opts.clock, fam)
     # The select decode depends on the width of the state register, which the schedule itself decides: schedule
     # on a copy, read the number of states, and schedule again for that width (a few rounds at most).
+    bits = _state_bits(graph, opts, fam, limits, budget, counts)
+    if floats and budget < math.inf and opts.fit is not None:
+        _add_float_units(graph, opts, fam, limits, budget, counts, floats, notes, dsp_free, bits)
+        bits = _state_bits(graph, opts, fam, limits, budget, counts)
+    return _build(graph, opts, fam, limits, budget, blocks, counts, notes, bits)
+
+
+def _state_bits(graph, opts, fam, limits, budget, counts) -> int:
+    """Width of the FSM state register of the schedule: it decides the select decode the schedule is priced for, so
+    schedule on a copy, read the number of states, and schedule again for that width (a few rounds at most)."""
     bits = 1
     if limits and budget < math.inf:
         for _ in range(3):
@@ -748,7 +791,88 @@ def apply(graph: Graph, opts: Options) -> Graph:
             if need <= bits:
                 break
             bits = need
-    return _build(graph, opts, fam, limits, budget, blocks, counts, notes, bits)
+    return bits
+
+
+def _float_examples(graph, blocks) -> dict[str, Node]:
+    """One ``fop`` node of every float unit class of the (lowered) graph."""
+    return {c: ns[0] for c, ns in _resource_nodes(graph, blocks).items() if c not in ("mul", "div")}
+
+
+LUTS_PER_BIT = 0.3
+
+
+@functools.lru_cache(maxsize=None)
+def _unit_cost(ftype, kind, int_type, dst, family) -> tuple[int, int]:
+    """(DSP blocks, estimated LUTs) of one unit of a float class: the multipliers of its soft-float function (as the
+    delay model splits them), and LUTS_PER_BIT LUTs per result bit of its other operations (the vendor tool packs
+    several into one LUT; the factor is from the Yosys counts of docs/FLOAT.md: Float16 add 0.31, Float32 add 0.34,
+    Float16 / Float32 multiplier 0.20 / 0.26 of the result bits; a rough estimate, siliconize.fit has the real one)."""
+    fam = timing.family(family)
+    dsps = luts = 0
+    for m in fl.unit_graph(ftype, kind, int_type, dst).live_nodes():
+        if m.op == "mul":
+            dsps += dsp_count(m, fam)
+        elif m.op not in ("input", "const", "cast", "slice", "concat"):
+            luts += m.width
+    return dsps, round(luts * LUTS_PER_BIT)
+
+
+def _unit_cost_of(n: Node, fam) -> tuple[int, int]:
+    a = n.attrs
+    return _unit_cost(a["ftype"], fl.unit_kind(a), a.get("int_type"), a.get("dst"), fam.name)
+
+
+def _float_dsps(n: Node, fam) -> int:
+    return _unit_cost_of(n, fam)[0]
+
+
+# The share of a device's LUTs the float units may take: the rest is for the FSM, its operand multiplexers and
+# registers, the integer logic of the program and the board wrapper.
+FLOAT_LUT_SHARE = 0.5
+
+
+def _cycles(g) -> int:
+    """Cycles of one iteration of every loop (the entry block runs once)."""
+    return sum(b.cycles_per_iteration for b in g.blocks if b.kind == "loop")
+
+
+def _add_float_units(graph, opts, fam, limits, budget, counts, floats, notes, dsp_free, bits) -> None:
+    """Give a float class a further unit while that shortens the schedule and fits the device (limits is updated).
+
+    A pipelined unit takes an operation every cycle, so a second unit only helps where operations of the class are
+    ready in the same cycle (independent work in one loop body), and it costs the unit's LUTs and DSP blocks again.
+    Greedy: try one more unit for every class with more operations than units and keep the one that improves cycles x
+    estimated unit LUTs the most (a unit must pay for its area: 2 units that halve the cycles do, 2 units that save
+    one cycle in nine do not; a tie counts, the rest of the design is the same), repeating while one improves it, the
+    units' estimated LUTs stay within FLOAT_LUT_SHARE of the device's (per lane) and their DSP blocks within what the
+    multipliers leave."""
+    cost = {c: _unit_cost_of(n, fam) for c, n in floats.items()}
+    luts_free = DEVICES[opts.fit]["luts"] // opts.lanes * FLOAT_LUT_SHARE - sum(cost[c][1] for c in floats)
+
+    def cycles(lim):
+        trial = copy.deepcopy(graph)
+        return _cycles(_build(trial, opts, fam, lim, budget, _block_roots(trial), counts, [], bits))
+
+    first = best = cycles(limits)
+    area = sum(cost[c][1] * limits[c] for c in floats)
+    while True:
+        tries = []
+        for c in floats:
+            if limits[c] < counts[c] and cost[c][0] <= dsp_free and cost[c][1] <= luts_free:
+                t = cycles({**limits, c: limits[c] + 1})
+                if t * (area + cost[c][1]) <= best * area and t < best:
+                    tries.append((t * (area + cost[c][1]), t, c))
+        if not tries:
+            break
+        _, t, c = min(tries)
+        limits[c] += 1
+        best, dsp_free, luts_free, area = t, dsp_free - cost[c][0], luts_free - cost[c][1], area + cost[c][1]
+    extra = {c[4:]: limits[c] for c in floats if limits[c] > 1}
+    if extra:
+        notes.append(f"{opts.fit}: more float units, {', '.join(f'{k} x {c}' for c, k in sorted(extra.items()))} "
+                     f"(a loop iteration takes {best} cycles instead of {first}; "
+                     f"{round(luts_free)} estimated LUTs and {dsp_free} DSP blocks left for them)")
 
 
 # -- shared float units -------------------------------------------------------------------------------
@@ -774,7 +898,7 @@ def float_plan(n: Node, opts: Options, fam, sources: float, state_bits: int):
                            _unit_input_delay(n, sources, state_bits, fam))
 
 
-def float_units(graph, opts: Options) -> frozenset:
+def float_units(graph, opts: Options, dsp: bool = True) -> frozenset:
     """The unit classes (floats.unit_class: operation and format) of the float operations that run on a shared unit.
 
     In a design with hardware loops and a clock, the operations of one class are the same logic many times over (a
@@ -784,7 +908,11 @@ def float_units(graph, opts: Options) -> frozenset:
     does not fit one clock cycle (the unit has two or more stages); an operation that fits one phase (a compare in a
     small format) stays inline logic, as does everything without loops or without a clock.  A division stays lowered
     too: its array divider would be the whole unit (2,400 LUTs for a Float32), while lowered, its divisions run on the
-    shared iterative divider (one unit, a few LUTs, see mc_geometry) and only the small rest is repeated."""
+    shared iterative divider (one unit, a few LUTs, see mc_geometry) and only the small rest is repeated.
+
+    The multipliers inside a unit are DSP blocks of the device (`fit`, per lane): the classes with the most are left
+    out (lowered) while the units need more blocks than the device has; `dsp=False` leaves out every class with
+    multipliers (apply falls back to that when the design's own multipliers find no block left)."""
     if not (opts.clock and getattr(graph, "stages", None)) or getattr(graph, "is_stream", False):
         return frozenset()
     fam = _family(opts)
@@ -792,8 +920,19 @@ def float_units(graph, opts: Options) -> frozenset:
     for n in graph.live_nodes():
         if n.op == "fop":
             groups.setdefault(fl.unit_class(n.attrs), []).append(n)
-    return frozenset(c for c, ns in groups.items()
-                     if len(ns) > 1 and not _divides(ns[0]) and float_plan(ns[0], opts, fam, len(ns), 1).latency > 1)
+    shared = {c: ns[0] for c, ns in groups.items()
+              if len(ns) > 1 and not _divides(ns[0]) and float_plan(ns[0], opts, fam, len(ns), 1).latency > 1}
+    if not dsp:
+        shared = {c: n for c, n in shared.items() if not _float_dsps(n, fam)}
+    elif opts.fit is not None:
+        # a unit's multipliers are DSP blocks of the device: while the units need more than it has, drop the class with
+        # the most of them (its operations are lowered, and their multiplications share the integer multipliers)
+        free = DEVICES[opts.fit]["dsp"] // opts.lanes
+        for c in sorted(shared, key=lambda c: -_float_dsps(shared[c], fam)):
+            if sum(_float_dsps(n, fam) for n in shared.values()) <= free:
+                break
+            del shared[c]
+    return frozenset(shared)
 
 
 def _divides(n: Node) -> bool:
@@ -1019,7 +1158,8 @@ def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_b
                 mc_nodes[n.id] = cls
         for cls, nodes in found.items():      # float units: the pipelined soft-float function
             if cls not in ("mul", "div"):
-                g.mc[cls] = _float_geometry(float_plan(nodes[0], opts, fam, g.unshared[cls], g.float_state_bits))
+                g.mc[cls] = _float_geometry(float_plan(nodes[0], opts, fam, g.unshared[cls] / limits[cls],
+                                                       g.float_state_bits))
                 for n in nodes:
                     mc_nodes[n.id] = cls
     unit_map: dict[tuple[str, int], Unit] = {}

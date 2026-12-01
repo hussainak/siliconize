@@ -213,6 +213,16 @@ class VerilogEmitter:
 
     literal = staticmethod(signed_literal)
 
+    @staticmethod
+    def shift_right_op(a: Node) -> str:
+        """A right shift of an unsigned wire is the logical shift ``x >> k`` (the same value as the arithmetic shift of its
+        signed extension). Verilator 5.49 evaluates ``$signed({1'b0, x}) >>> k`` wrongly in some contexts: a 32-bit product
+        above 2**31 keeps its bit 31 as a sign in the narrowed result (Icarus is right; a reproducer is in the M14.13 notes)."""
+        return ">>" if not a.is_const and not a.type.signed else ">>>"
+
+    def shift_operand(self, a: Node) -> str:
+        return self.names[a.id] if self.shift_right_op(a) == ">>" else self.sop(a)
+
     def cond(self, n: Node) -> str:
         """A 1-bit condition holding `n != 0`."""
         if n.is_const:
@@ -233,7 +243,7 @@ class VerilogEmitter:
         if op == "shl":
             return f"{self.sop(n.args[0])} <<< {n.attrs['k']}"
         if op == "shr":
-            return f"{self.sop(n.args[0])} >>> {n.attrs['k']}"
+            return f"{self.shift_operand(n.args[0])} {self.shift_right_op(n.args[0])} {n.attrs['k']}"
         if op == "mux":
             c, x, y = n.args
             return f"{self.cond(c)} ? {self.sop(x)} : {self.sop(y)}"
@@ -359,7 +369,8 @@ class VerilogEmitter:
         elif n.op in ("shlv", "shrv"):
             a, b = n.args
             amount = self._slice(self.names[b.id], b.width, max(1, n.attrs["bhi"].bit_length()) - 1, 0)
-            expr = f"{self.sop(a)} {'<<<' if n.op == 'shlv' else '>>>'} {amount}"
+            expr = (f"{self.sop(a)} <<< {amount}" if n.op == "shlv" else
+                    f"{self.shift_operand(a)} {self.shift_right_op(a)} {amount}")
         elif n.op == "pow":
             expr = self._power(n, out)
         elif n.op == "sel":

@@ -207,6 +207,17 @@ def cell_counts(summary: str) -> dict[str, int]:
     return cells
 
 
+def run_yosys(script: str, cwd: Path, log_name: str) -> tuple[int, str]:
+    """Run a Yosys `script` (logging to `log_name`). YoWASP Yosys 0.71 `synth_ice40` dies with "wasm trap: call stack
+    exhausted" in its abc9 pass on a long combinational carry path (about 400 chained carry cells: the restoring
+    divider of a Float32); the run is repeated with `-noabc` (built-in LUT mapping, same carry chains, still correct)."""
+    yosys = [*find_yosys(), "-q", "-l", log_name, "-p"]
+    code, out = _run([*yosys, script], cwd)
+    if code != 0 and "call stack exhausted" in out and "synth_ice40" in script:
+        code, out = _run([*yosys, script.replace("synth_ice40", "synth_ice40 -noabc", 1)], cwd)
+    return code, out
+
+
 def synthesize(build_dir: Path, design: str, top: str, target: str = "spartan6", json_out: str | None = None,
                command: str | None = None) -> ToolResult:
     """Synthesize with Yosys and count the cells; `json_out`: also write the netlist as Yosys JSON (a file name
@@ -220,7 +231,7 @@ def synthesize(build_dir: Path, design: str, top: str, target: str = "spartan6",
     script = f"read_verilog {design}; {synth}; stat"
     if json_out:
         script += f"; write_json {json_out}"
-    code, out = _run([*yosys, "-q", "-l", log_name, "-p", script], build_dir)
+    code, out = run_yosys(script, build_dir, log_name)
     log_path = Path(build_dir) / log_name
     log = log_path.read_text() if log_path.exists() else out
     # Resource counts from the first module block of the final `stat` report.

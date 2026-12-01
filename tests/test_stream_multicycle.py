@@ -40,6 +40,23 @@ def test_recurrence_takes_k_cycles_per_element_and_meets_the_clock(name):
     assert "_next_comb" not in text and "busy" in text and not plan.warnings
 
 
+@pytest.mark.parametrize("name", ["weighted_sum16", "weighted_sum_scaled16"])
+def test_work_independent_of_the_registers_is_hoisted_into_a_front_pipeline(name):
+    """The product of the element does not read the register: a front pipeline (one element per cycle) computes it
+    and the initiation interval is the latency of the recurrence alone (10 cycles for weighted_sum16 before)."""
+    c, text, _ = build(name)
+    g = c.graph
+    assert g.front_plan is not None and g.front_plan.latency > 1 and "u_front" in text
+    assert g.update_plan.meets and g.front_plan.meets and g.update_plan.latency < 10
+    assert yield_latency(g) == g.front_plan.latency + g.update_plan.latency
+
+
+@pytest.mark.parametrize("name", ["running_sum32", "moving_average32"])
+def test_a_recurrence_with_nothing_independent_to_hoist_has_no_front_pipeline(name):
+    c, text, _ = build(name)
+    assert c.graph.front_plan is None and "u_front" not in text
+
+
 def test_a_stream_without_recurrence_pipelines_at_one_element_per_cycle():
     c, text, _ = build("scale_offset16")
     assert c.graph.update_plan is None and not c.graph.state
@@ -54,7 +71,7 @@ def test_multicycle_only_when_the_update_does_not_fit_the_clock():
     assert multicycle(g, 50.0, "spartan6")
 
 
-@pytest.mark.parametrize("name", ["running_sum32", "moving_average32", "scale_offset16", "weighted_sum16"])
+@pytest.mark.parametrize("name", ["running_sum32", "moving_average32", "scale_offset16", "weighted_sum16", "weighted_sum_scaled16"])
 def test_models_match_python(name):
     g, c = compile_file(PROGRAMS, name)
     fn = getattr(c.module, name)
@@ -64,7 +81,7 @@ def test_models_match_python(name):
 
 
 @needs_sim
-@pytest.mark.parametrize("name", ["running_sum32", "moving_average32", "scale_offset16", "weighted_sum16"])
+@pytest.mark.parametrize("name", ["running_sum32", "moving_average32", "scale_offset16", "weighted_sum16", "weighted_sum_scaled16"])
 def test_default_board_flow_rtl_and_uart_simulation(tmp_path, name, capsys):
     """`siliconize --board mojo_v3 --sim --lint --strict`: no timing warning, RTL and board-level UART simulation pass."""
     assert main([str(PROGRAMS), "-o", str(tmp_path), "--board", BOARD, "--sim", "--lint", "--strict", "--vectors",

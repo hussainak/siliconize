@@ -193,6 +193,8 @@ def generate_stream(c: Compiled, out: Path, vectors: int, seed: int, clock_mhz: 
     update_ns = update_warning = None
     if plan is not None:
         graph.warnings.extend(plan.warnings)
+    if graph.front_plan is not None:
+        graph.warnings.extend(graph.front_plan.warnings)
     if graph.state:
         fam_o = timing.family(fam)
         update_ns = nd + fam_o.reg_overhead + fam_o.input_delay

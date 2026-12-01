@@ -89,10 +89,13 @@ def test_weight_format_excludes_weight_bits_and_int8_stays_default():
 
 def test_unsupported_layers_are_refused_by_name():
     rng = np.random.RandomState(0)
-    for layer, word in ((ml.Activation("sigmoid"), "Activation"), (ml.Softmax(), "Softmax"), (ml.LayerNorm(np.ones(3)), "LayerNorm")):
+    for layer, word in ((ml.Activation("sigmoid"), "Activation"), (ml.Mul(np.ones(3)), "Mul")):
         g = ml.ModelGraph([ml.Dense(rng.randn(3, 4)), layer, ml.Dense(rng.randn(2, 3))], 4)
         with pytest.raises(ml.UnsupportedLayer, match=rf"layer 1 .*{word}.*weight_format='float16'"):
             ml.from_graph(g, rng.randn(5, 4), weight_format="float16")
+    g = ml.ModelGraph([ml.Dense(rng.randn(6, 4)), ml.Reshape((2, 3)), ml.Softmax(0), ml.Flatten(), ml.Dense(rng.randn(2, 6))], 4)
+    with pytest.raises(ml.UnsupportedLayer, match=r"layer 2 .*Softmax.*last axis only"):
+        ml.from_graph(g, rng.randn(5, 4), weight_format="float16")
 
 
 # -- the MLP ---------------------------------------------------------------------------------------------------
@@ -136,7 +139,7 @@ def test_iris_rtl_is_bit_exact_with_python(fmt, tmp_path):
 def test_op_counts_and_weight_accounting():
     pipe, _, (xt, *_) = _iris()
     fm = ml.from_sklearn(pipe, xt, weight_format="float16")
-    assert fm.op_counts() == {"mul": 56, "add": 56, "cmp": 8 + 2} and fm.n_weights == 56
+    assert fm.op_counts() == {"mul": 56, "add": 56, "cmp": 8 + 2, "div": 0, "sqrt": 0, "exp": 0} and fm.n_weights == 56
     assert fm.weight_bits == 16 and ml.from_sklearn(pipe, xt, weight_format="float32").weight_bits == 32
 
 

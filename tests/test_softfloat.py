@@ -323,12 +323,8 @@ NETLIST_CASES = [(FLOAT16, "add", None), (FLOAT16, "mul", None), (FLOAT16, "div"
 @pytest.mark.skipif(_YOSYS_UNAVAILABLE is not None, reason=str(_YOSYS_UNAVAILABLE))
 @pytest.mark.parametrize("family", ["xc6s", "ice40up", "ecp5"])
 @pytest.mark.parametrize("fmt, op, int_type", NETLIST_CASES, ids=lambda p: param_ids(p))
-def test_yosys_netlist_matches_python(tmp_path, request, family, fmt, op, int_type):
+def test_yosys_netlist_matches_python(tmp_path, family, fmt, op, int_type):
     """The circuit Yosys maps onto `family`'s primitives, simulated with that family's cell models."""
-    if (family, fmt, op) == ("ice40up", FLOAT32, "div"):
-        # YoWASP Yosys 0.71 `synth_ice40 -dsp` dies with "wasm trap: call stack exhausted" on the 27-stage
-        # restoring divider: a tool crash, not a miscompile (xc6s and ecp5 pass; Verilator RTL passes).
-        request.applymarker(pytest.mark.xfail(reason="Yosys wasm stack exhaustion on synth_ice40 -dsp", strict=True))
     graph, fn, inputs = build(fmt, op, int_type, None, tmp_path)
     inputs = inputs[:200]
     name = graph.name

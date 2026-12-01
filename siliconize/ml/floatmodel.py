@@ -13,6 +13,15 @@ golden model:
   accumulator); a convolution skips the taps that fall in the zero padding;
 * ReLU is ``x if x > 0 else 0`` (a NaN gives 0), max pooling keeps the first of equal values, average pooling is the sum of
   the window (left to right) times the rounded reciprocal of the window size, Add is a rounded sum;
+* LayerNorm (per row, over the last axis, ``f`` features): ``mean = sum(x) / f`` (sum left to right), ``d = x - mean``,
+  ``var = sum(d * d) / f``, ``inv = 1 / sqrt(var + eps)``, ``y = (d * inv) * weight + bias``; RMSNorm: ``ms = sum(x * x) / f``,
+  ``inv = 1 / sqrt(ms + eps)``, ``y = (x * inv) * weight``. ``eps``, the weights and ``f`` are rounded to the format first;
+  the division and the square root are the correctly rounded ``div`` / ``sqrt`` of softfloat;
+* Softmax (per row of the last axis; the masked entries are left out, a row without any gives zeros): ``best`` = the first
+  largest entry, ``e = exp(x - best)`` with the float exponential of softfloat (``siliconize.exp``: within 0.52 ulp, docs/FLOAT.md),
+  ``inv = 1 / sum(e)`` (sum left to right), ``p = e * inv``. A Softmax that is the last layer (before the Argmax) leaves the
+  class to its scores, like the int8 models: the class is the first largest *score*, and a model that outputs the class only
+  does not compute the Softmax at all;
 * the class is the first largest logit.
 
 :meth:`FloatModel.forward` repeats this in NumPy (exact: operations are done in float64, which holds every product
@@ -30,14 +39,18 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..floats import FloatType
+from ..softfloat import python_op
 from ..types import type_for_range
 from . import folded as loops
-from .graph import (ALIASES, Add, Argmax, AvgPool, Conv2D, Dense, MaxPool, ModelGraph, ReLU, UnsupportedLayer)
+from .graph import (ALIASES, Add, Argmax, AvgPool, Conv2D, Dense, LayerNorm, MaxPool, ModelGraph, ReLU, RMSNorm, Softmax,
+                    UnsupportedLayer)
 
 # name -> (exponent bits, stored mantissa bits, type name in the generated module)
 FORMATS = {"float16": (5, 10, "Float16"), "bfloat16": (8, 7, "BFloat16"), "float32": (8, 23, "Float32")}
 OUTPUT_MODES = ("both", "logits", "class")
-SUPPORTED = (Dense, Conv2D, MaxPool, AvgPool, ReLU, Add, Argmax, *ALIASES)
+NORMS = (LayerNorm, RMSNorm)
+SUPPORTED = (Dense, Conv2D, MaxPool, AvgPool, ReLU, Add, Argmax, *NORMS, Softmax, *ALIASES)
 
 
 # LUTs of one float adder and multiplier on its own (Yosys synth_xilinx, Spartan-6, LUT1..LUT6 cells: docs/FLOAT.md,
@@ -48,9 +61,21 @@ SUPPORTED = (Dense, Conv2D, MaxPool, AvgPool, ReLU, Add, Argmax, *ALIASES)
 # including the multiplexing of its operands out of a RAM tensor, "input" an input port of a loop that reads them.
 # The digits CNN is float16 only. Other families use the Spartan-6 figures. These are estimates for
 # the layout decision; the board flow (`--board`) measures the real design.
-FLOAT_COST = {"float16": {"add": 302, "mul": 238, "dsp": 1, "cmp": 90, "loop": 900, "input": 12},
-              "bfloat16": {"add": 263, "mul": 213, "dsp": 1, "cmp": 90, "loop": 700, "input": 12},
-              "float32": {"add": 670, "mul": 650, "dsp": 4, "cmp": 160, "loop": 1700, "input": 24}}
+#
+# M14.13 adds the units of LayerNorm / RMSNorm / Softmax, unrolled (scripts/float_cost.py --ops div sqrt exp, Yosys, Spartan-6,
+# LUT1..LUT6 cells, one combinational unit each): "div", "sqrt" and "exp" LUTs, "dsp_div" and "dsp_exp" DSP48A1 blocks. The
+# exponential is the big one (fixed-point multipliers: range reduction and four to six polynomial / table products).
+FLOAT_COST = {"float16": {"add": 302, "mul": 238, "dsp": 1, "cmp": 90, "loop": 900, "input": 12,
+                          "div": 618, "sqrt": 258, "exp": 414, "dsp_div": 1, "dsp_exp": 11},
+              "bfloat16": {"add": 263, "mul": 213, "dsp": 1, "cmp": 90, "loop": 700, "input": 12,
+                           "div": 388, "sqrt": 175, "exp": 362, "dsp_div": 1, "dsp_exp": 6},
+              "float32": {"add": 670, "mul": 650, "dsp": 4, "cmp": 160, "loop": 1700, "input": 24,
+                          "div": 2402, "sqrt": 1964, "exp": 1079, "dsp_div": 4, "dsp_exp": 31}}
+
+
+def unit_uses(mul=0, add=0, cmp=0, div=0, sqrt=0, exp=0) -> dict:
+    """The float operations a layer needs, by kind (multiply, add / subtract, comparison, divide, square root, exponential)."""
+    return {"mul": mul, "add": add, "cmp": cmp, "div": div, "sqrt": sqrt, "exp": exp}
 
 
 class ModelDoesNotFit(ValueError):
@@ -174,6 +199,56 @@ _ARGMAX = '''def _argmax(xs):
     return index'''
 
 
+_LAYERNORM = '''def _layernorm(xs, weight, bias, count, eps):
+    """LayerNorm of one row: mean = sum / count, d = x - mean, inv = 1 / sqrt(sum(d * d) / count + eps), y = (d * inv) * weight
+    + bias. Every operation rounded to {T}, the sums left to right."""
+    acc = xs[0]
+    for i in range(1, len(xs)):
+        acc = acc + xs[i]
+    mean = acc / count
+    ds = []
+    for x in xs:
+        ds.append(x - mean)
+    sq = ds[0] * ds[0]
+    for i in range(1, len(ds)):
+        sq = sq + ds[i] * ds[i]
+    inv = {T}(1.0) / ((sq / count + eps) ** 0.5)
+    out = []
+    for d, w, b in zip(ds, weight, bias):
+        out.append((d * inv) * w + b)
+    return out'''
+
+_RMSNORM = '''def _rmsnorm(xs, weight, count, eps):
+    """RMSNorm of one row: inv = 1 / sqrt(sum(x * x) / count + eps), y = (x * inv) * weight. Every operation rounded to {T}."""
+    sq = xs[0] * xs[0]
+    for i in range(1, len(xs)):
+        sq = sq + xs[i] * xs[i]
+    inv = {T}(1.0) / ((sq / count + eps) ** 0.5)
+    out = []
+    for x, w in zip(xs, weight):
+        out.append((x * inv) * w)
+    return out'''
+
+_SOFTMAX = '''def _softmax(xs):
+    """Softmax of one row: e = exp(x - first largest), p = e * (1 / sum(e)). Every operation rounded to {T}, the sum left to
+    right, exp the float exponential of siliconize (within 0.52 ulp)."""
+    best = xs[0]
+    for i in range(1, len(xs)):
+        if xs[i] > best:
+            best = xs[i]
+    es = []
+    for x in xs:
+        es.append(exp(x - best))
+    total = es[0]
+    for i in range(1, len(es)):
+        total = total + es[i]
+    inv = {T}(1.0) / total
+    out = []
+    for e in es:
+        out.append(e * inv)
+    return out'''
+
+
 @dataclass
 class FloatModel:
     """A model whose weights and activations are floats of one format; see the module docstring for the arithmetic."""
@@ -184,6 +259,7 @@ class FloatModel:
     in_features: int
     argmax: bool
     classes: list | None = field(default=None)
+    _exp_cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     # -- properties ------------------------------------------------------------------------
     @property
@@ -214,9 +290,17 @@ class FloatModel:
         return round_to(x, self.e, self.m)
 
     # -- the reference (NumPy) -----------------------------------------------------------------------
-    def forward(self, x) -> np.ndarray:
+    @property
+    def final_softmax(self) -> int | None:
+        """Index of the Softmax that is the model's last layer (before the Argmax), else None: the class is the first
+        largest of its *scores* (its input), and a model that outputs the class only leaves the Softmax out."""
+        last = len(self.layers) - 1 - isinstance(self.layers[-1], Argmax)
+        return last if last >= 0 and isinstance(self.layers[last], Softmax) else None
+
+    def forward(self, x, scores: bool = False) -> np.ndarray:
         """Logits (as float64 values of the format) of float features ``(N, in)`` or ``(in,)``; the features are
-        rounded to the format first (the module's ports take that format)."""
+        rounded to the format first (the module's ports take that format). ``scores=True``: the input of a final Softmax
+        instead of its probabilities (what the class is the first largest of)."""
         x = np.asarray(x, dtype=np.float64)
         single = x.ndim == 1
         env = [self.rnd(np.atleast_2d(x))]
@@ -224,15 +308,81 @@ class FloatModel:
         for i, layer in enumerate(self.layers):
             if isinstance(layer, Argmax):
                 break
+            if scores and i == self.final_softmax:
+                env.append(env[graph.sources(i)[0]])
+                break
             ins = [env[t] for t in graph.sources(i)]
-            env.append(self._layer(layer, *ins))
+            env.append(self._layer(layer, *ins, shape=graph.shapes[graph.sources(i)[0]]))
         y = env[-1]
         return y[0] if single else y
 
-    def _layer(self, layer, a, b=None):
+    def softmax_rows(self, layer: Softmax, shape) -> list:
+        """The kept entries (indices into the row, ascending) of every row of the last axis of a tensor of `shape`: all of
+        them without a mask, else the ones the (constant) mask does not exclude."""
+        f = shape[-1]
+        masked = np.zeros(shape, dtype=bool) if layer.mask is None else np.broadcast_to(layer.mask, shape)
+        return [np.flatnonzero(~row) for row in masked.reshape(-1, f)]
+
+    def exp(self, x):
+        """The float exponential of the format (softfloat's ``exp``, the algorithm of the hardware) of every value."""
+        t = FloatType(self.e, self.m)
+        out = np.empty(x.size)
+        for j, v in enumerate(x.reshape(-1)):
+            v = float(v)
+            if v not in self._exp_cache:
+                self._exp_cache[v] = float(t.from_raw(python_op(t.fmt, "exp", t.bits_of(v))))
+            out[j] = self._exp_cache[v]
+        return out.reshape(x.shape)
+
+    def _norm(self, layer, a, shape):
+        """LayerNorm / RMSNorm of every row of the last axis, in the order of the module docstring."""
+        n, f = len(a), shape[-1]
+        x = a.reshape(n, -1, f)
+        count = float(self.rnd(float(f)))
+        with np.errstate(all="ignore"):
+            d = x
+            if isinstance(layer, LayerNorm):
+                acc = x[..., 0]
+                for k in range(1, f):
+                    acc = self.rnd(acc + x[..., k])
+                d = self.rnd(x - self.rnd(acc / count)[..., None])
+            sq = self.rnd(d[..., 0] * d[..., 0])
+            for k in range(1, f):
+                sq = self.rnd(sq + self.rnd(d[..., k] * d[..., k]))
+            inv = self.rnd(1.0 / self.rnd(np.sqrt(self.rnd(self.rnd(sq / count) + layer.eps))))
+            y = self.rnd(self.rnd(d * inv[..., None]) * layer.weight)
+            if isinstance(layer, LayerNorm):
+                y = self.rnd(y + layer.bias)
+        return y.reshape(n, -1)
+
+    def _softmax(self, layer, a, shape):
+        """Softmax of every row of the last axis (the kept entries only), in the order of the module docstring."""
+        n, f = len(a), shape[-1]
+        x = a.reshape(n, -1, f)
+        out = np.zeros_like(x)
+        with np.errstate(all="ignore"):
+            for r, kept in enumerate(self.softmax_rows(layer, shape)):
+                if not len(kept):
+                    continue
+                xs = x[:, r, kept]
+                best = xs[:, 0]
+                for k in range(1, xs.shape[1]):
+                    best = np.where(xs[:, k] > best, xs[:, k], best)
+                e = self.exp(self.rnd(xs - best[:, None]))
+                total = e[:, 0]
+                for k in range(1, e.shape[1]):
+                    total = self.rnd(total + e[:, k])
+                out[:, r, kept] = self.rnd(e * self.rnd(1.0 / total)[:, None])
+        return out.reshape(n, -1)
+
+    def _layer(self, layer, a, b=None, shape=None):
         n = len(a)
         if isinstance(layer, ALIASES):
             return a
+        if isinstance(layer, NORMS):
+            return self._norm(layer, a, shape)
+        if isinstance(layer, Softmax):
+            return self._softmax(layer, a, shape)
         if isinstance(layer, ReLU):
             return np.where(a > 0.0, a, 0.0)
         if isinstance(layer, Add):
@@ -269,7 +419,7 @@ class FloatModel:
 
     def predict(self, x) -> np.ndarray:
         """Class indices (first maximum, comparisons as in the hardware) from float features."""
-        y = self.forward(x)
+        y = self.forward(x, scores=True)
         best, index = y[..., 0].copy(), np.zeros(y.shape[:-1], dtype=np.int64)
         for k in range(1, y.shape[-1]):
             better = y[..., k] > best
@@ -278,27 +428,38 @@ class FloatModel:
 
     # -- cost accounting -----------------------------------------------------------------------------------------
     def stage_uses(self):
-        """(layer, {"mul", "add", "cmp"}) of every layer that has a loop form (Dense, Conv, pooling): its float operations
-        as the unrolled module writes them (a convolution skips the taps in the zero padding)."""
+        """(layer, {"mul", "add", "cmp", "div", "sqrt", "exp"}) of every layer that costs float units apart from ReLU and Add
+        (Dense, Conv, pooling, LayerNorm, RMSNorm, Softmax): its float operations as the unrolled module writes them (a
+        convolution skips the taps in the zero padding). Only Dense, Conv and pooling have a loop form; the normalisations
+        and the Softmax stay unrolled, one unit per operation."""
         for i, layer in enumerate(self.layers):
-            if isinstance(layer, Dense):
-                yield layer, {"mul": layer.weight.size, "add": layer.weight.size, "cmp": 0}
+            if isinstance(layer, NORMS):
+                shape = self.float_graph.shapes[self.float_graph.sources(i)[0]]
+                f, ln = shape[-1], isinstance(layer, LayerNorm)
+                rows = int(np.prod(shape)) // f
+                yield layer, unit_uses(mul=rows * 3 * f, add=rows * ((4 * f - 1) if ln else f), div=rows * (3 if ln else 2), sqrt=rows)
+            elif isinstance(layer, Softmax):
+                shape = self.float_graph.shapes[self.float_graph.sources(i)[0]]
+                kept = [len(k) for k in self.softmax_rows(layer, shape) if len(k)]
+                yield layer, unit_uses(mul=sum(kept), add=sum(2 * k - 1 for k in kept), cmp=sum(k - 1 for k in kept), div=len(kept),
+                                  exp=sum(kept))
+            elif isinstance(layer, Dense):
+                yield layer, unit_uses(mul=layer.weight.size, add=layer.weight.size)
             elif isinstance(layer, Conv2D):
                 c, h, w = layer.in_shape
                 (kh, kw), (sh, sw), (ph, pw) = layer.kernel, layer.stride, layer.padding
                 _, oh, ow = layer.out_shape(layer.in_shape)
                 taps = sum(0 <= r * sh + dy - ph < h and 0 <= q * sw + dx - pw < w for r in range(oh) for q in range(ow)
                            for dy in range(kh) for dx in range(kw)) * c * layer.weight.shape[0]
-                yield layer, {"mul": taps, "add": taps, "cmp": 0}
+                yield layer, unit_uses(mul=taps, add=taps)
             elif isinstance(layer, (MaxPool, AvgPool)):
                 c, oh, ow = layer.out_shape(layer.in_shape)
                 n = c * oh * ow * (layer.size[0] * layer.size[1] - 1)
-                yield layer, ({"mul": 0, "add": 0, "cmp": n} if isinstance(layer, MaxPool) else
-                              {"mul": c * oh * ow, "add": n, "cmp": 0})
+                yield layer, (unit_uses(cmp=n) if isinstance(layer, MaxPool) else unit_uses(mul=c * oh * ow, add=n))
 
     def op_counts(self) -> dict:
         """Float operations of one inference as the unrolled module writes them (before the compiler shares any)."""
-        ops = {"mul": 0, "add": 0, "cmp": max(self.out_features - 1, 0)}          # the class: first largest logit
+        ops = {"mul": 0, "add": 0, "cmp": max(self.out_features - 1, 0), "div": 0, "sqrt": 0, "exp": 0}   # cmp: the class
         for _, uses in self.stage_uses():
             for k, v in uses.items():
                 ops[k] += v
@@ -322,8 +483,8 @@ class FloatModel:
         name = device or DEFAULT_DEVICE
         lay = choose_layout(self, name)
         dev, ops, cost = DEVICES[name], self.op_counts(), FLOAT_COST[self.weight_format]
-        unrolled = sum(u["mul"] for l, u in self.stage_uses() if id(l) not in lay.ram_layers)
-        dsp = unrolled * cost["dsp"] + (cost["dsp"] if lay.ram_layers else 0)
+        dsp = sum(u["mul"] * cost["dsp"] + u["div"] * cost["dsp_div"] + u["exp"] * cost["dsp_exp"]
+                  for l, u in self.stage_uses() if id(l) not in lay.ram_layers) + (cost["dsp"] if lay.ram_layers else 0)
         return {"device": name, "luts": lay.luts, "device_luts": dev["luts"], "dsp": dsp, "device_dsp": dev["dsp"],
                 "weight_ram_bits": lay.ram_bits, "fits": lay.fits, "layout": lay, **ops}
 
@@ -363,10 +524,12 @@ class FloatModel:
             f"Outputs   : {n_out} {T} logits and/or the class index (the first largest logit).",
             f"Arithmetic: {self.weight_format} weights and activations (no int8 quantization). Weights and biases are rounded once",
             "            to the format; Dense/Conv: acc = bias, then acc = acc + w * x for every input in order, the product",
-            "            and the sum each rounded (no fused multiply-add, no wider accumulator); ReLU = x if x > 0 else 0.",
+            "            and the sum each rounded (no fused multiply-add, no wider accumulator); ReLU = x if x > 0 else 0;",
+            "            LayerNorm / RMSNorm / Softmax in the order of siliconize/ml/floatmodel.py (exp: siliconize.exp).",
             "            Every operation is bit-exact IEEE (round to nearest even): this function is its own golden model.",
-            f"Cost      : {est['mul']} multiplies, {est['add']} adds, {est['cmp']} comparisons if unrolled; {self.n_weights} weights "
-            f"of {self.weight_bits} bits.",
+            f"Cost      : {est['mul']} multiplies, {est['add']} adds, {est['cmp']} comparisons"
+            + "".join(f", {est[k]} {name}" for k, name in (("div", "divisions"), ("sqrt", "square roots"), ("exp", "exponentials"))
+                      if est[k]) + f" if unrolled; {self.n_weights} weights of {self.weight_bits} bits.",
             f"Layout    : {len(ram)} layer(s) as hardware loops, one multiply-add (or comparison) per iteration, weights in block RAM "
             f"ROMs: about {est['luts']} LUTs, {est['dsp']} DSP blocks, {est['weight_ram_bits']} RAM bits "
             f"(estimate; {est['device']} has {est['device_luts']} LUTs, {est['device_dsp']} DSP blocks)." if ram else
@@ -379,7 +542,9 @@ class FloatModel:
         ]
         if report:
             doc += [""] + report.rstrip().splitlines()
-        lines = ['"""' + "\n".join(doc).replace('"""', "'''") + '\n"""', "", f"from siliconize import {T}, UInt", ""]
+        skipped = self.final_softmax if outputs == "class" else None            # a Softmax nobody reads: left out
+        needs_exp = any(isinstance(l, Softmax) and i != skipped for i, l in enumerate(self.layers))
+        lines = ['"""' + "\n".join(doc).replace('"""', "'''") + '\n"""', "", f"from siliconize import {T}, UInt" + (", exp" if needs_exp else ""), ""]
         if class_names is not None:
             lines.append("CLASS_NAMES = " + repr(list(class_names)))
             lines.append("")
@@ -398,7 +563,7 @@ class FloatModel:
         for i, layer in enumerate(graph_layers):
             srcs = [names[t] for t in g.sources(i)]
             var = names[i + 1] = f"h{i}" if i < len(graph_layers) - 1 else "logits"
-            if isinstance(layer, ALIASES) or i in fused:
+            if isinstance(layer, ALIASES) or i in fused or i == skipped:
                 names[i + 1] = srcs[0]
                 continue
             if isinstance(layer, (Dense, Conv2D)):
@@ -438,6 +603,34 @@ class FloatModel:
                 else:
                     needed.add(_AVGPOOL)
                     expr = f"_avgpool({args}, {inv})"
+            elif isinstance(layer, NORMS):
+                shape = g.shapes[g.sources(i)[0]]
+                f, ln = shape[-1], isinstance(layer, LayerNorm)
+                lines.append(f"# Layer {i}: {layer.describe()}")
+                lines.append(f"L{i}_WEIGHT = [{lits(layer.weight)}]")
+                if ln:
+                    lines.append(f"L{i}_BIAS = [{lits(layer.bias)}]")
+                lines.append("")
+                needed.add(_LAYERNORM if ln else _RMSNORM)
+                rest = (f"L{i}_WEIGHT, " + (f"L{i}_BIAS, " if ln else "")
+                        + f"{T}({literal(float(self.rnd(float(f))), e, m)}), {T}({literal(layer.eps, e, m)})")
+                expr = " + ".join(f"{'_layernorm' if ln else '_rmsnorm'}({_row(srcs[0], r, f, shape)}, {rest})"
+                                  for r in range(int(np.prod(shape)) // f))
+            elif isinstance(layer, Softmax):
+                shape = g.shapes[g.sources(i)[0]]
+                f = shape[-1]
+                needed.add(_SOFTMAX)
+                kept_rows = self.softmax_rows(layer, shape)
+                if all(len(kept) == f for kept in kept_rows):
+                    expr = " + ".join(f"_softmax({_row(srcs[0], r, f, shape)})" for r in range(len(kept_rows)))
+                else:                           # a masked tensor: the kept entries of each row, zeros in the masked places
+                    cells = []
+                    for r, kept in enumerate(kept_rows):
+                        if len(kept):
+                            body.append(f"    s{i}_{r} = _softmax([" + ", ".join(f"{srcs[0]}[{r * f + k}]" for k in kept) + "])")
+                        place = {int(k): j for j, k in enumerate(kept)}
+                        cells += [f"s{i}_{r}[{place[k]}]" if k in place else zero for k in range(f)]
+                    expr = "[" + ", ".join(cells) + "]"
             elif isinstance(layer, ReLU):
                 needed.add(_RELU)
                 expr = f"_relu({srcs[0]})"
@@ -452,6 +645,7 @@ class FloatModel:
                     expr = f"_add_const({srcs[0]}, A{i}_CONST)"
             body.append(f"    {var} = {expr}")
         logits = names[len(graph_layers)]
+        scores = names[g.sources(self.final_softmax)[0]] if self.final_softmax is not None and skipped is None else logits
         class_type = type_for_range(0, max(n_out - 1, 0))
         rets, types = [], []
         if outputs in ("both", "logits"):
@@ -459,11 +653,11 @@ class FloatModel:
             types += [T] * n_out
         if outputs in ("both", "class"):
             needed.add(_ARGMAX)
-            rets.append(f"_argmax({logits})")
+            rets.append(f"_argmax({scores})")
             types.append(f"UInt[{class_type.width}]")
         ret_ann = types[0] if len(types) == 1 else "tuple[" + ", ".join(types) + "]"
         params = ", ".join(f"x_{k}: {T}" for k in range(n_in))
-        order = (_DENSE, _CONV, _MAXPOOL, _AVGPOOL, _RELU, _ADD, _ADD_CONST, _ARGMAX)
+        order = (_DENSE, _CONV, _MAXPOOL, _AVGPOOL, _RELU, _ADD, _ADD_CONST, _LAYERNORM, _RMSNORM, _SOFTMAX, _ARGMAX)
         lines.append("")
         folded_helpers = [inspect.getsource(f) for f in (loops._fconv, loops._fpool) if f in needed]
         lines.append("\n\n\n".join([src.replace("{T}", T) for src in order if src in needed]
@@ -507,6 +701,11 @@ class FloatModel:
         return path
 
 
+def _row(name: str, r: int, f: int, shape) -> str:
+    """Row `r` (of `f` entries) of the list `name` holding a tensor of `shape`: the list itself when it is one row."""
+    return name if int(np.prod(shape)) == f else f"{name}[{r * f}:{(r + 1) * f}]"
+
+
 def build_float_model(graph: ModelGraph, weight_format: str) -> FloatModel:
     """Round the weights of ``graph`` to the format; refuse (by layer) what float mode does not do yet."""
     e, m, _ = check_format(weight_format)
@@ -515,7 +714,13 @@ def build_float_model(graph: ModelGraph, weight_format: str) -> FloatModel:
             what = layer.describe() if layer.describe().startswith(layer.kind) else f"{layer.kind}: {layer.describe()}"
             raise UnsupportedLayer(
                 f"layer {i} ({what}) is not supported with weight_format={weight_format!r}; float inference does "
-                "Dense, Conv, MaxPool, AvgPool, ReLU, Flatten and Add (use the default int8 import for other layers)")
+                "Dense, Conv, MaxPool, AvgPool, ReLU, Flatten, Add, LayerNorm, RMSNorm and Softmax (use the default int8 import "
+                "for other layers)")
+        if isinstance(layer, Softmax):
+            shape = graph.shapes[graph.sources(i)[0]]
+            if layer.axis % len(shape) != len(shape) - 1:
+                raise UnsupportedLayer(f"layer {i} ({layer.describe()}) is not supported with weight_format={weight_format!r}: "
+                                       "float inference does the Softmax over the last axis only")
     layers = []
     for layer in graph.layers:
         new = copy.copy(layer)
@@ -523,5 +728,9 @@ def build_float_model(graph: ModelGraph, weight_format: str) -> FloatModel:
             new.weight, new.bias = round_to(layer.weight, e, m), round_to(layer.bias, e, m)
         elif isinstance(layer, Add) and layer.const is not None:
             new.const = round_to(layer.const, e, m)
+        elif isinstance(layer, NORMS):
+            new.weight, new.eps = round_to(layer.weight, e, m), float(round_to(layer.eps, e, m))
+            if isinstance(layer, LayerNorm):
+                new.bias = round_to(layer.bias, e, m)
         layers.append(new)
     return FloatModel(graph, weight_format, layers, graph.in_features, graph.ends_with_argmax, graph.class_names)
