@@ -66,6 +66,8 @@ from __future__ import annotations
 import ast
 
 from . import ir, srcmap
+from .fixed_lower import FloatConst
+from .float_lower import FloatNode
 from .ir import COMPARE_OPS, Node, evaluate
 from .np_lower import NpArray, NpScalar
 from .types import ceil_div
@@ -508,11 +510,12 @@ def _is_range_call(e, env) -> bool:
 
 
 class _Leaf:
-    __slots__ = ("name", "path", "node", "kind", "index")
+    __slots__ = ("name", "path", "node", "kind", "index", "float")
 
-    def __init__(self, name, path, node, kind):
+    def __init__(self, name, path, node, kind, float=None):
         self.name, self.path, self.node, self.kind = name, path, node, kind
         self.index = -1
+        self.float = float      # a float value: the FloatNode it was (its bit pattern is `node`)
 
 
 class _Lowering:
@@ -847,6 +850,13 @@ class _Lowering:
                 return
             if isinstance(value, (NpScalar, NpArray)):
                 raise NumpyInLoop
+            if isinstance(value, FloatConst):   # a Python float literal: no format to hold in a register
+                if name in assigned:
+                    raise self.error(f"the loop assigns {name.lstrip('$')!r}, which holds a Python float literal "
+                                     "before it: start from a typed value, e.g. Float32(0.0)", s)
+                return
+            fl = value if isinstance(value, FloatNode) else None
+            value = fl.node if fl else value
             if name in assigned:
                 k = "state"
             elif value.is_const:
@@ -855,7 +865,7 @@ class _Lowering:
                 k = "latch"
             else:
                 k = "pass"
-            leaves.append(_Leaf(name, path, value, k))
+            leaves.append(_Leaf(name, path, value, k, fl))
 
         for name, value in {**entry, **outer}.items():
             if not isinstance(value, self.Undefined):
@@ -962,13 +972,17 @@ class _Lowering:
             if isinstance(value, self.Seq):
                 return self.Seq([rebuild(v, name, path + (i,), it) for i, v in enumerate(value.items)],
                                 value.kind if keep_kind else "list", value.prov)
-            return leaf_value(next(it))
+            if isinstance(value, FloatConst):
+                return value
+            lf = next(it)
+            node = leaf_value(lf)
+            return FloatNode(node, lf.float.ftype, lf.float.ambiguous) if lf.float else node
 
         for name, value in entry.items():
             if isinstance(value, self.Undefined):
                 head[name] = value
             else:
-                head[name] = rebuild(value, name, (), iter(by_name[name]))
+                head[name] = rebuild(value, name, (), iter(by_name.get(name, ())))
         for name in assigned:
             if name not in head:
                 head[name] = self.Undefined(name)
@@ -1013,6 +1027,9 @@ class _Lowering:
             if cn.op == "and" and all(a.is_bool for a in cn.args):
                 for a in cn.args:
                     walk(a)
+            elif cn.op == "mux" and cn.is_bool and cn.args[2] is cn.args[0] and cn.args[1].is_bool:
+                walk(cn.args[0])      # `a and b` is mux(a, b, a): both hold
+                walk(cn.args[1])
             elif cn.op in COMPARE_OPS:
                 p, q = cn.args
                 fact(p, *_narrow(p, cn.op, q))
@@ -1109,6 +1126,23 @@ class _Lowering:
                     and not isinstance(next_env[name], self.Undefined) and shape(next_env[name]) != shape(value):
                 raise self.error(f"list {name!r} changes length or shape inside a hardware loop", self.loop)
 
+    def float_leaf(self, v, lf, where):
+        """The next value of a register as a bit pattern: a float register keeps its format; None for a register that
+        holds neither (an integer)."""
+        shown = lf.name.lstrip("$")
+        if lf.float:
+            if not isinstance(v, (FloatNode, FloatConst)) and not (isinstance(v, Node) and v.is_const):
+                raise self.error(f"{shown!r} is a {lf.float.ftype} before the loop but another kind of value in it",
+                                 where)
+            if isinstance(v, FloatNode) and not v.ftype.same_format(lf.float.ftype):
+                raise self.error(f"{shown!r} is a {lf.float.ftype} before the loop but a {v.ftype} in it: convert "
+                                 f"explicitly, e.g. {lf.float.ftype.plain()}(...)", where)
+            return self.c.fl_to(v, lf.float.ftype, where)
+        if isinstance(v, FloatNode):
+            raise self.error(f"{shown!r} is an integer before the loop but a float in it: start from a typed float "
+                             "value, e.g. Float32(0.0)", where)
+        return None
+
     def _leaf_of(self, env, lf, where):
         v = env.get(lf.name)
         shown = lf.name.lstrip("$")
@@ -1120,6 +1154,9 @@ class _Lowering:
             v = v.items[i]
         if isinstance(v, self.Seq):
             raise self.error(f"{shown!r} changes from a number to a list inside a hardware loop", where)
+        float_node = self.float_leaf(v, lf, where)
+        if float_node is not None:
+            return float_node
         return self.c.as_node(v, where)
 
     # -- register ranges ---------------------------------------------------------

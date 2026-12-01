@@ -8,6 +8,7 @@ exactly, and `encode` rounds the exact result.  Used only by the tests."""
 from __future__ import annotations
 
 from fractions import Fraction
+from math import isqrt
 
 from siliconize.softfloat import Format
 
@@ -21,7 +22,11 @@ def decode(fmt: Format, bits: int):
     e = (bits >> fmt.m) & ((1 << fmt.e) - 1)
     f = bits & ((1 << fmt.m) - 1)
     if e == (1 << fmt.e) - 1:
-        return sign, (NAN if f else INF), None
+        if fmt.fn:                                      # only exponent and mantissa all ones is NaN
+            if f == (1 << fmt.m) - 1:
+                return sign, NAN, None
+        else:
+            return sign, (NAN if f else INF), None
     if e == 0:
         return sign, "fin", Fraction(f) * Fraction(2) ** (1 - fmt.bias - fmt.m)
     return sign, "fin", Fraction((1 << fmt.m) + f) * Fraction(2) ** (e - fmt.bias - fmt.m)
@@ -50,7 +55,11 @@ def encode(fmt: Format, sign: int, x: Fraction) -> int:
     if k < 1 << fmt.m:                                  # subnormal (ev == 1 - bias)
         return s | k
     biased = ev + fmt.bias
-    if biased >= (1 << fmt.e) - 1:
+    top = (1 << fmt.e) - 1
+    if fmt.fn:                                          # no infinity: out of range is the NaN
+        if biased > top or (biased == top and k - (1 << fmt.m) == (1 << fmt.m) - 1):
+            return fmt.qnan
+    elif biased >= top:
         return s | fmt.inf
     return s | (biased << fmt.m) | (k - (1 << fmt.m))
 
@@ -101,7 +110,7 @@ def div(fmt: Format, a: int, b: int) -> int:
     if kb == INF:
         return s
     if xb == 0:
-        return s | fmt.inf
+        return fmt.qnan if fmt.fn else s | fmt.inf
     return encode(fmt, sign, xa / xb)
 
 
@@ -133,6 +142,21 @@ def minmax(fmt: Format, op: str, a: int, b: int) -> int:
     return a if (x < y) == (op == "min") else b
 
 
+def sqrt(fmt: Format, a: int) -> int:
+    """Correctly rounded square root: the exact root lies between two integers at a scale far finer than the
+    format, so a root that is not exact is represented by the midpoint of that interval (it is never a tie)."""
+    sign, kind, x = decode(fmt, a)
+    if kind == NAN or (sign and not (kind == "fin" and x == 0)):
+        return fmt.qnan
+    if kind == INF or x == 0:
+        return a
+    t = fmt.bias + fmt.m + 8
+    scaled = x * 4 ** t
+    r = isqrt(scaled.numerator // scaled.denominator)
+    exact = scaled.denominator == 1 and r * r == scaled.numerator
+    return encode(fmt, 0, Fraction(2 * r + (0 if exact else 1), 2 * 2 ** t))
+
+
 def from_int(fmt: Format, value: int) -> int:
     return encode(fmt, 1 if value < 0 else 0, Fraction(abs(value)))
 
@@ -153,7 +177,7 @@ def convert(src: Format, dst: Format, bits: int) -> int:
     if kind == NAN:
         return dst.qnan
     if kind == INF:
-        return sign << (dst.e + dst.m) | dst.inf
+        return dst.qnan if dst.fn else sign << (dst.e + dst.m) | dst.inf
     return encode(dst, sign, x)
 
 
@@ -165,6 +189,8 @@ def op(fmt: Format, name: str, *args: int) -> int:
     if name in ("lt", "le", "eq", "ne", "gt", "ge"):
         return compare(fmt, name, *args)
     (a,) = args
+    if name == "sqrt":
+        return sqrt(fmt, a)
     if decode(fmt, a)[1] == NAN:
         return fmt.qnan
     return a ^ fmt.sign_mask if name == "neg" else a & (fmt.sign_mask - 1)

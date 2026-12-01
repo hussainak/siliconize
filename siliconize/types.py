@@ -128,8 +128,13 @@ def from_annotation(ann) -> HWType | None:
     return None
 
 
+def is_float_type(t) -> bool:
+    """Is `t` a float format (siliconize.floats.FloatType)?  (A duck check: floats imports this module.)"""
+    return type(t).__name__ == "FloatType"
+
+
 class ArrayType:
-    """A fixed-length array of hardware integers: ``Array[SInt[8], 4]``.
+    """A fixed-length array of hardware integers or floats: ``Array[SInt[8], 4]``, ``Array[Float32, 4]``.
 
     Usable as a parameter or return annotation.  At run time the values are
     plain Python lists/tuples, so the function still runs as ordinary Python.
@@ -139,9 +144,10 @@ class ArrayType:
 
     __slots__ = ("elem", "length")
 
-    def __init__(self, elem: HWType, length: int):
-        if not isinstance(elem, HWType):
-            raise ValueError(f"array elements must be a hardware type such as SInt[8], got {elem!r}")
+    def __init__(self, elem, length: int):
+        if not isinstance(elem, HWType) and not is_float_type(elem):
+            raise ValueError(f"array elements must be a hardware type such as SInt[8] or a float format such as "
+                             f"Float32, got {elem!r}")
         if not isinstance(length, int) or isinstance(length, bool) or length < 1:
             raise ValueError(f"array length must be a positive integer, got {length!r}")
         self.elem = elem
@@ -151,6 +157,8 @@ class ArrayType:
         values = list(values)
         if len(values) != self.length:
             raise ValueError(f"{self!r} needs {self.length} values, got {len(values)}")
+        if is_float_type(self.elem):  # every element converted to the float format, like Float32(x)
+            return [self.elem(v) for v in values]
         return [self.elem.wrap(int(v)) for v in values]
 
     def __eq__(self, other):
@@ -168,7 +176,8 @@ class _ArrayFactory:
         if not (isinstance(key, tuple) and len(key) == 2):
             raise TypeError("use Array[element_type, length], e.g. Array[SInt[8], 4]")
         elem, length = key
-        elem = from_annotation(elem) if not isinstance(elem, HWType) else elem
+        if not is_float_type(elem):
+            elem = from_annotation(elem) if not isinstance(elem, HWType) else elem
         return ArrayType(elem, length)
 
     def __repr__(self):

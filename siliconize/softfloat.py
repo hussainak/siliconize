@@ -52,6 +52,7 @@ class Format:
 
     e: int
     m: int
+    fn: bool = False   # "finite + NaN" variant (OCP E4M3FN): no infinities, only exponent-all-ones/mantissa-all-ones is NaN
 
     def __post_init__(self):
         if self.e < 2 or self.m < 1:
@@ -71,16 +72,21 @@ class Format:
 
     @property
     def inf(self) -> int:
-        """Bit pattern of +infinity (also the exponent-field mask)."""
+        """Bit pattern of +infinity (also the exponent-field mask; a `fn` format has no infinity)."""
         return ((1 << self.e) - 1) << self.m
 
     @property
     def qnan(self) -> int:
-        return self.inf | (1 << (self.m - 1))
+        return self.inf | ((1 << self.m) - 1 if self.fn else 1 << (self.m - 1))
+
+    @property
+    def nan_limit(self) -> int:
+        """Magnitude patterns above this are NaN: the infinity pattern, or the largest finite one for `fn`."""
+        return self.qnan - 1 if self.fn else self.inf
 
     @property
     def tag(self) -> str:
-        return f"e{self.e}m{self.m}"
+        return f"e{self.e}m{self.m}" + ("fn" if self.fn else "")
 
     def unpack(self, bits: int) -> tuple[int, int, int]:
         return bits >> (self.e + self.m), (bits >> self.m) & ((1 << self.e) - 1), bits & ((1 << self.m) - 1)
@@ -91,11 +97,12 @@ BFLOAT16 = Format(8, 7)
 FLOAT32 = Format(8, 23)
 FLOAT64 = Format(11, 52)
 FLOAT8_E5M2 = Format(5, 2)
+FLOAT8_E4M3FN = Format(4, 3, fn=True)
 
 ARITH = ("add", "sub", "mul", "div", "min", "max")
 COMPARE = ("lt", "le", "eq", "ne", "gt", "ge")
 UNARY = ("neg", "abs")
-OPS = ARITH + COMPARE + UNARY + ("from_int", "to_int", "convert")
+OPS = ARITH + COMPARE + UNARY + ("sqrt", "from_int", "to_int", "convert")
 
 
 def _steps(width: int) -> list[int]:
@@ -111,7 +118,7 @@ def _steps(width: int) -> list[int]:
 
 
 def _consts(fmt: Format) -> dict:
-    return dict(W=fmt.width, E=fmt.e, M=fmt.m, BIAS=fmt.bias, SIGN=fmt.sign_mask, INF=fmt.inf, QNAN=fmt.qnan,
+    return dict(W=fmt.width, E=fmt.e, M=fmt.m, BIAS=fmt.bias, SIGN=fmt.sign_mask, INF=fmt.inf, QNAN=fmt.qnan, NANLIM=fmt.nan_limit,
                 EMAXF=(1 << fmt.e) - 1, MMASK=(1 << fmt.m) - 1, ABSMASK=fmt.sign_mask - 1, HID=1 << fmt.m,
                 WM1=fmt.width - 1, TAG=fmt.tag)
 
@@ -127,6 +134,11 @@ def _round_pack(fmt: Format, wn: int) -> str:
     """`rp_<tag>_<wn>(sign, m, q)`: the value m * 2**q (0 <= m < 2**wn, wn >= fmt.m + 3, the lowest bit of m may
     be a sticky bit) rounded to the format, to nearest even, subnormals and overflow included, packed with `sign`."""
     c = _consts(fmt) | {"WN": wn, "SH0": wn - fmt.m - 1, "MAXS": fmt.m + 2}
+    if fmt.fn:  # overflow has no infinity to go to: it is the NaN
+        bits = (f"    bits = min((eb << {fmt.m}) + kept + up, {fmt.qnan})\n"
+                f"    if bits == {fmt.qnan}:\n        return {fmt.qnan}")
+    else:
+        bits = f"    bits = min((eb << {fmt.m}) + kept + up, {fmt.inf})"
     return Template("""\
 def rp_${TAG}_${WN}(sign, m, q):
     lz = 0
@@ -139,9 +151,9 @@ $norm
     low = m & ((1 << (sh - 1)) - 1)
     up = 1 if (guard == 1 and (low != 0 or (kept & 1) == 1)) else 0
     eb = min(max(be, 1) - 1, $EMAXF)
-    bits = min((eb << $M) + kept + up, $INF)
+$bits
     return (sign << $WM1) | bits if m != 0 else sign << $WM1
-""").substitute(c, norm=_normalize("m", wn, "lz"))
+""").substitute(c, norm=_normalize("m", wn, "lz"), bits=bits)
 
 
 def _unpack(fmt: Format) -> str:
@@ -153,6 +165,50 @@ def sig_exp_$TAG(x):
 """).substitute(_consts(fmt))
 
 
+# Infinity handling of each operation, inserted only for formats that have infinities (not `fn` ones).
+_INF = dict(
+    add="""\
+    if aa == $INF:
+        if ab == $INF and sa != sb:
+            return $QNAN
+        return a
+    if ab == $INF:
+        return b
+""",
+    mul="""\
+    if aa == $INF or ab == $INF:
+        if aa == 0 or ab == 0:
+            return $QNAN
+        return (sign << $WM1) | $INF
+""",
+    div="""\
+    if aa == $INF:
+        if ab == $INF:
+            return $QNAN
+        return (sign << $WM1) | $INF
+    if ab == $INF:
+        return sign << $WM1
+""",
+    sqrt="""\
+    if aa == $INF:
+        return a
+""",
+    to_int="""\
+    if aa == $INF:
+        return $inf_result
+""",
+    convert="""\
+    if aa == $INF:
+        return $DINFRES
+""",
+)
+
+
+def _inf(fmt: Format, op: str, c: dict) -> str:
+    """The infinity cases of `op` (empty for a format without infinities)."""
+    return "" if fmt.fn else Template(_INF[op]).substitute(c)
+
+
 _HEADER = "from siliconize import SInt, UInt\n\n\n"
 
 _ADD = """\
@@ -161,15 +217,9 @@ $flip    sa = a >> $WM1
     sb = b >> $WM1
     aa = a & $ABSMASK
     ab = b & $ABSMASK
-    if aa > $INF or ab > $INF:
+    if aa > $NANLIM or ab > $NANLIM:
         return $QNAN
-    if aa == $INF:
-        if ab == $INF and sa != sb:
-            return $QNAN
-        return a
-    if ab == $INF:
-        return b
-    big = aa if aa >= ab else ab
+$inf    big = aa if aa >= ab else ab
     small = ab if aa >= ab else aa
     sg = sa if aa >= ab else sb
     ss = sb if aa >= ab else sa
@@ -187,13 +237,9 @@ def $name(a: UInt[$W], b: UInt[$W]) -> UInt[$W]:
     sign = (a ^ b) >> $WM1
     aa = a & $ABSMASK
     ab = b & $ABSMASK
-    if aa > $INF or ab > $INF:
+    if aa > $NANLIM or ab > $NANLIM:
         return $QNAN
-    if aa == $INF or ab == $INF:
-        if aa == 0 or ab == 0:
-            return $QNAN
-        return (sign << $WM1) | $INF
-    siga, ea = sig_exp_$TAG(aa)
+$inf    siga, ea = sig_exp_$TAG(aa)
     sigb, eb = sig_exp_$TAG(ab)
     return rp_${TAG}_${WN}(sign, siga * sigb, ea + eb - 2 * $BIAS - 2 * $M)
 """
@@ -203,18 +249,12 @@ def $name(a: UInt[$W], b: UInt[$W]) -> UInt[$W]:
     sign = (a ^ b) >> $WM1
     aa = a & $ABSMASK
     ab = b & $ABSMASK
-    if aa > $INF or ab > $INF:
+    if aa > $NANLIM or ab > $NANLIM:
         return $QNAN
-    if aa == $INF:
-        if ab == $INF:
-            return $QNAN
-        return (sign << $WM1) | $INF
-    if ab == $INF:
-        return sign << $WM1
-    if ab == 0:
+$inf    if ab == 0:
         if aa == 0:
             return $QNAN
-        return (sign << $WM1) | $INF
+        return $DIV0
     if aa == 0:
         return sign << $WM1
     na, ea = sig_exp_$TAG(aa)
@@ -230,11 +270,39 @@ $norm_b
     return rp_${TAG}_${WN}(sign, (qt << 1) | (1 if rem != 0 else 0), (ea - la) - (eb - lb) - ($M + 4))
 """
 
+_SQRT = """\
+def $name(a: UInt[$W]) -> UInt[$W]:
+    aa = a & $ABSMASK
+    if aa > $NANLIM:
+        return $QNAN
+    if aa == 0:
+        return a
+    if (a >> $WM1) == 1:
+        return $QNAN
+$inf    na, ea = sig_exp_$TAG(aa)
+    la = 0
+$norm_a
+    odd = (ea - la + $BIAS + $M) & 1
+    h = (ea - la + $BIAS + $M - odd) >> 1
+    x = (na << odd) << $SHIFT
+    root = 0
+    rem = 0
+    for i in range($N):
+        rem = UInt[$N + 2]((rem << 2) | ((x >> ($TOP - 2 * i)) & 3))
+        t = (root << 2) | 1
+        if rem >= t:
+            rem = rem - t
+            root = (root << 1) | 1
+        else:
+            root = root << 1
+    return rp_${TAG}_${WN}(0, (root << 1) | (1 if rem != 0 else 0), h - $BIAS - $M - $K - 1)
+"""
+
 _COMPARE = """\
 def $name(a: UInt[$W], b: UInt[$W]) -> $ret:
     aa = a & $ABSMASK
     ab = b & $ABSMASK
-    if aa > $INF or ab > $INF:
+    if aa > $NANLIM or ab > $NANLIM:
         return $nan
     ka = -aa if (a >> $WM1) == 1 else aa
     kb = -ab if (b >> $WM1) == 1 else ab
@@ -252,11 +320,9 @@ _TO_INT = """\
 def $name(a: UInt[$W]) -> $kind[$n]:
     sign = a >> $WM1
     aa = a & $ABSMASK
-    if aa > $INF:
+    if aa > $NANLIM:
         return 0
-    if aa == $INF:
-        return $inf_result
-    sig, e = sig_exp_$TAG(aa)
+$inf    sig, e = sig_exp_$TAG(aa)
     t = e - $BIAS - $M
     mag = (sig << min(max(t, 0), $n + 1)) >> min(max(-t, 0), $M + 1)
 $tail"""
@@ -265,11 +331,9 @@ _CONVERT = """\
 def $name(a: UInt[$W]) -> UInt[$DW]:
     sign = a >> $WM1
     aa = a & $ABSMASK
-    if aa > $INF:
+    if aa > $NANLIM:
         return $DQNAN
-    if aa == $INF:
-        return (sign << $DWM1) | $DINF
-    sig, e = sig_exp_$TAG(aa)
+$inf    sig, e = sig_exp_$TAG(aa)
     return rp_${DTAG}_${WN}(sign, sig << $pad, e - $BIAS - $M - $pad)
 """
 
@@ -289,20 +353,31 @@ def _body(fmt: Format, op: str, int_type: str | None, to: Format | None) -> tupl
         wn = fmt.m + 5
         helpers.append(_round_pack(fmt, wn))
         flip = f"    b = b ^ {fmt.sign_mask}\n" if op == "sub" else ""
-        top = Template(_ADD).substitute(c, flip=flip, MP5=fmt.m + 5, WN=wn)
+        top = Template(_ADD).substitute(c, flip=flip, MP5=fmt.m + 5, WN=wn, inf=_inf(fmt, "add", c))
     elif op == "mul":
         wn = 2 * fmt.m + 2
         helpers.append(_round_pack(fmt, wn))
-        top = Template(_MUL).substitute(c, WN=wn)
+        top = Template(_MUL).substitute(c, WN=wn, inf=_inf(fmt, "mul", c))
     elif op == "div":
         wn = fmt.m + 5
         helpers.append(_round_pack(fmt, wn))
-        top = Template(_DIV).substitute(c, WN=wn, norm_a=_normalize("na", fmt.m + 1, "la"),
+        top = Template(_DIV).substitute(c, WN=wn, inf=_inf(fmt, "div", c),
+                                        DIV0=fmt.qnan if fmt.fn else f"(sign << {fmt.width - 1}) | {fmt.inf}",
+                                        norm_a=_normalize("na", fmt.m + 1, "la"),
                                         norm_b=_normalize("nb", fmt.m + 1, "lb"))
+    elif op == "sqrt":
+        # r = floor(sqrt(S * 4**k)) by digit recurrence, S = the significand with an even exponent; the root has
+        # at least m + 2 bits, so root plus a sticky bit (remainder != 0) rounds correctly in rp_
+        k = (fmt.m + 1) // 2 + 1
+        n = k + (fmt.m + 3) // 2
+        wn = n + 1
+        helpers.append(_round_pack(fmt, wn))
+        top = Template(_SQRT).substitute(c, WN=wn, K=k, N=n, SHIFT=2 * k, TOP=2 * n - 2, inf=_inf(fmt, "sqrt", c),
+                                         norm_a=_normalize("na", fmt.m + 1, "la"))
     elif op in ("neg", "abs"):
         expr = f"a ^ {fmt.sign_mask}" if op == "neg" else f"a & {fmt.sign_mask - 1}"
         top = (f"def {c['name']}(a: UInt[{fmt.width}]) -> UInt[{fmt.width}]:\n"
-               f"    if (a & {fmt.sign_mask - 1}) > {fmt.inf}:\n        return {fmt.qnan}\n    return {expr}\n")
+               f"    if (a & {fmt.sign_mask - 1}) > {fmt.nan_limit}:\n        return {fmt.qnan}\n    return {expr}\n")
     elif op in COMPARE or op in ("min", "max"):
         if op in COMPARE:
             cmp = {"lt": "<", "le": "<=", "eq": "==", "ne": "!=", "gt": ">", "ge": ">="}[op]
@@ -331,15 +406,16 @@ def _body(fmt: Format, op: str, int_type: str | None, to: Format | None) -> tupl
             hi = (1 << n) - 1
             inf_result = f"0 if sign == 1 else {hi}"
             tail = f"    return 0 if sign == 1 else min(mag, {hi})\n"
-        top = Template(_TO_INT).substitute(c, kind=kind, n=n, inf_result=inf_result, tail=tail)
+        top = Template(_TO_INT).substitute(c, kind=kind, n=n, tail=tail, inf=_inf(fmt, "to_int", c | {"inf_result": inf_result}))
     elif op == "convert":
         if to is None:
             raise ValueError("convert needs the destination format (to=)")
         wn = max(fmt.m + 1, to.m + 3)
         helpers.append(_round_pack(to, wn))
         c["name"] = f"fp_{fmt.tag}_to_{to.tag}"
-        top = Template(_CONVERT).substitute(c, DW=to.width, DWM1=to.width - 1, DQNAN=to.qnan, DINF=to.inf,
-                                            DTAG=to.tag, WN=wn, pad=wn - (fmt.m + 1))
+        dinf = to.qnan if to.fn else f"(sign << {to.width - 1}) | {to.inf}"  # infinity into a format without one: NaN
+        top = Template(_CONVERT).substitute(c, DW=to.width, DQNAN=to.qnan, DTAG=to.tag, WN=wn, pad=wn - (fmt.m + 1),
+                                            inf=_inf(fmt, "convert", c | {"DINFRES": dinf}))
     else:
         raise ValueError(f"unknown operation {op!r}; expected one of {OPS}")
     return "\n\n".join(helpers), top

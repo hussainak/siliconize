@@ -736,6 +736,78 @@ Yosys `synth_xilinx` for Spartan-6, whole design: Iris 1630 LUT / 51 FF / 6 DSP 
 2917 LUT / 2645 FF / 14 DSP -> 2555 / 2234 / 14. Python = IR = Verilator RTL simulation is bit-exact for all four cases.
 The ISE netlist simulation and the Mojo board were not run for int4.
 
+## Float inference (`weight_format=`)
+
+Every import function takes `weight_format="float16"`, `"bfloat16"` or `"float32"` (M14.7). The model then runs in that
+IEEE format end to end, with no int8 quantization: the weights and biases are rounded once to the format, the activations are
+values of the format, and the generated module is an ordinary siliconize program over `Float16` / `BFloat16` / `Float32`
+(`docs/FLOAT.md`), so Python = IR = RTL is the same chain as for int8. It is opt-in and never chosen for you: the default
+stays int8 (its output is unchanged), `weight_bits=` and `weight_format=` exclude each other (a `ValueError` names both),
+and a model that does not fit is reported, not moved to a narrower format.
+
+```python
+fm = ml.from_torch(model, calib_x, normalize=(mean, std), weight_format="float16")   # a FloatModel
+fm.write("iris_fp16.py", "iris")        # inputs x_0..x_3: Float16 ports, outputs: 3 Float16 logits and the class
+fm.forward(x), fm.predict(x)            # the NumPy reference (bit-exact to the module)
+fm.fit_estimate(layout.board_device("<board>"))   # lower bound of the LUTs and DSP blocks; write(device=...) refuses above it
+```
+
+**Layers.** Dense, Conv (any stride and padding), MaxPool, AvgPool, ReLU, Flatten/Reshape, Add (two activations or a
+constant) and a final Argmax. Anything else (Softmax, LayerNorm, lookup-table activations, recurrent layers, Concat,
+attention ...) is refused in float mode with an error naming the layer; import it with the default int8 flow instead.
+`calib_x` is not used (floats need no calibration; it is only the signature shared with the int8 import).
+
+**Arithmetic (the order is part of the golden model).** `acc = bias`; then for each input in order (Dense: 0, 1, ...;
+Conv: channel, kernel row, kernel column) `acc = acc + w * x`: the product is rounded to the format, then the sum is rounded,
+all in the weight's own format (no fused multiply-add, no float32 accumulator; a wider accumulator is not an option yet).
+A convolution skips the taps in the zero padding. ReLU is `x if x > 0 else 0`, MaxPool keeps the first of equal values,
+AvgPool is the window sum (left to right) times the rounded reciprocal of the window size, the class is the first largest
+logit. The module's top function takes one port per feature (raw features, rounded to the format by the host: with
+bfloat16 that is 8 significant bits) and returns one port per logit plus the class index. `FloatModel.forward` repeats
+this in NumPy (float64 arithmetic, rounded to the format after every operation: exact for these formats) and the tests
+check it equals the generated module for every format and layer.
+
+**Weights.** They are constants in the generated Python (shortest decimal literals that round to the format value), 16 bits
+each for float16 / bfloat16. Arrays of floats exist as lists in unrolled code only (docs/REFERENCE.md "Floating point"), so
+the weights cannot be a block-RAM ROM like the int8 ones, and there is no folded hardware loop for convolutions yet: the
+layers are unrolled, with one float multiplier and adder per weight use. `FloatModel.weight_ram_bits(device)` gives the
+block RAM the weights would take as ROMs (whole blocks per layer, 16 bits per weight) for when float arrays arrive.
+
+**Fit.** `fit_estimate(device)` is a lower bound: every multiply and add at the cost of one stand-alone operator (docs/FLOAT.md,
+Yosys on Spartan-6; bfloat16 add 263 / mul 213 LUTs, 1 DSP). `write(..., device=)` raises `ModelDoesNotFit` with the numbers
+when even that exceeds the device, and the module header always states the bound. The real figure comes from the board flow
+(`--board` runs the fit check of `siliconize/fit.py`, which refuses what overmaps on Spartan-6).
+
+**Results** (`tests/test_ml_float.py`; held-out sets: Iris 30 rows, digits 360 rows; the float32 column is the framework's
+own model):
+
+| model | float32 | int8 | float16 | bfloat16 | float16 / bfloat16 agreement with float32 |
+|---|---|---|---|---|---|
+| Iris 4-8-3 MLP (scikit-learn), test | 0.967 | 0.967 | 0.967 | 0.967 | 1.000 / 1.000 |
+| digits CNN 8x8 (PyTorch), test | 0.933 | 0.933 | 0.933 | 0.933 | 1.000 / 1.000 |
+
+(int8 agreement with float32: Iris 1.000, digits 0.989. Training sets: Iris 0.983 for all; digits 0.963 / 0.963 / 0.963 /
+0.962.) Python = IR = Verilator RTL simulation is bit-exact for the Iris MLP in float16 and bfloat16 and for a small CNN
+layer stack (Conv 3x3 with padding, ReLU, MaxPool, Dense) in float16; the ISE netlist simulation and the Mojo board were not run for float models.
+
+**Cost against int8** (Yosys `synth_xilinx` Spartan-6, the whole design built for the Mojo V3 flow at 50 MHz,
+`benchmarks/harness`; the Iris MLP of `tests/test_ml_float.py`):
+
+| Iris 4-8-3 MLP | LUT | FF | DSP | latency (cycles) | estimated path |
+|---|---|---|---|---|---|
+| int8 | 1,523 | 299 | 6 | 5 | 16.6 ns |
+| float16 | 48,204 | 21,042 | 15 | 67 | 16.9 ns |
+| bfloat16 | 37,828 | 16,995 | 1 | 70 | 16.8 ns |
+
+The digits CNN was not synthesized in float (1,242 multiplies and 1,242 adds, 198 comparisons; the lower bound is 0.67 M LUTs);
+its int8 figures are in the table of the folded layout above.
+
+Float arithmetic is far larger than int8 for the same model: an int8 weight is a few shifts and adds, a float16 weight use
+is a rounded multiplier and a rounded adder (about 240 + 300 LUTs stand-alone, docs/FLOAT.md). The Iris MLP does not fit
+the Mojo V3's XC6SLX9 (5,720 LUTs) in float16, and the digits CNN (1,242 multiplies and 1,242 adds, at least 0.6 M LUTs) fits
+nothing in the catalog; the compiler reports this and stops, it never falls back to int8. What float inference is for today:
+small models on large devices, and as the accuracy reference between float32 and int8 on the same hardware flow.
+
 ## Recurrent layers, transposed convolution and upsampling
 
 `LSTM` and `GRU` (one layer or a stack, unidirectional, batch 1, zero initial state, a fixed number of steps taken from the model's

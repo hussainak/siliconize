@@ -56,6 +56,7 @@ import random
 
 from . import ir, srcmap
 from .ir import Graph, Node, evaluate
+from .float_lower import FloatNode
 from .sequential import CarryMore, SeqGraph, _assigned_names, _Leaf, _Lowering, _reg_name
 from .types import HWType, UInt, field_slices, pack_fields, type_for_range
 
@@ -168,6 +169,26 @@ class StreamGraph(Graph):
     @property
     def n_body_slots(self) -> int:
         return sum(1 for s in self.slots if s.kind == "body")
+
+    def with_step(self, step: Graph, env: dict):
+        """This design over the rebuilt step graph `step` (`env` maps the old node ids to its nodes): the soft-float
+        lowering (siliconize.floats.lower_graph) replaces the float operations of the step."""
+        import copy
+
+        def m(n):
+            return env[n.id]
+
+        new = copy.copy(self)
+        new.step, new.eos, new.inputs = step, m(self.eos), [m(n) for n in self.inputs]
+        new.state = []
+        for r in self.state:
+            r2 = copy.copy(r)
+            r2.node, r2.next = m(r.node), m(r.next)
+            new.state.append(r2)
+        new.slots = [Slot(s.kind, m(s.pred), [m(v) for v in s.values], s.line) for s in self.slots]
+        new._cones = None
+        _build_views(new)
+        return new
 
     def interpret(self, *args):
         raise TypeError(f"{self.name} is a stream design: use run_stream(elements)")
@@ -403,6 +424,8 @@ class _StreamLowering(_Lowering):
         from .fixed_lower import FixedNode, is_fixed_like
 
         v = self._raw_leaf(env, lf, where)
+        if lf.float or isinstance(v, FloatNode):
+            return self.float_leaf(v, lf, where)
         f = self.frac.get(lf.index)
         g = self.cg
         if f is None:
@@ -481,12 +504,15 @@ class _StreamLowering(_Lowering):
                     flatten(name, item, path + (i,))
                 return
             if isinstance(value, FloatConst):
-                raise self.error(f"{name!r}: a float needs a fixed-point type, e.g. SFixed[4, 12]({value.value})",
-                                 loop)
+                if name not in assigned:    # a literal the loop only reads, e.g. `scale = 0.5`
+                    return
+                raise self.error(f"{name!r}: a Python float has no hardware format; use a fixed-point type, e.g. "
+                                 f"SFixed[4, 12]({value.value}), or a float, e.g. Float32({value.value})", loop)
             frac = value.frac if isinstance(value, FixedNode) else None
-            node = value.node if isinstance(value, FixedNode) else value
+            fl_value = value if isinstance(value, FloatNode) else None
+            node = value.node if isinstance(value, (FixedNode, FloatNode)) else value
             kind = "state" if name in assigned else ("const" if node.is_const else "pass")
-            lf = Leaf(name, path, node, kind)
+            lf = Leaf(name, path, node, kind, fl_value)
             lf.init_frac = frac or 0
             leaves.append(lf)
             if frac is not None:
@@ -566,6 +592,8 @@ def compile_stream(c, fdef: ast.FunctionDef, top: str, annotations: dict, min_ro
     """Compile a generator over a Stream[T] parameter (see the module docstring)."""
     from . import fixed as fx
     from .fixed_lower import FixedNode
+    from .float_lower import FloatNode
+    from .floats import FloatType
     from .frontend import Seq
 
     params = fdef.args.args
@@ -602,7 +630,11 @@ def compile_stream(c, fdef: ast.FunctionDef, top: str, annotations: dict, min_ro
     base = [pname] if len(in_types) == 1 and not in_tuple else [f"{pname}_{i}" for i in range(len(in_types))]
     elem_nodes, elem_values, in_formats = [], [], []
     for name, t in zip(base, in_types):
-        if isinstance(t, fx.FixedType):
+        if isinstance(t, FloatType):
+            node = g.input(name, t.raw_type)
+            elem_values.append(FloatNode(node, t))
+            in_formats.append(t)
+        elif isinstance(t, fx.FixedType):
             node = g.input(name, t.raw_type)
             elem_values.append(FixedNode(node, t.frac_bits))
             in_formats.append(t)
@@ -618,9 +650,10 @@ def compile_stream(c, fdef: ast.FunctionDef, top: str, annotations: dict, min_ro
         else:  # scratch round of the range analysis: placeholders with the full field ranges
             vals = []
             for name, t in zip(base, in_types):
-                raw = t.raw_type if isinstance(t, fx.FixedType) else t
+                raw = t.raw_type if isinstance(t, (fx.FixedType, FloatType)) else t
                 r = graph.reg(name, raw.min, raw.max, 0)
-                vals.append(FixedNode(r, t.frac_bits) if isinstance(t, fx.FixedType) else r)
+                vals.append(FixedNode(r, t.frac_bits) if isinstance(t, fx.FixedType) else
+                            FloatNode(r, t) if isinstance(t, FloatType) else r)
         return Seq(list(vals), kind="tuple") if in_tuple else vals[0]
 
     lowering = _StreamLowering(c, fdef, step, elem_maker, out_spec)
@@ -654,11 +687,11 @@ def compile_stream(c, fdef: ast.FunctionDef, top: str, annotations: dict, min_ro
     sg.elem_is_tuple = in_tuple
     sg.loop_line = loop.lineno
     sg.in_formats = in_formats
-    sg.out_formats = [t if isinstance(t, fx.FixedType) else None for t in out_spec_types]
+    sg.out_formats = [t if isinstance(t, (fx.FixedType, FloatType)) else None for t in out_spec_types]
     out_names = ["result"] if len(out_spec_types) == 1 and not out_tuple else \
         [f"result_{i}" for i in range(len(out_spec_types))]
     for name, t in zip(out_names, out_spec_types):
-        sg.add_output(name, g.const(0), t.raw_type if isinstance(t, fx.FixedType) else t)
+        sg.add_output(name, g.const(0), t.raw_type if isinstance(t, (fx.FixedType, FloatType)) else t)
     sg.out_is_tuple = out_tuple
     sg.arg_shapes = None
     sg.out_shapes = None
@@ -883,12 +916,16 @@ def stream_inputs(sg: StreamGraph, count: int = 600, seed: int = 1) -> list[list
     """Test streams: an empty one, corner values, runs of repeated values, and random elements."""
     from .testbench import _corners
 
+    from .fixed import port_formats
+    from .floats import FloatType, corner_patterns, random_pattern
+
     rng = random.Random(seed)
     types = [n.attrs["type"] for n in sg.inputs]
-    corners = [_corners(t) for t in types]
+    floats = [f if isinstance(f, FloatType) else None for f in port_formats(sg)[0]]   # float fields: valid patterns
+    corners = [corner_patterns(f) if f else _corners(t) for f, t in zip(floats, types)]
 
     def rand():
-        return tuple(rng.randint(t.min, t.max) for t in types)
+        return tuple(random_pattern(f, rng) if f else rng.randint(t.min, t.max) for f, t in zip(floats, types))
 
     streams = [[], [rand()]]
     streams.append([tuple(rng.choice(c) for c in corners) for _ in range(40)])

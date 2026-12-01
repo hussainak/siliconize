@@ -261,7 +261,7 @@ def hw_inputs(fmt: Format, op: str, int_type, count: int = 300) -> list[tuple[in
         kind, n = int_type[:-1].split("[")
         return [(v,) for v in int_values(int(n), kind == "SInt", count, 2)]
     pats = [(a, b) for a, b in pairs(fmt, count, 6)]
-    unary = op in ("neg", "abs", "to_int", "convert")
+    unary = op in ("neg", "abs", "sqrt", "to_int", "convert")
     return [(a,) for a, _ in pats] if unary else pats
 
 

@@ -14,9 +14,56 @@ on every operation; subnormals are supported on input and output; every NaN resu
 Operations: `add sub mul div` (correctly rounded), `neg abs`, `lt le eq ne gt ge` (a NaN makes all false except `ne`;
 `+0 == -0`), `min max` (NaN if either is NaN, `min(-0, +0) = -0`), `from_int` and `to_int` (any `SInt[n]`/`UInt[n]`;
 truncation toward zero, NaN gives 0, out of range and infinities saturate), `convert` between any two formats
-(overflow to infinity). `function_source(fmt, op, int_type=None, to=None)` returns the source text and the function name;
-`python_op(fmt, op, *args, int_type=None, to=None)` runs *the same text* as Python, so there is one implementation. Not
-done: `sqrt`.
+(overflow to infinity), and `sqrt` (correctly rounded, below). `function_source(fmt, op, int_type=None, to=None)` returns
+the source text and the function name; `python_op(fmt, op, *args, int_type=None, to=None)` runs *the same text* as Python,
+so there is one implementation. `Format(e, m, fn=True)` is the "finite and NaN" variant (no infinities, see
+[Float8E4M3FN](#float8e4m3fn)).
+
+### Square root
+
+`sqrt` is correctly rounded (nearest, ties to even) for every format: `sqrt(-0) = -0`, `sqrt(+inf) = +inf`, a negative
+non-zero number (including a negative subnormal and `-inf`) and NaN give the canonical NaN; subnormal inputs are
+normalised first. The algorithm normalises the significand, makes the exponent even, and computes the integer square
+root of `S * 4**k` by digit recurrence (one restoring step per result bit, a compare and a subtract, unrolled), which is
+the form the compiler handles well: no multiplier, no DSP block, and the pipeliner can cut between the steps. The root
+has at least `m + 2` bits; the remainder being non-zero is the sticky bit, and the shared rounding routine of the other
+operations rounds and packs it (so subnormal results and the tie cases are the same code as in `add` and `mul`).
+
+Cost (`scripts/float_cost.py --ops sqrt`, whole combinational function, no pipelining, Yosys counts):
+
+| op | Spartan-6 (xc6s) | iCE40 | ECP5 (no DSP) | path, Spartan-6 model |
+|---|---|---|---|---|
+| f16 sqrt | 258 LUT, 0 DSP | 178 LUT4 + 131 carry | 169 LUT4 + 80 CCU2C | 138.9 ns (7.2 MHz) |
+| f32 sqrt | 1964 LUT, 0 DSP | 1222 LUT4 + 792 carry | 1142 LUT4 + 424 CCU2C | 241.1 ns (4.1 MHz) |
+
+So a half-precision root costs about as much as a half-precision adder, and a single-precision root is about the size of
+a single-precision divider, with a long path (one compare-subtract per result bit): the compiler pipelines it for the
+board clock like any other operation, and it is the operation to share when several roots are needed.
+
+### Float8E4M3FN
+
+The OCP 8-bit float of machine learning (`Float8E4M3FN`, `Format(4, 3, fn=True)`, as `float8_e4m3fn` in ml_dtypes): 1 sign
+bit, 4 exponent bits (bias 7), 3 mantissa bits, subnormals, and **no infinities**. The exponent field `1111` holds
+ordinary numbers; the only NaN is `S.1111.111` (both signs; every NaN result is the canonical `0.1111.111` = `0x7F`).
+The largest finite value is 448 (`S.1111.110`), the smallest subnormal `2**-9`. Semantics chosen where the format leaves a
+choice (they follow ml_dtypes and are checked against it):
+
+* **Overflow is NaN, not saturation.** A result that rounds beyond 448 is NaN (the exact tie at 464 rounds to the even 448;
+  anything above is NaN). Conversion from a wider format to `Float8E4M3FN` behaves the same way, and an infinity converts
+  to NaN. (The OCP specification also defines a saturating conversion mode; it is not offered, convert with
+  `min`/`max` clamps in the program if saturation is wanted.)
+* Division by zero has no infinity to produce: `x / 0` is NaN (also `0 / 0`). `sqrt` never overflows.
+* Comparisons, `min`/`max`, `neg`, `abs`, integer conversions (NaN to 0, out of range saturates the integer) are as for the
+  other formats; `-0` exists and `+0 == -0`.
+* Promotion: `Float8E4M3FN` with `Float16`, `BFloat16`, `Float32` or `Float64` is the wider format (its values are all
+  exact there); with `Float8E5M2` or a format with at most 4 exponent bits there is no common format (an explicit
+  conversion is required), because no infinity-free value set contains the other.
+
+Verification: the arithmetic is checked against the exact rational model with the FN rules for every input pair of all
+twelve binary operations, for `Float8E4M3FN` and the other 8-bit FN formats `Float[3, 4]`, `Float[5, 2]`, `Float[2, 3]`;
+against ml_dtypes for every pair of `add sub mul div` and the six comparisons, every pattern converted to float32, and
+every float16 pattern and random float32 patterns converted to it; and Python = IR = Verilator RTL on the generated
+functions.
 
 ### How it is checked
 

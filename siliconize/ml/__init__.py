@@ -24,6 +24,7 @@ import numpy as np
 from .graph import (ACTIVATION_OPS, GRU, LSTM, Activation, Add, Argmax, AvgPool, Concat, Conv1D, Conv2D, ConvTranspose1D,
                     ConvTranspose2D, Dense, Flatten, Gather, Identity, Layer, LayerNorm, MatMul, MaxPool, ModelGraph, Mul,
                     ReLU, Reshape, RMSNorm, Slice, Softmax, Transpose, UnsupportedLayer, Upsample, ZeroStuff)
+from .floatmodel import FloatModel, ModelDoesNotFit, build_float_model
 from .quantize import QDense, QGather, QLut, QRecurrent, QReLU, QuantizedModel, quantize, quantize_multiplier, requantize
 from .report import agreement_report, evaluate
 from .trees import QuantizedTrees, TreeEnsemble, UnsupportedModel, from_trees
@@ -34,20 +35,29 @@ __all__ = [
     "Softmax", "Transpose", "UnsupportedLayer", "QDense", "QLut", "QReLU", "QuantizedModel", "quantize", "quantize_multiplier",
     "GRU", "LSTM", "Upsample", "ZeroStuff", "ConvTranspose1D", "ConvTranspose2D", "QGather", "QRecurrent",
     "requantize", "from_graph", "from_torch", "from_keras", "from_jax", "from_onnx", "from_sklearn", "from_tflite",
-    "evaluate",
+    "evaluate", "FloatModel", "ModelDoesNotFit",
     "agreement_report", "from_trees", "QuantizedTrees", "TreeEnsemble", "UnsupportedModel",
 ]
 
 
 def from_graph(graph: ModelGraph, calib_x, normalize=None, multiplier_bits: int = 15,
-               per_channel: bool = True, weight_bits: int = 8) -> QuantizedModel:
+               per_channel: bool = True, weight_bits: int | None = None, weight_format: str | None = None):
     """Quantize an already-built :class:`ModelGraph` with calibration inputs ``calib_x``.
 
     ``weight_bits=4`` stores Dense/Conv weights as signed int4 (activations stay int8); every ``from_*`` takes it.
+    ``weight_format="float16" | "bfloat16" | "float32"`` instead keeps weights *and* activations in that float format
+    (a :class:`FloatModel`, docs/ML.md "Float inference"); it excludes ``weight_bits``. Neither is ever chosen for you:
+    the default is int8.
     """
+    if weight_format is not None and weight_bits is not None:
+        raise ValueError(f"weight_bits={weight_bits} and weight_format={weight_format!r} are exclusive: weight_bits is the "
+                         "integer width (int8/int4), weight_format selects float weights and activations; pass one")
     if normalize is not None:
         graph = graph.fold_input_normalization(*normalize)
-    return quantize(graph, calib_x, multiplier_bits=multiplier_bits, per_channel=per_channel, weight_bits=weight_bits)
+    if weight_format is not None:
+        return build_float_model(graph, weight_format)
+    return quantize(graph, calib_x, multiplier_bits=multiplier_bits, per_channel=per_channel,
+                    weight_bits=8 if weight_bits is None else weight_bits)
 
 
 def _example(calib_x, normalize):

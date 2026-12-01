@@ -78,7 +78,7 @@ def field_format(f: dict):
     if "float" in f:
         from .floats import FloatType
 
-        return FloatType(*f["float"])
+        return FloatType(*f["float"], fn=f.get("fn", False))
     if "frac" not in f:
         return None
     from .fixed import FixedType

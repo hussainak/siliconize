@@ -1,6 +1,6 @@
 # Roadmap
 
-siliconize is early software (version 0.4). This page lists what is known to be missing and what
+siliconize is early software (version 0.5). This page lists what is known to be missing and what
 would make the project more useful. It is a list of intentions, not a promise of dates.
 
 ## Model import: what 0.2 and 0.3 delivered and what is next
@@ -15,8 +15,9 @@ element-wise, norm and Softmax stages as loops. Next:
 
 * **Larger transformers.** Faster inference by sharing fewer stages on bigger devices, and models whose activations
   exceed on-chip RAM.
-* **More floating point.** Square root, arrays of floats, floats in `while` loops and stream designs, float ML inference
-  (float16 / bfloat16 weights instead of int8), and the float8 E4M3FN format used by ML accelerators.
+* **Smaller floating point.** Float adders shared inside loops (multipliers and dividers already are), float ML
+  inference folded into loops with weights in block RAM (today unrolled: too large for small devices), multi-cycle float
+  updates in stream designs, `np.sqrt`.
 * **SDRAM on silicon.** The SDR SDRAM weight streaming (ULX3S, MAX1000) is verified in simulation only.
 * **Keras `MultiHeadAttention`** and the TFLite and JAX attention patterns.
 * **DDR3 and PSRAM controllers**, for boards that have no SDR SDRAM.

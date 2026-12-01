@@ -82,7 +82,7 @@ def fifo_bytes(frame_bytes: int, depth: int) -> int:
 
 def format_field(f) -> dict:
     """The layout entry that tells the host how to read a field: ``frac`` (fixed point) or ``float`` ([E, M])."""
-    return {"float": [f.e, f.m]} if isinstance(f, FloatType) else {"frac": f.frac_bits}
+    return {"float": [f.e, f.m], **({"fn": True} if f.fn else {})} if isinstance(f, FloatType) else {"frac": f.frac_bits}
 
 
 def port_fields(graph: Graph) -> tuple[list, list, int, int]:

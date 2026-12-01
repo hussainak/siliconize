@@ -822,6 +822,16 @@ CNN goes from 0.933 to 0.900, Iris from 0.967 to 0.900 on the held-out sets). Th
 of float / int8 / int4 accuracy and agreement. A QDQ ONNX file whose weights are stored as int4 is read as float weights,
 like any QDQ model, and quantized again with the `weight_bits` you give.
 
+### Float weights and activations
+
+`weight_format="float16"` (or `"bfloat16"`, `"float32"`) on any import function keeps the model in that IEEE format end
+to end instead of quantizing to int8: `ml.from_onnx(model, calib_x, weight_format="float16")`. The result is a
+`FloatModel` (not a `QuantizedModel`) whose `.write(path, "name")` produces an ordinary siliconize program over
+`Float16` ports (one port per input and per logit, plus the class index). It is opt-in, never chosen for you (int8
+stays the default), and exclusive with `weight_bits=`; the compiler never changes the format to make a model fit. Only
+Dense, Conv, MaxPool, AvgPool, ReLU, Flatten/Reshape and Add are supported; any other layer is refused with its name. The
+arithmetic (accumulation order, rounding) and the costs are in [ML.md, "Float inference"](ML.md#float-inference-weight_format).
+
 ### Calibration data
 
 `calib_x` is a sample of input rows, in the same raw domain that the hardware will receive (before any `normalize=`

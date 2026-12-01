@@ -3,6 +3,49 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [0.5.0] - 2026-12-01
+
+Floating point everywhere: square root, the ML float8 format, arrays, loops, streams and opt-in float inference for
+imported models. On a Spartan-6 board (Mojo V3), a Float32 Newton square root in a `while` loop matches Python on
+1041 of 1041 inputs (3,363 LUTs, 56 MHz).
+
+### Added
+
+* Arrays of floats: `Array[Float32, n]` (any `Float[E, M]`) and `NDArray[np.float16 / np.float32 / np.float64, shape]` as
+  inputs, results and locals; float lists with constant and run-time indices; elementwise `+ - * /`, `-`, `abs`,
+  comparisons, broadcasting, in-place operators, `.astype`, `np.zeros` / `np.array` with a float dtype and module-level
+  float arrays; `sum`, `min`, `max` over the elements. Bit-exact against Python and NumPy; Python's `sum` adds left to
+  right with a rounding after every addition. `np.sum`, `np.dot`, `@` on float arrays are refused (NumPy's pairwise and
+  BLAS summation order cannot be reproduced). One float port per element in the layout, host and Device API.
+* Float inference for imported models (M14.7): `weight_format="float16" | "bfloat16" | "float32"` on every import function
+  (`from_torch`, `from_onnx`, `from_keras`, `from_jax`, `from_sklearn`, `from_tflite`, `from_graph`) keeps weights and
+  activations in that IEEE format instead of int8 quantization. Opt-in only (int8 stays the default, its output is
+  byte-identical) and exclusive with `weight_bits=`. Dense, Conv, MaxPool, AvgPool, ReLU, Flatten and Add; other layers are
+  refused with the layer named. The generated module is an ordinary program over `Float16` / `BFloat16` / `Float32`
+  ports (Python = IR = RTL), with a NumPy reference (`FloatModel.forward`) and an accuracy report of float32, int8 and the
+  chosen format. See docs/ML.md "Float inference".
+* Square root of floats, correctly rounded (nearest, ties to even) in every format: `x ** 0.5` and `math.sqrt(x)`.
+  `sqrt(-0) = -0`, `sqrt(+inf) = +inf`, a negative number and NaN give the canonical NaN. A digit-recurrence circuit;
+  checked against the exact rational model (exhaustive for formats up to 16 bits) and NumPy.
+* `Float8E4M3FN`, the OCP 8-bit float of machine learning (no infinities, a single NaN pattern, largest value 448; results
+  beyond the range are NaN, as in `ml_dtypes.float8_e4m3fn`), with all float operations and conversions, checked
+  exhaustively for every input pair.
+* Floating point in `while` loops and data-dependent loops: loop-carried float registers, float loop conditions,
+  Newton iterations and float accumulators with a data-dependent trip count. The loop body is lowered to integer
+  logic and cut into phases for the clock; the float multiplications and divisions share the scheduler's multiplier
+  and divider units.
+* `Stream[Float32]` (any float format) designs: float elements in and out, float registers, golden streams from the
+  Python generator, board-level UART simulation. Float operations on the yields are pipelined like any datapath;
+  a loop-carried float register update is one clock cycle and gets the existing timing warning.
+* Floats as arithmetic inside cycle-level designs (the register update is one cycle: the timing note says when a float
+  operation does not fit it).
+* Float lists and `Array[Float32, n]` values carried by `while` loops (as registers: no block RAM for floats).
+* `a and b` in a loop condition now narrows both operands inside the body (`while n < 20 and err > tol:` bounds `n`).
+
+### Changed
+
+* The compile errors "floating point is not supported in multi-cycle / stream and cycle-level designs" are gone.
+
 ## [0.4.0] - 2026-12-01
 
 Floating point. Programs can use IEEE-754 binary floating point in any format, bit-exact against Python. `a * x + y` in
@@ -27,7 +70,7 @@ Float32 runs on a Spartan-6 board (Mojo V3): 1,876 LUTs, 4 DSP blocks, 63.4 MHz,
 ### Known limits
 
 * No square root yet; no arrays of floats (`Array[Float32, n]`, `NDArray[np.float32, ...]`); floats are refused in
-  `while` loops, stream and cycle-level designs.
+  `while` loops, stream and cycle-level designs (0.4.0 only).
 * Yosys (YoWASP 0.71) crashes synthesizing a Float32 divider for iCE40; Spartan-6 and ECP5 synthesize it.
 
 ## [0.3.0] - 2026-12-01

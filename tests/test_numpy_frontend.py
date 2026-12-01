@@ -58,8 +58,9 @@ def test_annotations():
     assert isinstance(t, NDArrayType) and t.length == 6 and t.shape == (2, 3) and repr(t) == "NDArray[np.int8, (2, 3)]"
     assert NDArray[np.uint16, 4].shape == (4,) and repr(NDArray[np.uint16, 4]) == "NDArray[np.uint16, 4]"
     assert str(np_annotation(np.float32)) == "np.float32"   # a float port (siliconize.floats)
-    with pytest.raises(ValueError, match="floating"):
-        NDArray[np.float32, 4]
+    assert repr(NDArray[np.float32, 4]) == "NDArray[np.float32, 4]" and NDArray[np.float32, 4].elem == UInt[32]
+    with pytest.raises(ValueError, match="only np.float16"):
+        NDArray[np.longdouble, 4]
     with pytest.raises(ValueError, match="fixed shape"):
         np_annotation(np.ndarray)
     with pytest.raises(ValueError):

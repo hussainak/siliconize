@@ -4,7 +4,9 @@
 
 ``Float[E, M]`` has ``E`` exponent bits and ``M`` stored mantissa bits (bias ``2**(E-1) - 1``, subnormals,
 +-infinity and NaN), ``1 + E + M`` bits in all.  Aliases: ``Float16 = Float[5, 10]``, ``BFloat16 = Float[8, 7]``,
-``Float32 = Float[8, 23]``, ``Float64 = Float[11, 52]``, ``Float8E5M2 = Float[5, 2]``.  ``np.float16/32/64``
+``Float32 = Float[8, 23]``, ``Float64 = Float[11, 52]``, ``Float8E5M2 = Float[5, 2]``, and the OCP ``Float8E4M3FN``
+(4 exponent bits, 3 mantissa bits, bias 7, no infinities, one NaN pattern, largest finite value 448; a result
+beyond the range is NaN).  ``np.float16/32/64``
 annotations name the same formats; there the values are NumPy scalars (NumPy rounds every operation too).
 
 Semantics (the same in Python, in the IR and in the hardware)
@@ -50,15 +52,15 @@ class FloatType:
     """A floating-point format: ``Float[E, M]``.  ``np`` names the NumPy dtype of an ``np.float32``-style annotation
     (the golden model then computes with NumPy scalars instead of :class:`FloatValue`)."""
 
-    __slots__ = ("e", "m", "np")
+    __slots__ = ("e", "m", "np", "fn")
 
-    def __init__(self, e: int, m: int, np: str | None = None):
+    def __init__(self, e: int, m: int, np: str | None = None, fn: bool = False):
         for v in (e, m):
             if not isinstance(v, int) or isinstance(v, bool):
                 raise ValueError(f"float format sizes must be integers, got {v!r}")
         if e < 2 or m < 1:
             raise ValueError(f"Float[E, M] needs at least 2 exponent bits and 1 mantissa bit, got [{e}, {m}]")
-        self.e, self.m, self.np = e, m, np
+        self.e, self.m, self.np, self.fn = e, m, np, fn
 
     # -- the format -----------------------------------------------------------
     @property
@@ -72,21 +74,27 @@ class FloatType:
 
     @property
     def fmt(self) -> softfloat.Format:
-        return softfloat.Format(self.e, self.m)
+        return softfloat.Format(self.e, self.m, self.fn)
 
     @property
     def canonical_nan(self) -> int:
-        return ((1 << (self.e + 1)) - 1) << (self.m - 1)
+        return self.fmt.qnan
 
     def plain(self) -> FloatType:
         """The same format without the NumPy marker (what the IR records)."""
-        return FloatType(self.e, self.m) if self.np else self
+        return FloatType(self.e, self.m, fn=self.fn) if self.np else self
 
     def same_format(self, other: FloatType) -> bool:
-        return (self.e, self.m) == (other.e, other.m)
+        return (self.e, self.m, self.fn) == (other.e, other.m, other.fn)
+
+    def holds(self, other: FloatType) -> bool:
+        """True if every finite value of `other` is a value of this format (so `other` converts to it exactly)."""
+        if self.fn != other.fn:   # an IEEE format holds a `fn` one only with a wider exponent (the top binade is finite there)
+            return not self.fn and self.e > other.e and self.m >= other.m
+        return self.e >= other.e and self.m >= other.m
 
     def is_nan(self, bits: int) -> bool:
-        return (bits >> self.m) & ((1 << self.e) - 1) == (1 << self.e) - 1 and bits & ((1 << self.m) - 1) != 0
+        return bits & (self.fmt.sign_mask - 1) > self.fmt.nan_limit
 
     def canonical(self, bits: int) -> int:
         """`bits` with any NaN replaced by the canonical quiet NaN."""
@@ -146,14 +154,16 @@ class FloatType:
 
     # -- identity ---------------------------------------------------------------
     def __eq__(self, other):
-        return isinstance(other, FloatType) and (self.e, self.m, self.np) == (other.e, other.m, other.np)
+        return isinstance(other, FloatType) and (self.e, self.m, self.np, self.fn) == (other.e, other.m, other.np, other.fn)
 
     def __hash__(self):
-        return hash(("float", self.e, self.m, self.np))
+        return hash(("float", self.e, self.m, self.np, self.fn))
 
     def __str__(self):
         if self.np:
             return f"np.{self.np}"
+        if self.fn:
+            return "Float8E4M3FN" if (self.e, self.m) == (4, 3) else f"FloatFN[{self.e}, {self.m}]"
         return NAMES.get((self.e, self.m)) or f"Float[{self.e}, {self.m}]"
 
     __repr__ = __str__
@@ -171,6 +181,7 @@ class _FloatFactory:
 
 Float = _FloatFactory()
 Float16, BFloat16, Float32, Float64, Float8E5M2 = (Float[k] for k in NAMES)
+Float8E4M3FN = FloatType(4, 3, fn=True)
 
 
 _NP_FORMATS = {"float16": (5, 10), "float32": (8, 23), "float64": (11, 52)}
@@ -219,16 +230,17 @@ def to_int_saturating(value, t: HWType) -> int:
 
 
 def promote(a: FloatType, b: FloatType) -> FloatType:
-    """The format of ``a op b``: the one with both the larger exponent and the larger mantissa field."""
+    """The format of ``a op b``: the one that holds every value of the other (the larger exponent and the larger
+    mantissa field; Float8E4M3FN needs an IEEE partner with more exponent bits)."""
     if bool(a.np) != bool(b.np):
         raise TypeError(f"cannot mix {a} and {b}: NumPy floats and siliconize Float types do not combine; "
                         f"convert one explicitly (e.g. {a.plain()}(x) / np.float32(x))")
-    if a.e >= b.e and a.m >= b.m:
+    if a.holds(b):
         return a
-    if b.e >= a.e and b.m >= a.m:
+    if b.holds(a):
         return b
-    raise TypeError(f"{a} and {b} have no common format (neither has both the larger exponent and the larger "
-                    f"mantissa); convert one operand explicitly, e.g. Float[{max(a.e, b.e)}, {max(a.m, b.m)}](x)")
+    raise TypeError(f"{a} and {b} have no common format (neither holds every value of the other); convert one "
+                    f"operand explicitly, e.g. Float[{max(a.e, b.e) + (a.fn or b.fn)}, {max(a.m, b.m)}](x)")
 
 
 class FloatValue:
@@ -298,6 +310,13 @@ class FloatValue:
     def __abs__(self):
         return FloatValue(self.ftype, softfloat.python_op(self.ftype.fmt, "abs", self.bits))
 
+    def __pow__(self, o):
+        """``x ** 0.5`` is the correctly rounded square root (NaN for a negative x, where Python's float gives a
+        complex number); no other power is available."""
+        if isinstance(o, float) and not hasattr(o, "dtype") and o == 0.5:
+            return FloatValue(self.ftype, softfloat.python_op(self.ftype.fmt, "sqrt", self.bits))
+        return NotImplemented
+
     def __lt__(self, o):
         return self._cmp("lt", o)
 
@@ -332,8 +351,10 @@ class FloatValue:
         sign = -1.0 if self.bits >> (t.width - 1) else 1.0
         exp = (self.bits >> t.m) & ((1 << t.e) - 1)
         frac = self.bits & ((1 << t.m) - 1)
-        if exp == (1 << t.e) - 1:
-            return math.nan if frac else sign * math.inf
+        if t.is_nan(self.bits):
+            return math.nan
+        if exp == (1 << t.e) - 1 and not t.fn:
+            return sign * math.inf
         bias = (1 << (t.e - 1)) - 1
         if exp == 0:
             return sign * math.ldexp(frac, 1 - bias - t.m)
@@ -433,19 +454,43 @@ def splice(g, sub, args: list):
 
 def lower_graph(graph):
     """`graph` with every ``fop`` node replaced by the integer logic of its soft-float algorithm.  A graph without
-    float operations is returned unchanged.  The result keeps the float-level graph as ``float_ir``."""
+    float operations is returned unchanged.  The result keeps the float-level graph as ``float_ir``.  Dataflow graphs,
+    multi-cycle (FSM) graphs, stream designs and cycle-level designs are lowered (the scheduler or the pipeliner
+    then splits the integer logic to the clock)."""
     import copy
 
-    if type(graph) is not ir.Graph:  # multi-cycle, stream, cycle and system graphs have no float operations
+    from .sequential import SeqGraph
+    from .stream import StreamGraph
+
+    streamlike = isinstance(graph, StreamGraph) and getattr(graph, "processes", None) is None
+    if not streamlike and type(graph) not in (ir.Graph, SeqGraph):  # (system graphs lower their own operations)
         return graph
-    live = graph.live_nodes()
-    fops = [n for n in live if n.op == "fop"]
+    fops = [n for n in graph.live_nodes() if n.op == "fop"]
     if not fops:
         return graph
-    new = copy.copy(graph)
-    new.nodes, new.inputs, new.outputs, new._cse, new.const_products = [], [], [], {}, {}
+    if streamlike:      # cycle-level designs are stream designs too
+        step = copy.copy(graph.step)
+        new = graph.with_step(step, _rebuild(graph.step, graph.live_nodes(), step))
+    else:
+        new = copy.copy(graph)
+        env = _rebuild(graph, graph.live_nodes(), new)
+        new.outputs = [(name, env[node.id], t) for name, node, t in graph.outputs]
+        if type(graph) is SeqGraph:
+            _remap_fsm(graph, new, env)
+    new.float_ir = graph
+    new.float_ops = {}
+    for n in fops:
+        key = describe_fop(n.attrs)
+        new.float_ops[key] = new.float_ops.get(key, 0) + 1
+    return new
+
+
+def _rebuild(old, live, new):
+    """Copy the `live` nodes of the graph `old` (every input port too) into the empty graph `new`, splicing the integer
+    logic of each ``fop``; returns the map from old node ids to new nodes."""
     env = {}
-    for n in graph.inputs:  # every port stays, used or not
+    new.nodes, new.inputs, new._cse, new.const_products = [], [], {}, {}
+    for n in old.inputs:  # every port stays, used or not
         c = new._new("input", [], n.lo, n.hi, dict(n.attrs), src=n.src)
         c.name = n.name
         new.inputs.append(c)
@@ -463,23 +508,36 @@ def lower_graph(graph):
         else:
             env[n.id] = c = new._new(n.op, args, n.lo, n.hi, dict(n.attrs), src=n.src)
             c.name = n.name
-            if n.id in graph.const_products:
-                x, k = graph.const_products[n.id]
+            if n.id in old.const_products:
+                x, k = old.const_products[n.id]
                 new.const_products[c.id] = (env[x.id], k)
-    new.outputs = [(name, env[node.id], t) for name, node, t in graph.outputs]
-    new.float_ir = graph
-    new.float_ops = {}
-    for n in fops:
-        key = describe_fop(n.attrs)
-        new.float_ops[key] = new.float_ops.get(key, 0) + 1
-    return new
+    return env
+
+
+def _remap_fsm(old, new, env):
+    """The FSM structure (loop states and transitions) of `old`, over the lowered nodes `env` of `new`."""
+    import copy
+
+    def m(n):
+        return None if n is None else env[n.id]
+
+    new.stages, new.transitions = [], []
+    for s in old.stages:
+        c = copy.copy(s)
+        c.regs, c.next, c.writes, c.stay = [m(n) for n in s.regs], [m(n) for n in s.next], \
+            [m(n) for n in s.writes], m(s.stay)
+        new.stages.append(c)
+    for t in old.transitions:
+        new.transitions.append(type(t)(m(t.ret), None if t.outputs is None else [m(n) for n in t.outputs],
+                                       None if t.init is None else [m(n) for n in t.init]))
+    new._live = new._cone_cache = None
 
 
 # -- golden vectors -----------------------------------------------------------------------------------------------
 
 def domain_size(t: FloatType) -> int:
     """Number of valid input patterns: every pattern but the non-canonical NaNs."""
-    return (1 << t.width) - 2 * ((1 << t.m) - 1) + 1
+    return (1 << t.width) - 2 * ((1 << (t.width - 1)) - 1 - t.fmt.nan_limit) + 1
 
 
 def domain(t: FloatType) -> list[int]:
@@ -495,11 +553,13 @@ def corner_patterns(t: FloatType) -> list[int]:
                 (bias, 0), (bias, 1), (bias, ones), (bias - 1, ones), (bias - 1, 0), (bias + 1, 0), (bias + 1, 1),
                 (bias + t.m, 0), (bias + t.m + 1, 0), (max(bias - t.m - 1, 0), 0), (max(bias - t.m, 0), 0)]
     sign = 1 << (t.width - 1)
+    if t.fn:
+        exp_frac.append((top, ones - 1))   # the largest finite value
     out = {t.canonical_nan}
     for ex, fr in exp_frac:
         if 0 <= ex <= top:
-            out.add((ex << t.m) | fr)
-            out.add(sign | (ex << t.m) | fr)
+            out.add(t.canonical((ex << t.m) | fr))
+            out.add(t.canonical(sign | (ex << t.m) | fr))
     return sorted(out)
 
 

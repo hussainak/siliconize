@@ -18,7 +18,8 @@ from siliconize.frontend import compile_file
 from siliconize.vendors import yosys_netlist
 from siliconize.verilog import emit_verilog
 
-FORMATS = {"f16": softfloat.FLOAT16, "bf16": softfloat.BFLOAT16, "f32": softfloat.FLOAT32, "f64": softfloat.FLOAT64}
+FORMATS = {"f16": softfloat.FLOAT16, "bf16": softfloat.BFLOAT16, "f32": softfloat.FLOAT32, "f64": softfloat.FLOAT64,
+           "e4m3fn": softfloat.FLOAT8_E4M3FN}
 
 
 def main() -> None:

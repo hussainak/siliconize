@@ -43,7 +43,6 @@ import importlib.util
 import itertools
 import inspect
 import sys
-import re
 import typing
 from pathlib import Path
 
@@ -52,6 +51,7 @@ from . import ir
 from .fixed_lower import FixedLowering, FixedNode, FloatConst, is_fixed_like
 from . import floats as fl
 from .float_lower import FloatLowering, FloatNode
+from .np_float import NumpyFloatLowering
 from .np_lower import NDArrayType, NpArray, NpScalar, NpScalarType, NumpyLowering, is_np, np_annotation
 from .sequential import contains_return
 from .asserts import parameter_bounds
@@ -166,7 +166,7 @@ def _scaled(xlo: int, xhi: int, xex: set, c: int):
     return lo, hi, {v * c for v in xex}
 
 
-class Compiler(FloatLowering, FixedLowering, NumpyLowering):
+class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.source = SourceInfo(self.path, self.path.read_text())
@@ -262,10 +262,6 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
         self._check_signature(fdef)
         from . import cycle, stream
 
-        if (cycle.is_cycle_function(fdef, annotations) or stream.is_stream_function(fdef, annotations)) and any(
-                re.search(r"Float|float(16|32|64)", repr(ann)) for ann in annotations.values()):
-            raise self.error("floating point is not supported in stream and cycle-level designs yet (only in "
-                             "dataflow functions)", fdef)
         if cycle.is_cycle_function(fdef, annotations):   # pins: one clock cycle per `yield`
             from . import scheduling as schedule
 
@@ -285,7 +281,7 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
                 t = self.asserted_type(arg, ann, bounds[arg.arg])
             if t is None:
                 t = ann if isinstance(ann, ArrayType) else fl.float_annotation(ann) or fx.fixed_annotation(ann) or from_annotation(ann)
-            if isinstance(t, ArrayType) and fx.fixed_annotation(t.elem) is not None:
+            if isinstance(t, ArrayType) and not isinstance(t.elem, fl.FloatType) and fx.fixed_annotation(t.elem) is not None:
                 raise self.error(f"parameter {arg.arg!r}: arrays of fixed-point values are not supported yet", arg)
             if t is None:
                 raise self.error(
@@ -312,8 +308,6 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
             uses_np = any(isinstance(t, (NpScalarType, NDArrayType)) for _, t in arg_types) or self._np_out
             np_msg = "NumPy values in multi-cycle designs (hardware loops) are not supported yet"
             has_fixed = any(isinstance(t, fx.FixedType) for _, t in arg_types + out_spec)
-            has_float = any(isinstance(t, fl.FloatType) for _, t in arg_types + out_spec)
-            float_msg = "floating point in multi-cycle (while-loop) designs is not supported yet"
             fixed_msg = ("fixed-point ports in multi-cycle (while-loop) designs are not supported yet; "
                          "pass raw integers (x.raw) or keep the loop unrolled")
             try:
@@ -329,12 +323,8 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
                     raise self.error(np_msg, fdef) from None
                 if has_fixed:
                     raise self.error(fixed_msg, fdef) from None
-                if has_float:
-                    raise self.error(float_msg, fdef) from None
                 raise
             if g is not None:
-                if has_float:
-                    raise self.error(float_msg, fdef)
                 if has_fixed:
                     raise self.error(fixed_msg, fdef)
                 if uses_np and getattr(g, "stages", None):
@@ -406,10 +396,13 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
         for name, t in arg_types:
             if isinstance(t, NDArrayType):  # one port per element, C (row-major) order, like Array
                 env[name] = NpArray(t.shape, t.dtype, [g.input(f"{name}_{i}", t.elem) for i in range(t.length)])
-                g.in_formats += [None] * t.length
+                g.in_formats += [t.ftype] * t.length  # float elements: the ports carry bit patterns
             elif isinstance(t, NpScalarType):
                 env[name] = NpScalar(g.input(name, t.hw), [t.dtype])
                 g.in_formats.append(None)
+            elif isinstance(t, ArrayType) and isinstance(t.elem, fl.FloatType):
+                env[name] = Seq([FloatNode(g.input(f"{name}_{i}", t.elem.raw_type), t.elem) for i in range(t.length)])
+                g.in_formats += [t.elem] * t.length
             elif isinstance(t, ArrayType):
                 env[name] = Seq([g.input(f"{name}_{i}", t.elem) for i in range(t.length)])
                 g.in_formats += [None] * t.length
@@ -459,11 +452,15 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
                 ports.append((base, self.as_node(value, where), t))
                 self.graph.out_formats.append(None)
                 continue
-            self.graph.out_formats += [None] * length
+            is_float = isinstance(t, fl.FloatType)
+            self.graph.out_formats += [t if is_float else None] * length
             if not isinstance(value, Seq) or len(value.items) != length:
                 got = f"{len(value.items)} values" if isinstance(value, Seq) else "a single value"
                 raise self.error(f"{base}: the annotation declares an array of {length} values but the function returns {got}", where)
-            ports += [(f"{base}_{i}", self.as_node(v, where), t) for i, v in enumerate(value.items)]
+            if is_float:
+                ports += [(f"{base}_{i}", self.fl_output(f"{base}_{i}", v, t, where), t.raw_type) for i, v in enumerate(value.items)]
+            else:
+                ports += [(f"{base}_{i}", self.as_node(v, where), t) for i, v in enumerate(value.items)]
         for name, node, t in ports:
             if name not in fixed_ports and not (t.min <= node.lo and node.hi <= t.max):
                 self.graph.warnings.append(
@@ -499,9 +496,9 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
                 return (None, nt)
             if nt is not None:
                 self._np_out = True
-                return (nt.length, nt.elem) if isinstance(nt, NDArrayType) else (None, nt.hw)
+                return (nt.length, nt.ftype or nt.elem) if isinstance(nt, NDArrayType) else (None, nt.hw)
             if isinstance(a, ArrayType):
-                if fx.fixed_annotation(a.elem) is not None:
+                if not isinstance(a.elem, fl.FloatType) and fx.fixed_annotation(a.elem) is not None:
                     raise self.error("arrays of fixed-point results are not supported yet", fdef)
                 return (a.length, a.elem)
             ft = fl.float_annotation(a) or fx.fixed_annotation(a)
@@ -1412,6 +1409,8 @@ class Compiler(FloatLowering, FixedLowering, NumpyLowering):
             return Seq([self._select_index(index, lo, [c.items[k] for c in cands], where)
                         for k in range(len(first.items))],
                        kinds.pop() if len(kinds) == 1 else "mixed", frozenset().union(*(c.prov for c in cands)))
+        if any(isinstance(c, FloatNode) for c in cands):
+            return self.fl_select_index(index, lo, cands, where)
         if any(is_np(c) for c in cands):
             return self.np_select_index(index, lo, cands, where)
         nodes = [self.as_node(c, where) for c in cands]

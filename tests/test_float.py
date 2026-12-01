@@ -228,8 +228,6 @@ def test_numpy_float_golden_equals_siliconize_float_golden():
     ("def f(a: Float32, b: Float16, c: UInt[1]) -> Float32:\n    return a if c else b\n", "different float formats"),
     ("def f(a: Float32) -> SInt[8]:\n    return a % 2\n", "not defined for floats"),
     ("def f(a: np.float32) -> SInt[8]:\n    return int(a)\n", "SInt\\[N\\]\\(x\\)"),
-    ("def f(a: Float32) -> Float32:\n    n = 1\n    while a > 1.0:\n        a = a / 2\n    return a\n",
-     "multi-cycle"),
     ("def f(a: Float32) -> SInt[8]:\n    return a + 1\n", "returned through the integer port"),
 ])
 def test_compile_errors(tmp_path, src, message):
@@ -237,9 +235,12 @@ def test_compile_errors(tmp_path, src, message):
         Compiler(write(tmp_path, src))._compile("f") if "while" not in src else compile_file(write(tmp_path, src), "f")
 
 
-def test_numpy_float_arrays_are_rejected(tmp_path):
-    with pytest.raises(ValueError, match="arrays of floats"):
-        Compiler(write(tmp_path, "def f(xs: NDArray[np.float32, 2]) -> np.float32:\n    return xs[0]\n"))
+def test_numpy_float_arrays_are_accepted(tmp_path):
+    """Arrays of floats are M14.5 (tests/test_float_arrays.py); other NumPy float types are still errors."""
+    graph, _ = float_ir(write(tmp_path, "def f(xs: NDArray[np.float32, 2]) -> np.float32:\n    return xs[0]\n"), "f")
+    assert [str(f) for f in port_formats(graph)[0]] == ["np.float32"] * 2
+    with pytest.raises(ValueError, match="only np.float16, np.float32 and np.float64"):
+        Compiler(write(tmp_path, "def f(xs: NDArray[np.longdouble, 2]) -> np.float32:\n    return xs[0]\n"))
 
 
 def test_float_as_integer_index_is_an_error(tmp_path):
@@ -372,12 +373,6 @@ def test_device_api_takes_and_returns_floats():
             assert device.check_against_python(dev, 200) > 0
     with device.open(PROGRAMS, "f_np", target="python") as dev:
         assert type(dev.f_np(2.0, 3.0)) is np.float32
-
-
-def test_stream_designs_reject_floats(tmp_path):
-    src = write(tmp_path, "def run(xs: Stream[Float32]) -> Stream[Float32]:\n    for x in xs:\n        yield x * 2.0\n")
-    with pytest.raises(CompileError, match="not supported in stream and cycle-level"):
-        compile_file(src, "run")
 
 
 def test_pipelined_float_design_meets_the_default_clock():

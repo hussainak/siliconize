@@ -111,12 +111,15 @@ class NDArrayType:
         shape = (shape,) if isinstance(shape, int) else shape
         if not (isinstance(shape, tuple) and shape and all(isinstance(n, int) and n >= 1 for n in shape)):
             raise ValueError(f"NDArray shape must be a positive integer or a tuple of them, got {shape!r}")
-        dt = as_dtype(dtype)
+        from .floats import float_annotation
+
+        self.ftype = float_annotation(dtype)  # np.float16/32/64: elements are float bit patterns (np_float.py)
+        dt = numpy().dtype(self.ftype.np) if self.ftype else as_dtype(dtype)
         if dt is None:
-            raise ValueError(f"NDArray element type must be a NumPy integer type such as np.int8, got {dtype!r}")
+            raise ValueError(f"NDArray element type must be a NumPy type such as np.int8 or np.float32, got {dtype!r}")
         self.dtype = dt
         self.shape = shape
-        self.elem = hw_of(dt)
+        self.elem = self.ftype.raw_type if self.ftype else hw_of(dt)
         self.length = _size(shape)
 
     def __repr__(self):
@@ -188,6 +191,11 @@ class NpArray:
 
 def is_np(v) -> bool:
     return isinstance(v, (NpScalar, NpArray))
+
+
+def is_float_array(v) -> bool:
+    """A NumPy float array: its items are bit patterns (np_float.py)."""
+    return isinstance(v, NpArray) and v.dtype.kind == "f"
 
 
 def _size(shape) -> int:
@@ -360,6 +368,8 @@ class NumpyLowering:
 
     # -- operators ------------------------------------------------------------------------------
     def np_binop(self, op: ast.operator, left, right, where):
+        if is_float_array(left) or is_float_array(right):
+            return self.npf_binop(op, left, right, where)
         if isinstance(op, ast.MatMult):
             return self._np_matmul(left, right, where, "@")
         if isinstance(op, ast.Div):
@@ -461,6 +471,8 @@ class NumpyLowering:
         g = self.graph
         if isinstance(op, ast.Not):
             return g.op("eq", self.truthy(v, where), g.const(0))  # a Python bool
+        if is_float_array(v):
+            return self.npf_unary(op, v, where)
         tags = self._np_tags(v, where)
         if len(tags) != 1:
             raise self._np_ambiguous(tags, where)
@@ -476,6 +488,8 @@ class NumpyLowering:
         return self._np_make(shape, r, [self._np_cast(g.op("neg", x), r) for x in items])
 
     def np_abs(self, v, where):
+        if is_float_array(v):
+            return self.npf_abs(v, where)
         tags = self._np_tags(v, where)
         if len(tags) != 1:
             raise self._np_ambiguous(tags, where)
@@ -489,6 +503,8 @@ class NumpyLowering:
 
     def np_compare(self, opname: str, left, right, where):
         """Exact comparison (NumPy compares mixed signedness and Python ints exactly): np.bool_ result(s)."""
+        if is_float_array(left) or is_float_array(right):
+            return self.npf_compare(opname, left, right, where)
         tl, tr = self._np_tags(left, where), self._np_tags(right, where)
         bool_dt = numpy().dtype(bool)
         alts = {PY if (a == PY and b == PY) else bool_dt for a in tl for b in tr}
@@ -533,7 +549,7 @@ class NumpyLowering:
         if isinstance(value, NpScalar):
             return value.node
         if isinstance(value, NpArray):
-            return Seq(list(value.items), "list")
+            return Seq(self.np_elements(value), "list")
         if isinstance(value, Seq) and any(is_np(x) for x in value.items):
             return Seq([self.np_port_value(x, where) for x in value.items], value.kind, value.prov)
         return value
@@ -553,6 +569,13 @@ class NumpyLowering:
             return NotImplemented
         from .frontend import GLOBAL_PROV, _PROV
 
+        if obj.dtype.kind == "f" and obj.ndim >= 1 and obj.size:  # float weights: constant bit patterns
+            from .floats import np_float_type
+
+            t = np_float_type(obj.dtype)
+            bits = obj.view(f"uint{t.width}").ravel().tolist()
+            return NpArray(obj.shape, obj.dtype, [self.graph.const(b) for b in bits],
+                           frozenset([GLOBAL_PROV, next(_PROV)]))
         if obj.dtype.kind not in "iub" or obj.ndim == 0 and isinstance(obj, np.ndarray) or obj.size == 0:
             raise self.error(f"global {name!r}: only NumPy integer/bool scalars and non-empty arrays can be used in "
                              f"hardware (it has dtype {obj.dtype}, shape {obj.shape})", where)
@@ -581,6 +604,8 @@ class NumpyLowering:
 
     def _np_convert_for_store(self, value, dt, shape, where) -> list:
         """Element values for storing `value` into positions of `shape` of a `dt` array."""
+        if dt.kind == "f":
+            return self.npf_store(value, dt, shape, where)
         if isinstance(value, NpArray):  # cast like astype (wraps)
             try:
                 m = numpy().broadcast_to(_index_array(value.shape), shape).ravel().tolist()
@@ -605,6 +630,8 @@ class NumpyLowering:
 
     def np_inplace(self, op, current: NpArray, rhs, where) -> NpArray:
         """The result of `current OP= rhs`, stored back into `current`'s dtype (casting='same_kind')."""
+        if is_float_array(current):
+            return self.npf_inplace(op, current, rhs, where)
         kind = _AST_BINOPS.get(type(op))
         if kind is None:
             raise self.error(f"in-place {type(op).__name__} is not supported for NumPy arrays", where)
@@ -681,7 +708,7 @@ class NumpyLowering:
             items = [self._select_index(index, lo, [by_value.get(v, columns[0])[k] for v in range(lo, values[-1] + 1)],
                                         where) for k in range(_size(shape))]
         if shape == ():
-            return NpScalar(items[0], [arr.dtype])
+            return self.np_element(items[0], arr.dtype)
         return NpArray(shape, arr.dtype, items, arr.prov)  # basic indexing gives a view
 
     def np_axis0_items(self, v, where) -> list:
@@ -689,7 +716,7 @@ class NumpyLowering:
         if not isinstance(v, NpArray):
             raise self.error("NumPy scalars are not iterable", where)
         if len(v.shape) == 1:
-            return [NpScalar(x, [v.dtype]) for x in v.items]
+            return [self.np_element(x, v.dtype) for x in v.items]
         m = len(v.items) // v.shape[0]
         return [NpArray(v.shape[1:], v.dtype, v.items[i * m:(i + 1) * m], v.prov) for i in range(v.shape[0])]
 
@@ -724,13 +751,18 @@ class NumpyLowering:
             return getattr(base, expr.attr, _NOVALUE)
         return _NOVALUE
 
-    def _np_dtype_arg(self, expr, env, where, required=True):
+    def _np_dtype_arg(self, expr, env, where, required=True, floats=False):
         if expr is None:
             if required:
                 raise self.error("dtype= is required (NumPy would choose a default dtype)", where)
             return None
+        from .floats import float_annotation
+
+        obj = self._np_static(expr, env)
+        if floats and float_annotation(obj) is not None:
+            return numpy().dtype(float_annotation(obj).np)
         try:
-            dt = as_dtype(self._np_static(expr, env))
+            dt = as_dtype(obj)
         except ValueError as exc:
             raise self.error(str(exc), expr) from None
         if dt is None:
@@ -801,7 +833,9 @@ class NumpyLowering:
         np = numpy()
         if attr == "astype":
             b = self._np_bind(e, ".astype", ["dtype"], 1)
-            dt = self._np_dtype_arg(b["dtype"], env, e)
+            dt = self._np_dtype_arg(b["dtype"], env, e, floats=True)
+            if dt.kind == "f" or is_float_array(base):
+                return self.npf_astype(base, dt, e)
             if isinstance(base, NpScalar):
                 if PY in base.alts:
                     raise self._np_ambiguous(base.alts, e)
@@ -827,6 +861,7 @@ class NumpyLowering:
             b[params[0]] = _Value(self_value)
         values = {k: v.value if isinstance(v, _Value) else self.lower_expr(v, env)
                   for k, v in b.items() if k not in ("axis", "dtype")}  # those two are compile-time constants
+        self.npf_reject(name, values.values(), e)
         return b, values
 
     def _np_call_minmax(self, e, env, self_value):
@@ -932,7 +967,7 @@ class NumpyLowering:
     def _np_call_zeros(self, e, env, self_value):
         b = self._np_bind(e, "np.zeros", ["shape", "dtype"], 1)
         shape = self._np_const_ints([b["shape"]], env, e)
-        dt = self._np_dtype_arg(b.get("dtype"), env, e)
+        dt = self._np_dtype_arg(b.get("dtype"), env, e, floats=True)  # an all-zero bit pattern is 0.0 too
         return NpArray(shape, dt, [self.graph.const(0)] * _size(shape))
 
     def _np_call_array(self, e, env, self_value):
@@ -940,7 +975,7 @@ class NumpyLowering:
         from .frontend import Seq
 
         b = self._np_bind(e, "np.array", ["object", "dtype"], 2)
-        seq, dt = self.lower_expr(b["object"], env), self._np_dtype_arg(b["dtype"], env, e)
+        seq, dt = self.lower_expr(b["object"], env), self._np_dtype_arg(b["dtype"], env, e, floats=True)
 
         def shape_of(v):
             if not isinstance(v, Seq):
@@ -955,6 +990,8 @@ class NumpyLowering:
 
         if not isinstance(seq, Seq):
             raise self.error("np.array() needs a list or tuple of values here", e)
+        if dt.kind == "f":
+            return NpArray(shape_of(seq), dt, [self.npf_store(x, dt, (), e)[0] for x in flat(seq)])
         return NpArray(shape_of(seq), dt, [self._np_store_scalar(x, dt, e) for x in flat(seq)])
 
     def _np_convert_call(self, cls, e, env):
@@ -977,6 +1014,20 @@ class NumpyLowering:
         """abs/min/max/int/bool/sum with NumPy arguments (NotImplemented otherwise)."""
         from .frontend import Seq
 
+        if args and is_float_array(args[0]):  # Python's own loop over the elements: left to right, rounded each time
+            if name == "abs":
+                return self.npf_abs(args[0], where)
+            if name in ("min", "max") and len(args) == 1 and len(args[0].shape) > 1:
+                raise self.error(f"{name}() of a multi-dimensional NumPy array raises in Python (ambiguous truth value)", where)
+            if name in ("sum", "min", "max") and len(args) == 1 or name == "sum":
+                items = self.np_axis0_items(args[0], where)
+                if name == "sum":
+                    acc = args[1] if len(args) == 2 else self.graph.const(0)
+                    for v in items:
+                        acc = self.binop(ast.Add(), acc, v, where)
+                    return acc
+                return self.fl_minmax(name, items, where)
+            raise self.error(f"{name}() of a NumPy float array is not supported here", where)
         if name == "sum" and args and isinstance(args[0], NpArray):
             items = self.np_axis0_items(args[0], where)
         else:

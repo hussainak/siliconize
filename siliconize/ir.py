@@ -348,6 +348,8 @@ class Graph:
     def op(self, op: str, *args: Node, **attrs) -> Node:
         if all(a.is_const for a in args):
             return self.const(evaluate(op, [a.attrs["value"] for a in args], attrs))
+        if op in ("shlv", "shrv") and args[1].is_const:      # a shift by a known amount is a plain shift
+            return self.op("shl" if op == "shlv" else "shr", args[0], k=args[1].attrs["value"])
         simplified = self._simplify(op, args, attrs)
         if simplified is not None:  # an existing node now also implements the current source
             return simplified.cite()

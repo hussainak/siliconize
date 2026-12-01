@@ -509,10 +509,13 @@ def axpy(a: Float32, x: Float32, y: Float32) -> Float32:
 
 **Types.** `Float[E, M]` has `E` exponent bits and `M` stored mantissa bits (IEEE-754 binary layout: sign, exponent
 with bias `2**(E-1) - 1`, subnormals, infinities, NaN), `1 + E + M` bits in all. Aliases: `Float16 = Float[5, 10]`,
-`BFloat16 = Float[8, 7]`, `Float32 = Float[8, 23]`, `Float64 = Float[11, 52]`, `Float8E5M2 = Float[5, 2]`.
+`BFloat16 = Float[8, 7]`, `Float32 = Float[8, 23]`, `Float64 = Float[11, 52]`, `Float8E5M2 = Float[5, 2]`. `Float8E4M3FN`
+is the OCP 8-bit format of machine learning (4 exponent bits, 3 mantissa bits, bias 7) **without infinities**: the only NaN
+is the pattern `S.1111.111`, the largest finite value is 448, and a result beyond the range is NaN (not saturated), as in
+`ml_dtypes.float8_e4m3fn`; it is a different format from `Float[4, 3]`, which has infinities. See [FLOAT.md](FLOAT.md#float8e4m3fn).
 `np.float16`, `np.float32` and `np.float64` annotations name the same formats; there the function receives NumPy
 scalars (NumPy rounds every operation too, and the result is checked to equal the hardware bit for bit). Arrays of
-floats (`Array[Float32, 4]`, `NDArray[np.float32, ...]`) are not supported yet; lists of floats and loops that unroll are.
+floats are described under "Arrays of floats" below.
 
 **Semantics (identical in Python, in the IR and in the hardware).**
 
@@ -522,15 +525,21 @@ floats (`Array[Float32, 4]`, `NDArray[np.float32, ...]`) are not supported yet; 
 * Comparisons are IEEE: a NaN compares false (except `!=`), `+0 == -0`. `bool(x)` is `x != 0`.
 * Operators: `+ - * /`, unary `-`, `abs()`, comparisons, `min()` and `max()` (Python's: they keep the first of equal
   values, so `max(nan, 1.0)` is the NaN), `Float32(x)`-style conversions between formats, from integers and from
-  float literals. `sum()` starts from the integer 0 like Python. `//`, `%`, `**` and shifts are errors.
+  float literals. `sum()` starts from the integer 0 like Python. `//`, `%`, shifts and powers other than `** 0.5` are errors.
+* Square root, correctly rounded for every format: `x ** 0.5` (for `Float[E, M]` values; a negative `x` gives NaN, `-0`
+  gives `-0`, `+inf` gives `+inf`) and `math.sqrt(x)` (for `Float` and `np.float*` values). `math.sqrt` returns a Python
+  float in the Python function, so its result behaves like a float literal (see the branch rule below: combine it with a
+  `Float` of the same format or convert it, `Float32(math.sqrt(x))`), it is refused for formats that Python's double
+  precision would round twice (use `x ** 0.5`), and, as in Python, `math.sqrt` of a negative number raises `ValueError` in the
+  Python function: guard it (`math.sqrt(x) if x >= 0.0 else ...`). The hardware returns NaN there. Cost: [FLOAT.md](FLOAT.md#square-root).
 * `SInt[N](x)` / `UInt[N](x)` convert to an integer: truncate towards zero, NaN becomes 0, out of range and
   infinities saturate at the type's range (unlike the wrapping cast of an integer). `int(x)` is the same with
   `SInt[32]`, like the `int` annotation (not available for `np.float*`, whose Python `int()` raises on NaN).
 * Integers and float literals mixed with a float adopt its format (rounded to nearest even, like NumPy's NEP 50
   weak scalars): `x * 2`, `x + 0.1`, `x * n` with `n: SInt[12]`. Hardware integers are converted by a conversion unit
   (constants at compile time).
-* Two float formats promote to the one with both the larger exponent and the larger mantissa field
-  (`Float16 + Float32` is `Float32`). If neither dominates (`Float16` with `BFloat16`) it is a compile error that asks
+* Two float formats promote to the one that holds every value of the other: the larger exponent and the larger mantissa
+  field (`Float16 + Float32` is `Float32`; `Float8E4M3FN + Float16` is `Float16`, `Float8E4M3FN` with `Float8E5M2` has no common format). If neither dominates (`Float16` with `BFloat16`) it is a compile error that asks
   for an explicit conversion, e.g. `Float32(x)`. NumPy floats and `Float[E, M]` values do not mix, and neither do
   NumPy integers and floats (convert with `Float32(n)` / `np.float32(n)`).
 * A returned value must have the format of the result port (literals and integers are converted); returning a float
@@ -539,7 +548,35 @@ floats (`Array[Float32, 4]`, `NDArray[np.float32, ...]`) are not supported yet; 
   branch in Python. The literal must be exactly representable in the format, and the result may only be combined with
   a value of the same format that has no such ambiguity, or be converted first (`Float32(x if x > 0 else 0.0)`);
   otherwise the compiler refuses instead of letting Python and the hardware round differently.
-* Floating point is not supported in multi-cycle (while-loop) designs, stream or cycle-level designs yet.
+* Floats work in `while` loops, `Stream[Float32]` designs and cycle-level designs too; see "Floats in loops, streams
+  and cycle-level designs" below.
+
+**Arrays of floats.** `Array[Float32, n]` (any `Float[E, M]`) works like an integer `Array`: one float port per element
+(`a_0`, `a_1`, ...), inputs, results (also inside a tuple) and local lists (`[Float32(0)] * 8`, literals,
+comprehensions), constant and run-time indices (a multiplexer over the bit patterns), `for` loops that unroll, and
+`max`, `min` and `sum` over the elements. `NDArray[np.float32, shape]` (also `np.float16` and `np.float64`, any shape)
+is a NumPy array: the function receives a real `np.ndarray`, and the golden model is NumPy's own arithmetic
+(every element operation is correctly rounded, so NumPy and the hardware agree bit for bit). Supported on them:
+elementwise `+ - * /` and unary `-`, `abs`, comparisons (an `np.bool_` array), broadcasting, Python numbers and
+`np.float*` scalars as operands (a Python number adopts the array's format, as in NumPy 2), in-place `a += b`,
+indexing, slicing, `.reshape`, `.T`, `.copy()`, item and slice assignment, `.astype(np.float32)` (also from an
+integer array), `np.zeros(shape, dtype=np.float32)`, `np.array(list, dtype=np.float32)`, module-level float arrays as
+constants (weights), `for x in a`, and the `sum`, `min`, `max` and `abs` builtins. NumPy floats and `Float[E, M]`
+do not mix, and an integer array does not mix with a float array (use `.astype`).
+
+* **Summation order.** Python's `sum(xs)` and a loop `acc += x` add left to right and round after every addition; so do
+  the hardware and the golden model (`sum(a[i] * b[i] for i in range(n))` is a dot product, each product and each
+  addition rounded once). NumPy's own `np.sum`, `.sum()`, `np.dot`, `np.matmul` and `@` on float arrays are **refused
+  with a clear error**: NumPy adds a float array *pairwise* (in blocks of 8 elements, which differs from a loop from
+  8 elements on: measured on random float32 data 9,500 of 20,000 sums of 8 differ) and its dot products use BLAS
+  kernels (on random data 19% of the 3-element and 41% of the 8-element float32 dot products differ from a loop), so no fixed hardware order
+  reproduces what NumPy computes; the compiler does not guess. `np.maximum`, `np.minimum`, `np.clip`, `np.where` and
+  the other NumPy functions are refused too (NumPy propagates NaN there, unlike Python's `max`).
+* **Lists in RAM and loops.** Lists of floats are unrolled like any list. A float list carried through a data-dependent
+  (`while`) loop, which is where the block RAM pass would apply, waits for floats in multi-cycle designs (M14.6).
+* **Ports.** The layout JSON has one `"float": [E, M]` entry per element; `--call` takes the elements one after another
+  (`--call 1 2 3 4 0.5 0.25 2 -1`), and `dev.dot4(1.0, 2.0, ..., -1.0)` returns float values (a tuple for several
+  elements). See [tests/float_array_programs.py](../tests/float_array_programs.py).
 
 **What the hardware is.** Each operation is integer logic generated from the bit-exact algorithms in
 `siliconize.softfloat`, compiled by the same front end (so the pipeliner, the timing model and the whole verification
@@ -547,6 +584,38 @@ chain apply unchanged); a float value is an opaque `1 + E + M` bit pattern and t
 float operations. The IR (`--dump-ir`) shows the float-level operations (`fop.add<Float32>`) and the number of
 integer operations they lower to; the compile report lists the float operations. A 32-bit multiplier or divider is a
 sizeable circuit: see [FLOAT.md](FLOAT.md) for the cost of each operation.
+
+**Floats in loops, streams and cycle-level designs.**
+
+* *`while` loops and data-dependent loops (FSM designs).* A float variable the loop assigns is a register holding the
+  bit pattern, and it keeps the format it started with; start it from a typed value (`acc = Float32(0.0)`, not
+  `acc = 0.0`: a bare Python float has no format) and keep the format inside the loop (`Float32(...)` converts). Float
+  conditions work (`while x < limit:`, `while n < 20 and abs(x - y) > 0.001:`), and so do float values mixed with
+  integer counters and results. The float operations are lowered to integer logic inside the loop body, and the
+  scheduler cuts the body into phases that fit the clock (the board's clock by default): one iteration of a Newton
+  step `(x + a / x) * 0.5` in Float32 is 35 cycles at 50 MHz. The units are shared by the scheduler's existing rule,
+  there is no float-specific one: the big circuits of a float operation are its integer multiplier (mantissa product)
+  and divider (mantissa quotient), which are the shared `mul` and `div` units (`multipliers=` / `dividers=`, or the
+  device's DSP blocks by default; one unit serves every float multiplication of the loop). A float adder, comparator or
+  converter is plain logic, as an integer adder is: it exists once per use in the source and its result is held in
+  phase registers between phases. The proven latency bound of such a loop is the size of its state space (2^32 per
+  Float32 register), so it is astronomically large and only the testbench watchdog uses it; the real latency is
+  data dependent (`latency 36..736 cycles` in the report). A float loop that does not terminate in Python does not
+  terminate in hardware either (`while x >= 1.0:` with `x = inf`): bound it with a counter, as the examples do.
+* *`Stream[Float32]` designs.* The element types and the yields are floats, the golden stream is the Python generator on
+  float values, and the test streams use valid float patterns (corner values and random ones). Float operations on the
+  yielded values are in the yield datapath, which `--clock` pipelines like any combinational design (a Float32
+  scale-and-offset is 13 pipeline stages at 50 MHz), with back-pressure. A float *loop-carried* register (`acc = acc +
+  x`, an exponential moving average) is the register update of one element, which is one clock cycle and cannot be
+  pipelined: the design is correct in simulation, but the compile report warns that the update takes longer than the
+  clock period (about 80 ns for a Float16 addition, 225 ns for the moving average), so such a design needs a lower
+  clock. Use a `while`-loop design (above) when a multi-cycle float recurrence has to run at the board's clock.
+* *Cycle-level designs.* A cycle-level design is one clock cycle per `yield`, and the pins are integers (`In[UInt[8]]`);
+  floats can be used inside it as arithmetic on values (`acc = acc + Float32(sample.value)`, `UInt[16](acc)`), correct in
+  simulation against the Python model. A float operation takes far longer than a 50 MHz cycle, so the compile report
+  says the register update does not fit the clock period (the note that every cycle-level design gets); in practice
+  only a low `clocked(...)` rate, or moving float bit patterns through pins, makes sense here: use a `while` loop or a
+  stream design for float computation.
 
 **Ports and testing.** A float port carries the bit pattern (`"float": [E, M]` in the layout JSON). The host and the
 Device API take and give floats: `python -m siliconize.host LAYOUT --call 1.5 inf nan` prints decimal values, and
@@ -626,7 +695,7 @@ def requantize(x: NDArray[np.int16, 4]) -> NDArray[np.int8, 4]:
   the array's dtype, `x.sum()` in int64).
   Module-level NumPy arrays and scalars are constants, like lists.
 * **Rejected with a compile error** (pointing at the line) whenever NumPy's result would be a float
-  (`/`, int64 with uint64, float operands), NumPy raises (`np.bool_ - np.bool_`, a negative
+  (`/`, int64 with uint64, float operands; NumPy float arrays are supported, see Floating point), NumPy raises (`np.bool_ - np.bool_`, a negative
   constant power, an out-of-range Python int or index), or the meaning is unclear: a value that is
   a NumPy type on one branch and another type on the other (`x if c else 0`) and then used where
   that matters (write `np.int8(0)`); a Python bool combined with `np.bool_` or used as an index

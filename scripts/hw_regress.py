@@ -107,6 +107,7 @@ DESIGNS = {
     "neuron_array": ("examples/neuron_array.py", None, []),
     "gcd": ("examples/gcd.py", None, []),
     "float_axpy": ("examples/float_axpy.py", None, []),         # Float32 a * x + y (IEEE, M14)
+    "float_newton": ("examples/float_newton.py", None, []),     # Float32 Newton sqrt in a while loop (M14.6)
     "rom_big": ("tests/programs.py", "rom_big", []),
     "sort4": ("tests/programs.py", "sort4", []),
     "wraps": ("tests/programs.py", "wraps", []),                      # 1-byte results (USB ZLP case)
