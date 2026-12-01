@@ -12,7 +12,6 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Hussain Khan" }]
 keywords = ["fpga", "verilog", "hls", "compiler", "python", "hardware", "machine-learning"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
