@@ -79,6 +79,11 @@ Accuracy (PyTorch float vs int8):
 file instead? Replace step 2 with `ml.from_onnx("model.onnx", calib_x=x_train)`; see the
 [formats](#supported-model-formats) below.
 
+int8 is the default. To keep floating point instead, pass `weight_format="float16"` (or `"bfloat16"`, `"float32"`)
+to `ml.from_torch` and the other importers. Every layer then computes in that format, Dense, Conv, pooling,
+LayerNorm, RMSNorm and Softmax included, bit-exact against the generated Python, with layers folded into loops when
+the unrolled model would not fit the device. See [float inference](https://github.com/hussainak/siliconize/blob/main/docs/ML.md#float-inference-weight_format).
+
 The generated `iris_fpga.py` needs no ML framework. Its top function is what the FPGA will compute, and it
 runs as Python:
 

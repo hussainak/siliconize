@@ -25,6 +25,10 @@ All notable changes to siliconize are listed here. The format follows
 
 ### Fixed
 
+* Verilator in a folder whose path contains a space (a virtual environment under macOS's `~/Library/Application
+  Support`, or `~/My Projects/venv`) failed with an obscure `Can't exec ".../Application"` error from its driver
+  script. siliconize now says what is wrong and how to fix it (a path without spaces, or Icarus Verilog). Siliconize
+  Studio 0.1.5 keeps its private environment on such a path for the same reason.
 * iCE40 board builds (`--build`, `build_icestorm.sh`, the placement preview) survive the YoWASP Yosys abc9 stack overflow
   on very long carry chains: the synthesis is repeated without abc9 (`-noabc` and a classic `abc -lut 4`, so nextpnr
   gets LUTs). The generated build script does the retry itself; scripts of other flows are unchanged. The earlier plain

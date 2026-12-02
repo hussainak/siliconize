@@ -35,6 +35,9 @@ $ pip install -e '.[tools]'
 | `dev` | `pytest`, `pytest-xdist`, the tools, NumPy, `pycryptodome` | the test suite ([CONTRIBUTING.md](../CONTRIBUTING.md)) |
 
 If `iverilog` (Icarus Verilog) is on your `PATH` it is used for simulation; otherwise Verilator is.
+Verilator from pip cannot run from a folder whose path contains a space (its driver script splits the path), so
+create the virtual environment under a path without spaces (`~/venvs/fpga`, not `~/My Projects/venv`); siliconize
+says so when it finds Verilator in such a folder.
 Vendor tools (Xilinx ISE, Vivado, Quartus, ...) are optional and are not installed by pip; see [BOARDS.md](BOARDS.md).
 
 The command line is `python -m siliconize` (and `siliconize` once the package is installed).
