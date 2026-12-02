@@ -168,14 +168,6 @@ def sig_exp_$TAG(x):
 
 # Infinity handling of each operation, inserted only for formats that have infinities (not `fn` ones).
 _INF = dict(
-    add="""\
-    if aa == $INF:
-        if ab == $INF and sa != sb:
-            return $QNAN
-        return a
-    if ab == $INF:
-        return b
-""",
     mul="""\
     if aa == $INF or ab == $INF:
         if aa == 0 or ab == 0:
@@ -216,26 +208,80 @@ def _inf(fmt: Format, op: str, c: dict) -> str:
 
 _HEADER = "from siliconize import SInt, UInt\n\n\n"
 
+# Add / sub: a near / far path adder (the result is the sum of the two operands rounded once, as before).
+#  - both operands are unpacked at once; `ge` (magnitude compare) picks the big one and the alignment distance `d`
+#    is one of two subtractions, so nothing waits for the swap;
+#  - far path (an addition, or a subtraction with d >= 2): the small operand is aligned (a sticky bit for what falls
+#    off) and the sum has at most 2 leading zeros (more only when the big operand is subnormal, then the shift is
+#    limited to its exponent): a 3-way select instead of a leading-zero count;
+#  - near path (a subtraction with d <= 1): no sticky bit, cancellation of any depth: a leading-zero count from a
+#    tree of chunk flags, then one shift;
+#  - both round with a single add (half an ulp minus one, plus the lowest kept bit: round to nearest even);
+#  - NaN, infinity and an exact zero result are decided from the operands and meet the datapath in one mux.
 _ADD = """\
 def $name(a: UInt[$W], b: UInt[$W]) -> UInt[$W]:
 $flip    sa = a >> $WM1
     sb = b >> $WM1
     aa = a & $ABSMASK
     ab = b & $ABSMASK
-    if aa > $NANLIM or ab > $NANLIM:
-        return $QNAN
-$inf    big = aa if aa >= ab else ab
-    small = ab if aa >= ab else aa
-    sg = sa if aa >= ab else sb
-    ss = sb if aa >= ab else sa
-    sigb, eb = sig_exp_$TAG(big)
-    sigs, es = sig_exp_$TAG(small)
-    d = min(max(eb - es, 0), $MP5)
-    sx = sigs << 3
-    smx = (sx >> d) | (1 if (sx & ((1 << d) - 1)) != 0 else 0)
-    tot = UInt[$WN]((sigb << 3) + smx if sg == ss else (sigb << 3) - smx)
-    return rp_${TAG}_${WN}(sg if tot != 0 else sa & sb, tot, eb - $BIAS - $M - 3)
+$special    siga, ea = sig_exp_$TAG(aa)
+    sigb, eb = sig_exp_$TAG(ab)
+    ge = aa >= ab
+    sg = sa if ge else sb
+    ss = sb if ge else sa
+    big = siga if ge else sigb
+    small = sigb if ge else siga
+    ebig = ea if ge else eb
+    d = UInt[$E]((ea - eb) if ge else (eb - ea))
+    cancel = aa == ab and (sa != sb or aa == 0)
+    special_value = special_value if special else ((sa & sb) << $WM1)
+    special = special or cancel
+    near = sg != ss and (d >> 1) == 0
+    wide = (d >> $DBITS) != 0
+    shifted = (small << ($DMASK + 3)) >> UInt[$DBITS](d)
+    smx = (((shifted >> $DMASK) if not wide else 0) | (wide and small != 0)) | (UInt[$DMASK](shifted) != 0)
+    tot = UInt[$WN]((big << 3) + smx if sg == ss else (big << 3) - smx)
+    top = UInt[1](tot >> $TOPB) != 0
+    one = UInt[1](tot >> $TOP2) != 0 or ebig == 1
+    vf = tot if top else (UInt[$WN](tot << 1) if one else UInt[$WN](tot << 2))
+    ef = ((ebig << $MSH0) | $HALFM1) if top else (
+        ((UInt[$E](ebig - 1) << $MSH0) | $HALFM1) if one else ((UInt[$E](ebig - 2) << $MSH0) | $HALFM1))
+    rounded = ef + vf + ((vf >> $SH0) & 1)
+    bits = rounded >> $SH0
+$tail    totn = UInt[$WN]((big << 3) - ((small << 3) >> UInt[1](d)))
+$lzc
+    tn = UInt[$LZB](min(lz, ebig))
+    vn = UInt[$WN](totn << tn)
+    bitsn = (((UInt[$E](ebig - tn) << $MSH0) | $HALFM1) + vn + ((vn >> $SH0) & 1)) >> $SH0
+    r = ((sg << $WM1) | bitsn) if near else rf
+    return special_value if special else r
 """
+
+
+def _leading_zeros(var: str, width: int, out: str) -> str:
+    """`out` = the number of leading zeros of `var` (below 2**width, not zero), from a binary tree of chunk
+    flags and count bits: every chunk's zero test reads `var` directly and a merge of two chunks is one mux per
+    count bit (the new top bit is the flag of the upper chunk), so the tree is log2(width) mux levels deep where
+    the shift-and-test chain of `_normalize` is log2(width) compare-then-shift levels."""
+    p = 1 << (width - 1).bit_length()
+    lines = [f"    x = {var} << {p - width}" if p > width else f"    x = {var}"]
+    bits: list[list[str]] = [[] for _ in range(p)]                          # count bits of every chunk, lowest first
+    for level in range(1, p.bit_length()):                                  # chunks of 2**level bits, counted from the top
+        size = 1 << (level - 1)
+        lines += [f"    z{level - 1}_{i} = x & {((1 << size) - 1) << (p - (i + 1) * size)} == 0" for i in range(p // size)]
+        nb = []
+        for i in range(p >> level):
+            hz = f"z{level - 1}_{2 * i}"
+            cb = [f"c{level}_{i}_{k}" for k in range(level - 1)]
+            lines += [f"    {c} = {bits[2 * i + 1][k]} if {hz} else {bits[2 * i][k]}" for k, c in enumerate(cb)]
+            nb.append(cb + [hz])
+        bits = nb
+    terms = [f"({c} << {k})" for k, c in enumerate(bits[0])]
+    while len(terms) > 1:   # a balanced tree of ORs
+        terms = [f"({terms[i]} | {terms[i + 1]})" if i + 1 < len(terms) else terms[i] for i in range(0, len(terms), 2)]
+    lines.append(f"    {out} = {terms[0]}")
+    return "\n".join(lines)
+
 
 _MUL = """\
 def $name(a: UInt[$W], b: UInt[$W]) -> UInt[$W]:
@@ -412,9 +458,21 @@ def _body(fmt: Format, op: str, int_type: str | None, to: Format | None) -> tupl
     helpers = [_unpack(fmt)]
     if op in ("add", "sub"):
         wn = fmt.m + 5
-        helpers.append(_round_pack(fmt, wn))
         flip = f"    b = b ^ {fmt.sign_mask}\n" if op == "sub" else ""
-        top = Template(_ADD).substitute(c, flip=flip, MP5=fmt.m + 5, WN=wn, inf=_inf(fmt, "add", c))
+        dbits = (fmt.m + 5).bit_length()    # a distance of 2**dbits or more leaves nothing but the sticky bit of the small operand
+        if fmt.fn:
+            special = (f"    nan = aa > {fmt.nan_limit} or ab > {fmt.nan_limit}\n    special = nan\n"
+                       f"    special_value = {fmt.qnan}\n")
+            tail = f"    rf = {fmt.qnan} if bits >= {fmt.qnan} else (sg << {fmt.width - 1}) | bits\n"
+        else:
+            special = (f"    nan = aa > {fmt.inf} or ab > {fmt.inf} or (aa == {fmt.inf} and ab == {fmt.inf} and sa != sb)\n"
+                       f"    special = nan or aa == {fmt.inf} or ab == {fmt.inf}\n"
+                       f"    special_value = {fmt.qnan} if nan else (a if aa == {fmt.inf} else b)\n")
+            tail = f"    rf = (sg << {fmt.width - 1}) | min(bits, {fmt.inf})\n"
+        top = Template(_ADD).substitute(
+            c, flip=flip, special=special, tail=tail, WN=wn, DBITS=dbits, DMASK=(1 << dbits) - 1, TOPB=wn - 1, TOP2=wn - 2,
+            SH0=wn - fmt.m - 1, HALFM1=(1 << (wn - fmt.m - 2)) - 1, MSH0=wn - 1, LZB=(wn - 1).bit_length(),
+            lzc=_leading_zeros("totn", wn, "lz"))
     elif op == "mul":
         wn = 2 * fmt.m + 2
         helpers.append(_round_pack(fmt, wn))

@@ -296,8 +296,8 @@ than the clock period (`critical path + register overhead + input delay > period
 k+1 needs the register element k is still computing. The pipeliner then cuts the whole step (the yields and the next
 register values, so the operations are shared) for the clock like any datapath, and the stream accepts one element per
 `latency` cycles (the initiation interval): `in_ready` is low while an element is inside, the registers load when its
-result leaves the datapath, and the end marker loads the initial values. Float32 running sum: 7 cycles per element at 50 MHz
-(Spartan-6 model); Float32 moving average: 19; a stream without a register stays at one element per cycle. A recurrence
+result leaves the datapath, and the end marker loads the initial values. Float32 running sum: 3 cycles per element at 50 MHz
+(Spartan-6 model; 7 before the near / far path adder of M14.16); Float32 moving average: 11 (19); a stream without a register stays at one element per cycle. A recurrence
 whose update fits the period keeps its single-cycle update (byte-identical Verilog).
 
 The work that does not read the registers (the product `w * x` of `acc = acc + w * x`, a yield that depends on the
@@ -307,7 +307,7 @@ results enter the recurrence (`<top>_yield`) behind its registers, so the initia
 state-dependent part alone; `in_ready` is the front's (it stalls while the recurrence is busy and nothing is lost).
 The front is used only when it makes the interval shorter. Float16 `acc + x * 0.5`: 10 -> 6 cycles per element (5
 more cycles of latency); the Float32 running sum and moving average have nothing but the operand classification
-outside the recurrence and keep 7 and 19.
+outside the recurrence (the adder itself is the recurrence, see docs/FLOAT.md "Addition and subtraction").
 
 ## 7. Pipelined loops (modulo scheduling)
 

@@ -79,7 +79,20 @@ class Cancelled(Exception):
 CANCEL: ContextVar[threading.Event | None] = ContextVar("siliconize_cancel", default=None)
 
 
+def verilator_path_problem(exe: str) -> str | None:
+    """Why the Verilator at `exe` cannot run, or None. The pip package's Perl driver and the makefiles it generates
+    split a path with whitespace (macOS: "~/Library/Application Support/..."), so Verilator fails from such a folder."""
+    real = os.path.realpath(exe)
+    if not any(c.isspace() for c in real):
+        return None
+    return (f"Verilator cannot run from a folder whose path contains a space ({os.path.dirname(real)}): install it "
+            "(e.g. the Python environment with siliconize) under a path without spaces, or install Icarus Verilog "
+            "(iverilog), which siliconize then uses")
+
+
 def _run(cmd: list[str], cwd: Path, timeout: int = RUN_TIMEOUT) -> tuple[int, str]:
+    if Path(cmd[0]).name.startswith("verilator") and (problem := verilator_path_problem(cmd[0])):
+        return 1, f"%Error: {problem}\n"
     cwd = Path(cwd).resolve()
     cancel = CANCEL.get()
     if cancel is None:
@@ -207,14 +220,26 @@ def cell_counts(summary: str) -> dict[str, int]:
     return cells
 
 
-def run_yosys(script: str, cwd: Path, log_name: str) -> tuple[int, str]:
-    """Run a Yosys `script` (logging to `log_name`). YoWASP Yosys 0.71 `synth_ice40` dies with "wasm trap: call stack
-    exhausted" in its abc9 pass on a long combinational carry path (about 400 chained carry cells: the restoring
-    divider of a Float32); the run is repeated with `-noabc` (built-in LUT mapping, same carry chains, still correct)."""
-    yosys = [*find_yosys(), "-q", "-l", log_name, "-p"]
+# YoWASP Yosys 0.71 `synth_ice40` dies with "wasm trap: call stack exhausted" in its abc9 pass on a long combinational
+# carry path (about 400 chained carry cells: the restoring divider of a Float32).
+ABC9_CRASH = "call stack exhausted"
+
+
+def without_abc9(script: str) -> str:
+    """`script` with its `synth_ice40` run mapped to LUTs without abc9: `-noabc` (built-in mapping, same carry
+    chains), whose gates nextpnr would reject, are first mapped by a classic `abc -lut 4` between the two halves of
+    the synthesis (split at its `map_luts` label). Used by `run_yosys` and by the generated iCE40 build script."""
+    return re.sub(r"synth_ice40([^;]*)", lambda m: f"synth_ice40 -noabc{m[1]} -run :map_luts; abc -lut 4; "
+                  f"synth_ice40 -noabc{m[1]} -run map_luts:", script, count=1)
+
+
+def run_yosys(script: str, cwd: Path, log_name: str | None = None) -> tuple[int, str]:
+    """Run a Yosys `script` (logging to `log_name`, if given); a `synth_ice40` run that crashes in abc9 is repeated
+    without it (`without_abc9`)."""
+    yosys = [*find_yosys(), "-q", *(["-l", log_name] if log_name else []), "-p"]
     code, out = _run([*yosys, script], cwd)
-    if code != 0 and "call stack exhausted" in out and "synth_ice40" in script:
-        code, out = _run([*yosys, script.replace("synth_ice40", "synth_ice40 -noabc", 1)], cwd)
+    if code != 0 and ABC9_CRASH in out and "synth_ice40" in script:
+        code, out = _run([*yosys, without_abc9(script)], cwd)
     return code, out
 
 

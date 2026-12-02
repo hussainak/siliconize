@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import fit
 from .scheduling import DEVICES
-from .tools import SYNTH_TARGETS, ToolResult, _find, _run, cell_counts, find_yosys, synthesize
+from .tools import SYNTH_TARGETS, ToolResult, _find, _run, cell_counts, find_yosys, run_yosys, synthesize
 
 # (columns, rows, block RAM columns): iCE40 and ECP5 tile grids, x 0..cols-1 and y 0..rows-1 as in nextpnr's bel names.
 GRIDS = {
@@ -234,7 +234,7 @@ def place(build_dir: Path, design: str, top: str, target: Target, clock_mhz: flo
     stem = f"{top}_{target.family}"
     netlist, placed, report = f"{stem}.json", f"{stem}_placed.json", f"{stem}_report.json"
     synth = flows.open_synth(board, toolchain) if board else f"synth_{target.family}"
-    code, out = _run([*yosys, "-q", "-p", f"read_verilog {design}; {synth} -top {top} -json {netlist}"], build_dir)
+    code, out = run_yosys(f"read_verilog {design}; {synth} -top {top} -json {netlist}", build_dir)
     if code != 0:
         raise ToolError("yosys", _errors(out))
     cmd = [pnr, *target.args, "--json", netlist, "--write", placed, "--report", report, "--no-route", "--seed", "1"]

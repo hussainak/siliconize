@@ -368,7 +368,8 @@ class VerilogEmitter:
             expr = self._wsop(q, qt.signed) if n.op == "floordiv" else self._wsop(r, rt.signed)
         elif n.op in ("shlv", "shrv"):
             a, b = n.args
-            amount = self._slice(self.names[b.id], b.width, max(1, n.attrs["bhi"].bit_length()) - 1, 0)
+            # (the amount's wire can be narrower than its recorded bound `bhi`: the range analysis narrowed it later)
+            amount = self._slice(self.names[b.id], b.width, min(max(1, n.attrs["bhi"].bit_length()), b.width) - 1, 0)
             expr = (f"{self.sop(a)} <<< {amount}" if n.op == "shlv" else
                     f"{self.shift_operand(a)} {self.shift_right_op(a)} {amount}")
         elif n.op == "pow":

@@ -5,6 +5,34 @@ All notable changes to siliconize are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+* Float LayerNorm, RMSNorm and Softmax as hardware loops (`weight_format=`): one element per iteration with one shared float
+  unit per operation kind, chosen by the layout rule when the unrolled model does not fit the device (no flag). The float16
+  Dense-LayerNorm-ReLU-Dense-Softmax test model goes from 44,115 LUTs (unrolled) to 4,735 LUTs and 7 DSP blocks (5,456 in the
+  whole Mojo board flow) and fits the XC6SLX9; the arithmetic order, and so the results, are unchanged (Python = IR = RTL).
+
+### Changed
+
+* The float adder (`add` and `sub`, every format) is a near / far path design with a much shorter longest path: the two
+  operands are unpacked at once, a far path normalises by a three-way select instead of a leading-zero count and a barrel
+  shifter, a near path (cancellation) counts leading zeros with a tree, and both round with one addition. Results are
+  bit for bit those of the previous adder (exhaustive on the 8-bit formats, random and special pairs on Float16, BFloat16 and
+  Float32). A Float32 running sum in a `Stream` takes 3 cycles per element instead of 7, the exponential moving average 11
+  instead of 19, Float16 `acc + x * 0.5` 3 instead of 6; the Float32 adder is 554 instead of 670 LUTs on Spartan-6 (95 -> 39 ns
+  estimated path), 5 to 15% more LUT4 on iCE40 and ECP5. The Verilog of every float design that adds changes; integer designs
+  are byte-identical. The Python reference of `add` (`softfloat.python_op`) is about three times slower per call.
+
+### Fixed
+
+* iCE40 board builds (`--build`, `build_icestorm.sh`, the placement preview) survive the YoWASP Yosys abc9 stack overflow
+  on very long carry chains: the synthesis is repeated without abc9 (`-noabc` and a classic `abc -lut 4`, so nextpnr
+  gets LUTs). The generated build script does the retry itself; scripts of other flows are unchanged. The earlier plain
+  `-noabc` retry left gates nextpnr cannot place.
+
+* Verilog: the slice of a variable shift amount is no wider than the amount's wire (Verilator lint warned SELRANGE when the
+  range analysis had narrowed the amount after the shift's bound was recorded).
+
 ## [0.7.0] - 2026-12-02
 
 Float units sized to the device, faster recurrent float streams, float LayerNorm / RMSNorm / Softmax and `exp`. On a

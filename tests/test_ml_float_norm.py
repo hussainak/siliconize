@@ -19,6 +19,7 @@ np = pytest.importorskip("numpy")
 
 import siliconize.ml as ml  # noqa: E402
 from siliconize.ml import floatmodel, layout  # noqa: E402
+from tests.test_ml_float import SMALL, _device_for_all_loops  # noqa: E402
 
 needs_sim = pytest.mark.skipif(find_verilator() is None, reason="verilator not installed")
 FORMATS = ["float16", "bfloat16", "float32"]
@@ -58,6 +59,11 @@ def _model(kind, seed=1):
         layers = [ml.Dense(rng.randn(6, 4) * 0.7, rng.randn(6) * 0.2), ml.Reshape((2, 3)), ml.RMSNorm(rng.rand(3) + 0.5),
                   ml.Softmax(-1, mask), ml.Flatten(), ml.Dense(rng.randn(3, 6) * 0.7, rng.randn(3) * 0.2)]
         return ml.ModelGraph(layers, 4), rng.randn(30, 4)
+    if kind == "period":                  # one mask row that repeats down four rows (the loop's `period`)
+        mask = np.array([[False, True, False]])
+        layers = [ml.Dense(rng.randn(12, 3) * 0.7, rng.randn(12) * 0.2), ml.Reshape((4, 3)), ml.Softmax(-1, mask), ml.Flatten(),
+                  ml.Dense(rng.randn(2, 12) * 0.7, rng.randn(2) * 0.2)]
+        return ml.ModelGraph(layers, 3), rng.randn(30, 3)
     raise ValueError(kind)
 
 
@@ -80,7 +86,8 @@ def test_python_module_equals_the_numpy_reference(kind, fmt, tmp_path):
     g, x = _model(kind)
     fm = ml.from_graph(g, x, weight_format=fmt)
     text = fm.write(tmp_path / "net.py", "net").read_text()
-    assert {"mlp": "_layernorm(", "conv": "_rmsnorm(", "mask": "_softmax("}[kind] in text
+    unrolled, loop = {"mlp": ("_layernorm(", "_fnorm("), "conv": ("_rmsnorm(", "_fnorm("), "mask": ("_softmax(", "_fsoftmax(")}[kind]
+    assert unrolled in text or loop in text            # the layout decides (a model too big for the largest device is loops)
     _module_equals_reference(fm, x, tmp_path / "net.py")
 
 
@@ -152,22 +159,39 @@ def test_norm_formulas_in_float32_equal_the_textbook_values():
 
 
 # -- layout and cost -------------------------------------------------------------------------------------------
-def test_costs_count_the_new_units_and_they_never_become_loops():
+def test_costs_count_the_units_unrolled():
     g, x = _model("mlp")
     fm = ml.from_graph(g, x, weight_format="float16")
     ops = fm.op_counts()
     assert (ops["exp"], ops["sqrt"], ops["div"]) == (5, 1, 4)                          # 5 exponentials; 3 + 1 divisions
     uses = {type(l).__name__: u for l, u in fm.stage_uses()}
     assert uses["LayerNorm"]["add"] == 4 * 8 - 1 and uses["Softmax"]["cmp"] == 4 and uses["Softmax"]["exp"] == 5
-    small = layout.board_device("mojo_v3")
-    lay = layout.choose_layout(fm, small)
-    assert not any(id(l) in lay.ram_layers for l in fm.layers if isinstance(l, (ml.LayerNorm, ml.Softmax)))
     cost = floatmodel.FLOAT_COST["float16"]
-    norm_luts = sum(n * cost[k] for k, n in uses["LayerNorm"].items()) + sum(n * cost[k] for k, n in uses["Softmax"].items())
+    _, logic, _, _ = layout.float_costs(fm, layout.DEVICES[SMALL])
+    unrolled = sum(sum(n * cost[k] for k, n in u.items()) for l, u in fm.stage_uses() if isinstance(l, (ml.LayerNorm, ml.Softmax)))
+    assert sum(logic.values()) >= unrolled
+    assert fm.fit_estimate(layout.DEFAULT_DEVICE)["exp"] == 5
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_layout_makes_norm_and_softmax_loops_when_the_model_does_not_fit(fmt):
+    """M14.15: on the Mojo's device the LayerNorm and Softmax become loops (one shared unit per operation kind), costing a small
+    fraction of the unrolled units; where the unrolled model fits (the largest device) they stay unrolled."""
+    g, x = _model("mlp")
+    fm = ml.from_graph(g, x, weight_format=fmt)
+    small = layout.board_device("mojo_v3")
+    assert small == SMALL
+    lay = layout.choose_layout(fm, small)
+    assert {type(l).__name__ for l in fm.layers if id(l) in lay.ram_layers} == {"Dense", "LayerNorm", "Softmax"}
     _, logic, in_ram, _ = layout.float_costs(fm, layout.DEVICES[small])
-    assert sum(logic.values()) >= norm_luts and all(logic[id(l)] == in_ram[id(l)] for l, _ in fm.stage_uses()
-                                                    if isinstance(l, (ml.LayerNorm, ml.Softmax)))
-    assert fm.fit_estimate(small)["exp"] == 5 and fm.fit_estimate(small)["dsp"] >= 5 * cost["dsp_exp"]
+    for l, _u in fm.stage_uses():
+        if isinstance(l, (ml.LayerNorm, ml.Softmax)):
+            assert in_ram[id(l)] < logic[id(l)]
+    assert (fmt == "float32") == bool(layout.choose_layout(fm, layout.DEFAULT_DEVICE).ram_layers)     # float32 does not fit unrolled
+    est = fm.fit_estimate(small)
+    assert est["layout"] == lay and est["dsp"] >= 1
+    if fmt == "float16":
+        assert est["fits"] and est["luts"] < layout.DEVICES[small]["luts"]       # fits the XC6SLX9 (it needs 44k LUTs unrolled)
 
 
 def test_norm_weights_and_eps_are_rounded_to_the_format():
@@ -184,6 +208,60 @@ def test_norm_weights_and_eps_are_rounded_to_the_format():
 def test_rtl_is_bit_exact_with_python_float16(kind, tmp_path):
     g, x = _model(kind)
     path = ml.from_graph(g, x, weight_format="float16").write(tmp_path / "net.py", "net")
+    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=6, out_dir=tmp_path / "b")
+    lint_result, sim = harness.rtl(b)
+    assert lint_result.ok, lint_result.summary
+    assert sim.ok, sim.summary
+
+
+# -- the loop forms (folded._fnorm, _fsoftmax), M14.15 ------------------------------------------------------------
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("kind", ["mlp", "conv", "mask", "period"])
+def test_loop_python_module_equals_the_numpy_reference(kind, fmt, tmp_path, monkeypatch):
+    g, x = _model(kind)
+    fm = ml.from_graph(g, x, weight_format=fmt)
+    path = fm.write(tmp_path / "net.py", "net", device=_device_for_all_loops(monkeypatch, fm))
+    text = path.read_text()
+    assert {"mlp": "_fnorm(", "conv": "_fnorm(", "mask": "_fsoftmax(", "period": "_fsoftmax("}[kind] in text
+    assert "_layernorm(" not in text and "_rmsnorm(" not in text and "def _softmax(" not in text
+    _module_equals_reference(fm, x, path, count=12)
+
+
+@pytest.mark.parametrize("fmt", ["float16", "bfloat16"])
+def test_loop_forms_follow_the_same_rules_on_extreme_inputs(fmt, tmp_path, monkeypatch):
+    g, x = _model("mlp")
+    fm = ml.from_graph(g, x, weight_format=fmt)
+    path = fm.write(tmp_path / "net.py", "net", device=_device_for_all_loops(monkeypatch, fm))
+    assert "_fnorm(" in path.read_text() and "_fsoftmax(" in path.read_text()
+    rows = np.vstack([np.zeros(6), np.full(6, 100.0), np.full(6, -100.0), np.eye(6) * 30])
+    mod = _load(path, "_norm_loop_extreme")
+    T = getattr(mod, fm.type_name)
+    for row, r in zip(rows, fm.forward(rows)):
+        got = np.array([float(v) for v in mod.net(*[T(float(f)) for f in row])[:5]])
+        assert np.array_equal(got, r, equal_nan=True)
+
+
+def test_softmax_mask_period_is_the_shortest_repeat():
+    g, _ = _model("rows")
+    fm = ml.from_graph(g, np.zeros((2, 4)), weight_format="float16")
+    soft = next(l for l in fm.layers if isinstance(l, ml.Softmax))
+    assert fm.softmax_mask(soft, (2, 3)).tolist() == [[0, 0, 1], [0, 0, 0]]
+    g, _ = _model("period")
+    fm = ml.from_graph(g, np.zeros((2, 3)), weight_format="float16")
+    soft = next(l for l in fm.layers if isinstance(l, ml.Softmax))
+    assert fm.softmax_mask(soft, (4, 3)).tolist() == [[0, 1, 0]]
+
+
+@needs_sim
+@pytest.mark.parametrize("fmt", ["float16", "bfloat16"])
+@pytest.mark.parametrize("kind", ["tiny", "rows", "period"])
+def test_loop_rtl_is_bit_exact_with_python(kind, fmt, tmp_path, monkeypatch):
+    """LayerNorm + ReLU + Softmax, an RMSNorm over rows with a masked Softmax, and a mask that repeats down the rows, as loops:
+    Python = IR = Verilator RTL."""
+    g, x = _model(kind)
+    fm = ml.from_graph(g, x, weight_format=fmt)
+    path = fm.write(tmp_path / "net.py", "net", device=_device_for_all_loops(monkeypatch, fm))
+    assert "_fnorm(" in path.read_text() or "_fsoftmax(" in path.read_text()
     b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=6, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary

@@ -31,12 +31,16 @@ def build(name):
     return c, text, clock
 
 
-@pytest.mark.parametrize("name", ["running_sum32", "moving_average32", "weighted_sum16"])
+# the near / far path adder (M14.16): 7 / 19 / 6 cycles before
+LATENCY = {"running_sum32": 3, "moving_average32": 11, "weighted_sum16": 3}
+
+
+@pytest.mark.parametrize("name", list(LATENCY))
 def test_recurrence_takes_k_cycles_per_element_and_meets_the_clock(name):
     c, text, clock = build(name)
     g = c.graph
     plan = g.update_plan
-    assert clock == 50.0 and plan is not None and plan.latency > 1 and plan.meets
+    assert clock == 50.0 and plan is not None and 1 < plan.latency <= LATENCY[name] and plan.meets
     assert "_next_comb" not in text and "busy" in text and not plan.warnings
 
 

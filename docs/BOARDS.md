@@ -304,6 +304,9 @@ catalog and `siliconize/vendors/flows.py`, so it works with any board that has a
 (`python -m siliconize --list-boards`: `icestorm`, `trellis`, `apicula`, `ise`; boards with only
 untested flows, such as the Artix-7 boards, cannot be built by the script yet).
 
+On iCE40, a very long combinational carry chain (about 400 cells) makes YoWASP Yosys' abc9 pass die with "call stack
+exhausted"; the flow, and `build_icestorm.sh` itself, then repeat the synthesis without abc9. Nothing to configure.
+
 ```console
 $ pip install yowasp-yosys yowasp-nextpnr-ice40 yowasp-icepack     # the flow's tools (ECP5: ...-ecp5, -ecppack; Gowin: ...-himbaechel-gowin, apycula)
 $ python scripts/hw_regress.py --board icebreaker add fir          # build + timing only: no board needed

@@ -8,7 +8,7 @@ hardware loop and is called as a whole statement. Keep the rules of the compiler
 bound may only use the helper's parameters (constants at the call), and an index must be provably in range.
 """
 
-from siliconize import SInt
+from siliconize import SInt, exp
 
 
 def _pad(x, c, h, w, ph, pw):
@@ -281,6 +281,93 @@ def _fpool(x, zero, c, h, w, kh, kw, sh, sw, is_max, inv):
         q = (0 if lq else max(min(q + 1, ow - 1), 0)) if last else q
         r = (0 if lr else max(min(r + 1, oh - 1), 0)) if lq else r
         p = max(min(p + 1, c - 1), 0) if lr else p
+    return out
+
+
+def _fnorm(xs, gains, offsets, zero, one, count, eps, center, relu, passes, n, rows):
+    """Float LayerNorm (`center`) or RMSNorm of every row of `n` values of a (rows, n) tensor, one element per iteration, one
+    shared float unit per operation kind whatever the row length. Every row takes `passes` passes (3 centered, else 2), the row
+    read again by each: the sum (LayerNorm only: mean = sum / count, left to right), the sum of the squares of d = x - mean
+    (or x) left to right with inv = 1 / sqrt(sum / count + eps) at its end, then y = (d * inv) * gain + offset (the offset
+    of LayerNorm only), as `floatmodel._LAYERNORM` / `_RMSNORM` write it. `zero`, `one`, `count` and `eps` are typed
+    constants of the format; `relu` fuses ReLU (x if x > 0 else 0)."""
+    out = [zero] * (rows * n)
+    acc = zero
+    mean = zero
+    inv = zero
+    a = 0
+    j = 0
+    r = 0
+    ph = 0 if center else 1
+    for t in range(max(passes * rows * n + 1, 1025)):
+        if t == passes * rows * n:          # the exit check comes first: the loop leaves with every result stored
+            break
+        x = xs[max(min(a, rows * n - 1), 0)]
+        d = x - mean if center else x
+        v = x if ph == 0 else d * d
+        acc = v if j == 0 else acc + v          # the sum, then the sum of squares (one adder)
+        q = acc / count
+        last = j >= n - 1
+        if center and last and ph == 0:
+            mean = q
+        if last and ph == 1:
+            inv = one / ((q + eps) ** 0.5)
+        if ph == 2:
+            y = (d * inv) * gains[j]
+            if center:
+                y = y + offsets[j]
+            out[max(min(a, rows * n - 1), 0)] = zero if relu and not y > 0.0 else y
+        a = max(min(a - (n - 1) if last and ph != 2 else a + 1, rows * n - 1), 0)
+        done = last and ph == 2
+        j = 0 if last else max(min(j + 1, n - 1), 0)
+        r = max(min(r + (1 if done else 0), rows - 1), 0)
+        ph = ((0 if center else 1) if ph == 2 else ph + 1) if last else ph
+    return out
+
+
+def _fsoftmax(xs, zero, one, mask, has_mask, period, width, rows):
+    """Float Softmax of every row of `width` values of a (rows, width) tensor, one element per iteration, one shared float unit
+    per operation kind. Every row takes three passes, read again each time: the first largest kept value `best`, then
+    e = exp(x - best) (stored, and summed left to right over the kept entries), then p = e * (1 / sum), as
+    `floatmodel._SOFTMAX` writes it. `mask` holds `period` rows of 0 / 1 (1 = left out; the rows repeat down the tensor)
+    when `has_mask`; a masked entry is exactly `zero`, a row with nothing kept is all `zero`."""
+    es = [zero] * (rows * width)
+    out = [zero] * (rows * width)
+    best = zero
+    total = zero
+    inv = zero
+    seen = 0
+    a = 0
+    j = 0
+    r = 0
+    m = 0
+    ph = 0
+    for t in range(max(3 * rows * width + 1, 1025)):
+        if t == 3 * rows * width:
+            break
+        x = xs[max(min(a, rows * width - 1), 0)]
+        keep = (mask[max(min(m * width + j, period * width - 1), 0)] == 0) if has_mask else True
+        e = exp(x - best)
+        if ph == 0 and keep:
+            best = x if seen == 0 or x > best else best
+            seen = 1
+        if ph == 1:
+            es[max(min(a, rows * width - 1), 0)] = e if keep else zero
+            total = total + e if keep else total
+        last = j >= width - 1
+        if last and ph == 1:
+            inv = one / total
+        if ph == 2:
+            out[max(min(a, rows * width - 1), 0)] = es[max(min(a, rows * width - 1), 0)] * inv if keep else zero
+        a = max(min(a - (width - 1) if last and ph != 2 else a + 1, rows * width - 1), 0)
+        done = last and ph == 2
+        if done:
+            total = zero
+            seen = 0
+        j = 0 if last else max(min(j + 1, width - 1), 0)
+        r = max(min(r + (1 if done else 0), rows - 1), 0)
+        m = (0 if m >= period - 1 else max(min(m + 1, period - 1), 0)) if done else m
+        ph = (0 if ph == 2 else ph + 1) if last else ph
     return out
 
 

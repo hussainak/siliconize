@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..boards.spec import Board
+from ..tools import ABC9_CRASH, without_abc9
 
 OPEN = ("icestorm", "trellis", "apicula")
 TESTED = ("ise",) + OPEN
@@ -324,6 +325,16 @@ def _open_script(b: Board, design_files: list[str], toolchain: str) -> str:
         out = f"{top}.fs"
     else:
         raise ValueError(toolchain)
+    script = f"read_verilog {files}; {synth}; stat"
+    if toolchain == "icestorm":
+        yosys_run = f"""\
+script="{script}"
+retry="{without_abc9(script)}"
+run_yosys() {{ "$(tool yosys yowasp-yosys)" -q -l synth.log -p "$1"; }}
+# YoWASP Yosys can die in abc9 ("{ABC9_CRASH}") on a very long carry chain: then map without it.
+out=$(run_yosys "$script" 2>&1) || {{ case "$out" in *"{ABC9_CRASH}"*) run_yosys "$retry" ;; *) echo "$out" >&2; exit 1 ;; esac; }}"""
+    else:
+        yosys_run = f'"$(tool yosys yowasp-yosys)" -q -l synth.log -p "{script}"'
     return f"""\
 #!/usr/bin/env bash
 # Build a {b.title} bitstream with the open-source {toolchain} flow (Yosys + nextpnr). Tested by siliconize.
@@ -332,7 +343,7 @@ cd "$(dirname "$0")"
 {_FIND}mkdir -p {toolchain}
 cp {files} {constraints} {toolchain}/
 cd {toolchain}
-"$(tool yosys yowasp-yosys)" -q -l synth.log -p "read_verilog {files}; {synth}; stat"
+{yosys_run}
 {pnr}
 grep -E "Max frequency" pnr.log | tail -1 || true
 echo "Bitstream: {toolchain}/{out}"

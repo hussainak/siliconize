@@ -16,8 +16,7 @@ element-wise, norm and Softmax stages as loops. Next:
 * **Larger transformers.** Faster inference by sharing fewer stages on bigger devices, and models whose activations
   exceed on-chip RAM.
 * **Floating point, next.** Float LayerNorm / RMSNorm / Softmax as loops (today they are unrolled, so a float Softmax
-  model needs a larger device than the XC6SLX9); a per-row float Dense for full float transformer blocks; the float
-  adder restructured so a running sum's recurrence is shorter (a Float32 accumulation stream takes 7 cycles per element).
+  model needs a larger device than the XC6SLX9); a per-row float Dense for full float transformer blocks.
 * **SDRAM on silicon.** The SDR SDRAM weight streaming (ULX3S, MAX1000) is verified in simulation only.
 * **Keras `MultiHeadAttention`** and the TFLite and JAX attention patterns.
 * **DDR3 and PSRAM controllers**, for boards that have no SDR SDRAM.

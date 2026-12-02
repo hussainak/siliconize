@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .tools import VERILATOR_BUILD, find_verilator
+from .tools import VERILATOR_BUILD, find_verilator, verilator_path_problem
 
 # Cycles without an accepted input or a result before the harness reports a hang.
 STALL_LIMIT = 10_000_000
@@ -67,6 +67,8 @@ def build_verilator(name: str, top: str, sources: dict[str, str], harness: str,
     exe = find_verilator()
     if exe is None:
         raise RuntimeError("Verilator not found (`pip install verilator`)")
+    if problem := verilator_path_problem(exe):
+        raise RuntimeError(problem)
     h = hashlib.sha256()
     for part in (_verilator_version(exe), top, harness, *extra_args, *sorted(sources.items())):
         h.update(repr(part).encode())

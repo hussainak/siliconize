@@ -3,6 +3,7 @@
 """Boards as data: the registry, the generic UART-bridge wrapper on every board, constraint
 and build-script generators, and the open-source flows run to a bitstream."""
 
+import os
 import shutil
 import subprocess
 import sys
@@ -268,6 +269,37 @@ def test_open_flow_to_bitstream(name, toolchain, tmp_path):
     assert r.bitstream.stat().st_size > 1000
     assert r.fmax_mhz and r.fmax_mhz >= b.clock_hz / 1e6, r.summary
     assert r.resources
+
+
+@pytest.mark.skipif(not _have("yowasp-yosys", "yowasp-nextpnr-ice40", "yowasp-icepack"),
+                    reason="yowasp ice40 tools missing")
+@pytest.mark.parametrize("script", [False, True], ids=["run_flow", "build_script"])
+def test_icestorm_flow_retries_without_abc9(tmp_path, script):
+    """A 512-bit adder (a 512-cell carry chain) kills YoWASP Yosys' abc9 pass with "call stack exhausted"; the board
+    flow, and the generated build script run by hand, repeat the synthesis without abc9 and go on to nextpnr. (Such
+    a chain cannot meet the board clock, so the flow itself ends at the timing check; the script, with timing
+    failures allowed, ends in a bitstream.)"""
+    b = next(boards.get(n) for n in boards.names() if "icestorm" in boards.get(n).toolchains)
+    (tmp_path / "wide.py").write_text("from siliconize import UInt\n\n\n"
+                                      "def wide(a: UInt[512], b: UInt[512]) -> UInt[513]:\n    return a + b\n")
+    graph, compiler = compile_file(tmp_path / "wide.py")
+    inputs, _ = generate_inputs(graph, 5, seed=1)
+    (tmp_path / "wide.v").write_text(emit_verilog(graph))
+    bridge.write_files(tmp_path, graph, b, "wide.v", inputs, golden_outputs(compiler.module.wide, graph, inputs),
+                       toolchains=["icestorm"])
+    out = tmp_path / "icestorm"
+    if script:
+        sh = tmp_path / "build_icestorm.sh"
+        sh.write_text(sh.read_text().replace("--seed 1", "--seed 1 --timing-allow-fail"))
+        path = f"{Path(sys.executable).parent}:{os.environ['PATH']}"
+        r = subprocess.run(["bash", str(sh)], cwd=tmp_path, capture_output=True, text=True,
+                           env={**os.environ, "PATH": path})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert (out / f"{b.top}.bin").stat().st_size > 1000
+    else:
+        r = flows.run_flow(tmp_path, b, "icestorm")
+        assert not r.ok and r.timing_met is False, r.summary
+    assert "-noabc" in (out / "synth.log").read_text() and "Max frequency" in (out / "pnr.log").read_text()
 
 
 @pytest.mark.skipif(ise_unavailable() is not None, reason=str(ise_unavailable()))

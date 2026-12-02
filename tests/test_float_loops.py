@@ -165,7 +165,7 @@ def test_a_second_float_unit_is_added_where_it_shortens_the_schedule_and_fits_th
 
 
 def test_a_unit_that_saves_little_for_its_area_is_not_added():
-    """Eight independent additions: a second adder saves one cycle in nine (and a third nothing), not worth ~600 LUTs."""
+    """Four independent additions: a second adder saves too little cycles for its ~550 LUTs."""
     graph, _ = compile_file(PROGRAMS, "tree_sum", dict(clock=50, fit="xc6slx9"))
     assert len(graph.units) == 1 and not any("more float units" in n for n in graph.notes)
 

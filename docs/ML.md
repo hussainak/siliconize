@@ -781,10 +781,10 @@ check it equals the generated module for every format and layer.
 * A Softmax that is the last layer leaves the class to its scores, as in the int8 models: the class is the first largest score,
   and `write(outputs="class")` does not build the Softmax at all (the model's cost estimate still counts it).
 
-These stages are unrolled (one unit per operation: no loop form yet), so `layout.choose_layout` counts their units
-(`FLOAT_COST`: div, sqrt and exp measured with `scripts/float_cost.py`) in the LUTs and they never become loops; the exponential is
-414 LUTs and 11 DSP blocks in float16 (362 / 6 in bfloat16, 1,079 / 31 in float32), so an unrolled Softmax of `n` entries costs `n`
-of them and a model with one will not fit a small device (`fit_estimate` reports the DSP blocks). Tests
+Unrolled (M14.13), every element gets its own units (`FLOAT_COST`: div, sqrt and exp measured with `scripts/float_cost.py`); the
+exponential is 414 LUTs and 11 DSP blocks in float16 (362 / 6 in bfloat16, 1,079 / 31 in float32), so an unrolled Softmax of `n`
+entries costs `n` of them, and a LayerNorm / Softmax model of any size does not fit a small device (a float16 Dense-LayerNorm-ReLU-
+Dense-Softmax model of 8 and 5 units is 44,115 LUTs). They have loop forms too (M14.15, below). Tests
 (`tests/test_ml_float_norm.py`): Python module = NumPy reference for a Dense-LayerNorm-Softmax MLP, a convolution with an RMSNorm over
 the rows of the feature map, and a causally masked Softmax, in float16, bfloat16 and float32; Python = IR = Verilator RTL on small
 models in float16; accuracy against the float64 graph (largest output error on the test models: float16 below 5e-3, bfloat16 below
@@ -806,6 +806,37 @@ rounding after the product and after the sum, so the module, `FloatModel.forward
 Verilator RTL). The `weight_format` is never changed to make a model fit: a model that does not fit even as loops (weights
 beyond the block RAM, or the LUTs of the loops' control) raises `ModelDoesNotFit` with the layout's numbers; ReLU / Add layers
 that cannot fuse (after an Add, say) and Argmax stay unrolled.
+
+**LayerNorm, RMSNorm and Softmax as loops (M14.15).** The same placement rule (`layout.choose_layout`, no flag) turns these
+layers into loops when the model does not fit the device unrolled: `folded._fnorm` and `folded._fsoftmax`, one element per
+iteration, one shared float unit per operation kind (the scheduler builds them multi-cycle), the activations in RAM where the
+folded path keeps them, the gains / offsets / mask in ROMs. A row is read once per pass, and the passes of a row follow each other:
+`_fnorm` does the sum (LayerNorm: `mean = sum / f`), the sum of the squares of `d = x - mean` (RMSNorm: of `x`) with
+`inv = 1 / sqrt(sum / f + eps)` at its end, then `y = (d * inv) * weight (+ bias)`, a following ReLU fused into the last pass
+(like `_fconv`); `_fsoftmax` finds the first largest kept entry, then computes `e = exp(x - best)` once per element (kept in a
+RAM) summed left to right over the kept entries with `inv = 1 / sum` at the end of the pass, then `p = e * inv` (masked entries
+are exactly zero; the mask is `period` rows that repeat down the tensor, `FloatModel.softmax_mask`). The arithmetic order is the
+unrolled one, so `FloatModel.forward` is unchanged and Python = IR = RTL stays bit-exact. A row of `n` elements costs
+`3n` iterations (LayerNorm, Softmax; `2n` for RMSNorm), each as long as the shared units' latency makes it.
+The test model above (`tests/test_ml_float_norm.py`, Dense 6-8, LayerNorm, ReLU, Dense 8-5, Softmax, Argmax) with the loop layout for the
+XC6SLX9 of the Mojo V3 (`layout.board_device`):
+
+| model, float16 | layout | LUT | FF | DSP | cycles per result |
+|---|---|---|---|---|---|
+| Dense-LayerNorm-ReLU-Dense-Softmax | unrolled (M14.13) | 44,115 | | | 258 |
+| same | 4 loops (M14.15) | 4,735 | 3,049 | 7 | 1,309 |
+| Dense-Softmax (causal 3x3)-Dense | 3 loops | 3,176 | 2,124 | 10 | 717 |
+| Dense-RMSNorm-Softmax (masked rows)-Dense | 4 loops | 4,358 | 2,834 | 9 | 556 |
+| Conv-RMSNorm-ReLU-Dense | 3 loops | 4,106 | 3,154 | 2 | 7,923 |
+
+(Yosys `synth_xilinx` on the bare design, 50 MHz, `benchmarks/harness`; the first model through the whole board flow
+(`--board mojo_v3`: UART bridge and frame included, the board simulation of 256 UART transactions passes) is 5,456 LUTs by
+Yosys and 5,631 by the fit check of `siliconize/fit.py`, 98% of the XC6SLX9; `fit_estimate` says 4,926 for the bare design.
+`FLOAT_COST["norm"]` and `["softmax"]` are the fitted LUTs of one such loop. bfloat16: the first model is 4,017 LUTs and the
+Softmax model 2,693; float32: 10,395 and 6,872, which do not fit the XC6SLX9.) The unrolled cycle count is lower because every
+element has its own unit. Folding the sum and the sum of squares of a LayerNorm into one accumulator (one adder, one
+division) and keeping the division and square root in the pass-ending iteration trade cycles for LUTs: the first version of
+`_fnorm` with separate accumulators took 913 cycles but was 5,734 LUTs in the board flow, over the device.
 
 **Fit.** `fit_estimate(device)` is the layout's estimate (LUTs from `floatmodel.FLOAT_COST`: the stand-alone operators of
 docs/FLOAT.md plus the per-loop control fitted to the generated designs below; it is conservative by 5 to 20% on the measured

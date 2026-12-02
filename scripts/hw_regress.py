@@ -62,7 +62,8 @@ def riscv_source() -> Path:
 
 def ml_source(name: str) -> Path:
     """A small model of the 0.2.0 operators, written as a generated module (deterministic weights): `nonlinear` is
-    Dense, GELU table, Dense, LayerNorm, ReLU, Dense, Softmax; `int4` is 4-bit weights with a sigmoid table."""
+    Dense, GELU table, Dense, LayerNorm, ReLU, Dense, Softmax; `int4` is 4-bit weights with a sigmoid table; `float16` /
+    `float16_norm`: float16 inference (the latter with a LayerNorm and a Softmax output)."""
     import numpy as np
 
     import siliconize.ml as ml
@@ -78,11 +79,14 @@ def ml_source(name: str) -> Path:
     elif name == "layernorm":
         layers = [dense(4, 4), ml.LayerNorm(0.5 + rng.rand(4), 0.2 * rng.randn(4), 1e-5), ml.ReLU(), dense(3, 4)]
         qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
-    elif name == "float16":
+    elif name in ("float16", "float16_norm"):
         from siliconize.ml import layout
         layers = [dense(8, 4), ml.ReLU(), dense(3, 8)]
+        if name == "float16_norm":      # LayerNorm and a Softmax output (probabilities), both as loops (M14.15)
+            layers = [dense(8, 4), ml.LayerNorm(0.5 + rng.rand(8), 0.2 * rng.randn(8), 1e-5), ml.ReLU(), dense(3, 8),
+                      ml.Softmax()]
         fm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_format="float16")
-        return fm.write(BUILD / "ml_src" / "ml_float16.py", "ml_float16", device=layout.board_device(BOARD))
+        return fm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", device=layout.board_device(BOARD))
     else:
         layers = [dense(16, 4), ml.Activation("sigmoid"), dense(3, 16)]
         qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_bits=4), {}
@@ -115,6 +119,7 @@ DESIGNS = {
     "float_newton": ("examples/float_newton.py", None, []),     # Float32 Newton sqrt in a while loop (M14.6)
     "float_moving_average": ("examples/float_moving_average.py", None, []),  # Float32 stream, multi-cycle update (M14.10)
     "ml_float16": (lambda: ml_source("float16"), "ml_float16", []),  # float16 inference, folded (M14.9)
+    "ml_float16_norm": (lambda: ml_source("float16_norm"), "ml_float16_norm", []),  # float LayerNorm + Softmax loops
     "rom_big": ("tests/programs.py", "rom_big", []),
     "sort4": ("tests/programs.py", "sort4", []),
     "wraps": ("tests/programs.py", "wraps", []),                      # 1-byte results (USB ZLP case)

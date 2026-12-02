@@ -157,13 +157,13 @@ def pulse_total(sample: In[UInt[8]], total: Out[UInt[16]]):
         total.value = UInt[16](acc)
 
 
-def tree_sum(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32, f: Float32, g: Float32, h: Float32,
-             n: UInt[3]) -> Float32:
-    """Eight independent additions per iteration: a second adder would save one cycle in nine, too little for its area."""
+def tree_sum(a: Float32, b: Float32, c: Float32, d: Float32, n: UInt[3]) -> Float32:
+    """Four independent additions per iteration: a second adder saves too little for its area (it did with eight
+    additions while the adder was longer, before M14.16)."""
     acc = Float32(0.0)
     i = 0
     while i < n:
-        acc = acc + (((a + b) + (c + d)) + ((e + f) + (g + h)))
+        acc = acc + ((a + b) + (c + d))
         a = a + b
         i += 1
     return acc

@@ -622,10 +622,10 @@ sizeable circuit: see [FLOAT.md](FLOAT.md) for the cost of each operation.
   float values, and the test streams use valid float patterns (corner values and random ones). Float operations on the
   yielded values are in the yield datapath, which `--clock` pipelines like any combinational design (a Float32
   scale-and-offset is 13 pipeline stages at 50 MHz), with back-pressure, one element per cycle. A float *loop-carried*
-  register (`acc = acc + x`, an exponential moving average) is a recurrence: its update (about 80 ns for a Float16
-  addition, 225 ns for the moving average) does not fit the 20 ns period of a 50 MHz board and cannot overlap itself, so
+  register (`acc = acc + x`, an exponential moving average) is a recurrence: its update (about 35 ns for a Float16
+  addition, 160 ns for the moving average) does not fit the 20 ns period of a 50 MHz board and cannot overlap itself, so
   the stream takes `k` cycles per element, `k` being the number of pipeline stages the timing model needs for the clock
-  (a Float32 running sum is 7 cycles per element at 50 MHz, an exponential moving average in Float32 is 19), with
+  (a Float32 running sum is 3 cycles per element at 50 MHz, an exponential moving average in Float32 is 11), with
   back-pressure through the valid / ready handshake. The yields and the update share the same operations. No timing
   warning, nothing to set. Work that does not depend on a register (`x * scale + offset`) is the yield datapath of a
   stream without such a register and runs at one element per cycle; inside a recurrent stream it is part of the

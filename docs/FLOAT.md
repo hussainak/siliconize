@@ -19,6 +19,28 @@ the source text and the function name; `python_op(fmt, op, *args, int_type=None,
 so there is one implementation. `Format(e, m, fn=True)` is the "finite and NaN" variant (no infinities, see
 [Float8E4M3FN](#float8e4m3fn)).
 
+### Addition and subtraction
+
+`sub` is `add` with the sign of the second operand flipped. The adder is a near / far path design (`softfloat._ADD`), so
+that its longest path is short: this is the recurrence of a running sum (below) and of every float loop that accumulates.
+
+* Both operands are unpacked at once; a magnitude compare picks the big one, and the alignment distance is one of two
+  subtractions of the exponents (selected by the same compare), so the shifter does not wait for the swap.
+* **Far path** (an addition, or a subtraction with distance 2 or more): the small significand is shifted right (a shift of
+  `2**k` or more bits leaves only the sticky bit). The sum has at most two leading zeros (more only when the big operand
+  is subnormal, and then the left shift is limited by its exponent), so normalisation is a three-way select on the top two
+  bits, not a leading-zero count and a barrel shifter.
+* **Near path** (a subtraction with distance 0 or 1): there are no sticky bits and the cancellation can be of any depth:
+  the leading zeros are counted by a tree (the zero flag of every chunk of bits is read from the difference, a merge of two
+  chunks is one mux level), then one shift.
+* Both paths round to nearest even with one addition (half an ulp minus one, plus the lowest kept bit) and meet in a
+  single mux with the special cases (NaN, infinity, an exact zero result), which are decided from the operands alone.
+
+The result is bit for bit that of the previous swap, align, add, count, shift and round algorithm for every input
+(`tests/test_softfloat_add_equiv.py`: exhaustive on the 8-bit formats, all pairs of special patterns and 60,000 random pairs
+per format on Float16, BFloat16 and Float32, both operations). Unrolled as plain Python the new text costs more per call
+(about 3x: it evaluates both paths), which only matters for the golden model, not for the hardware.
+
 ### Square root
 
 `sqrt` is correctly rounded (nearest, ties to even) for every format: `sqrt(-0) = -0`, `sqrt(+inf) = +inf`, a negative
@@ -114,7 +136,7 @@ functions.
   Float[5,2], Float[3,4] and seven conversions), and Python = Yosys netlist simulation (Spartan-6, iCE40 UltraPlus,
   ECP5 cell models) for float16 add/mul/div/lt/from_int/to_int and float32 add/mul/div/min. YoWASP Yosys 0.71
   `synth_ice40` dies with `wasm trap: call stack exhausted` (abc9, about 400 chained carry cells) on the combinational
-  float32 `div`; the synthesis helper repeats such a run with `-noabc`, which passes.
+  float32 `div`; the synthesis helper (and the iCE40 build script) repeats such a run without abc9 (`-noabc` plus a classic `abc -lut 4`).
 
 `pytest -n 2 tests/test_softfloat.py`.
 
@@ -127,10 +149,10 @@ schedule (`@share(dividers=...)`).
 
 | op | Spartan-6 (xc6s) | iCE40 | ECP5 (no DSP) | path, Spartan-6 model |
 |---|---|---|---|---|
-| f16 add | 302 LUT, 0 DSP | 389 LUT4 | 321 LUT4 | 80.7 ns (12.4 MHz) |
+| f16 add | 263 LUT, 0 DSP | 411 LUT4 | 365 LUT4 | 34.2 ns (29.3 MHz) |
 | f16 mul | 238 LUT, 1 DSP48A1 | 643 LUT4 | 830 LUT4 | 71.4 ns (14.0 MHz) |
 | f16 div | 618 LUT, 1 DSP48A1 | 822 LUT4 | 1046 LUT4 | 167.3 ns (6.0 MHz) |
-| f32 add | 670 LUT, 0 DSP | 839 LUT4 | 731 LUT4 | 95.3 ns (10.5 MHz) |
+| f32 add | 554 LUT, 0 DSP | 882 LUT4 | 839 LUT4 | 38.7 ns (25.8 MHz) |
 | f32 mul | 650 LUT, 4 DSP48A1 | 2922 LUT4 | 3904 LUT4 | 98.4 ns (10.2 MHz) |
 | f32 div | 2402 LUT, 4 DSP48A1 | Yosys crash | 4017 LUT4 | 341.5 ns (2.9 MHz) |
 
@@ -215,20 +237,26 @@ The shared-unit Newton design passes the full board flow on the Mojo V3, iCEBrea
 board (UART) simulation and the Yosys netlist simulation of the family's cell models against the Python vectors (ISE and the real board were
 not run).
 
-**Not changed:** combinational (non-loop) float designs, integer designs and loop designs without float operations
+**Not changed by M14.8** (the add of M14.16 changes every float design's Verilog): combinational (non-loop) float designs, integer designs and loop designs without float operations
 compile to byte-identical Verilog (compared before and after on float_axpy, the Newton and `products` loops without a clock,
 gcd, fir, horner, mlp_shared, digit_sum, gcd_lanes, a float dot product and two stream designs).
 
 **Streams with a recurrence.** A float register updated inside a `Stream` design (a running sum, a moving average) takes
 `k` cycles per element (`docs/TIMING.md`). The part of the update that does not read the register is hoisted into a front
 pipeline at one element per cycle, found from the registers' cone in the graph (no flag), so `k` is the latency of the
-state-dependent part only: `acc = acc + x * 0.5` in Float16 goes from 10 to 6 cycles per element (Yosys: 1,157 -> 1,214
-LUTs for the full Mojo V3 design, +5%). The float add is one operation on both operands (alignment by the exponent
-difference), so for `acc + x` and `y + (x - y) * 0.25` almost nothing is independent of the register and the interval
-stays 7 and 19 cycles; there is no front pipeline then.
+state-dependent part only. The float add is one operation on both operands, so for `acc + x` and `y + (x - y) * 0.25` almost
+nothing is independent of the register and there is no front pipeline: `k` is the latency of the adder itself, which is why
+the adder is a near / far path design ([Addition and subtraction](#addition-and-subtraction), M14.16). On the Spartan-6 board
+flow at 50 MHz (Yosys LUTs of the whole Mojo V3 design):
+
+| stream | cycles per element before -> after | LUTs before -> after |
+|---|---|---|
+| Float32 running sum `acc = acc + x` | 7 -> 3 | 1363 -> 1017 |
+| Float32 moving average `y + (x - y) * 0.25` | 19 -> 11 | 3164 -> 2520 |
+| Float16 `acc + x * 0.5` (with the front pipeline) | 6 -> 3 | 1191 -> 1005 |
 
 **Limits.** A float loop with the clock unset has no units. The LUT estimate for a further unit is a rough count of the
 unit graph, not the vendor tool's. A class is only duplicated, never split further (a unit is the whole operation);
 `tests/float_loop_programs.py:wide_sum` (16 independent Float32 additions per iteration) is the case where two adders pay:
-a loop iteration 16 -> 8 cycles, 127.8 -> 75.4 cycles per call (xc6s, board flow), 1653 -> 2605 LUTs (Yosys, bare
-design); Newton and the other designs above keep one unit per class (nothing is independent enough to pay for a second).
+a loop iteration 16 -> 8 cycles (still, with the M14.16 adder), 127.8 -> 75.4 cycles per call (xc6s, board flow) and
+1653 -> 2605 LUTs (Yosys, bare design), the last two measured with the earlier, larger adder; Newton and the other designs above keep one unit per class (nothing is independent enough to pay for a second).

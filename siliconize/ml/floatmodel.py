@@ -65,17 +65,33 @@ SUPPORTED = (Dense, Conv2D, MaxPool, AvgPool, ReLU, Add, Argmax, *NORMS, Softmax
 # M14.13 adds the units of LayerNorm / RMSNorm / Softmax, unrolled (scripts/float_cost.py --ops div sqrt exp, Yosys, Spartan-6,
 # LUT1..LUT6 cells, one combinational unit each): "div", "sqrt" and "exp" LUTs, "dsp_div" and "dsp_exp" DSP48A1 blocks. The
 # exponential is the big one (fixed-point multipliers: range reduction and four to six polynomial / table products).
+# M14.15 adds the loop forms (`folded._fnorm`, `_fsoftmax`): "norm" / "softmax" are the LUTs of one such loop beyond the loops
+# before it, units included (the scheduler shares the float units and builds them multi-cycle, so they are far smaller than the
+# stand-alone units above), fitted to the whole designs (Yosys, Mojo V3 flow: the test models of tests/test_ml_float_norm.py
+# minus the Dense loops around them, docs/ML.md "Float inference").
 FLOAT_COST = {"float16": {"add": 302, "mul": 238, "dsp": 1, "cmp": 90, "loop": 900, "input": 12,
-                          "div": 618, "sqrt": 258, "exp": 414, "dsp_div": 1, "dsp_exp": 11},
+                          "div": 618, "sqrt": 258, "exp": 414, "dsp_div": 1, "dsp_exp": 11, "norm": 1600, "softmax": 950},
               "bfloat16": {"add": 263, "mul": 213, "dsp": 1, "cmp": 90, "loop": 700, "input": 12,
-                           "div": 388, "sqrt": 175, "exp": 362, "dsp_div": 1, "dsp_exp": 6},
+                           "div": 388, "sqrt": 175, "exp": 362, "dsp_div": 1, "dsp_exp": 6, "norm": 1350, "softmax": 800},
               "float32": {"add": 670, "mul": 650, "dsp": 4, "cmp": 160, "loop": 1700, "input": 24,
-                          "div": 2402, "sqrt": 1964, "exp": 1079, "dsp_div": 4, "dsp_exp": 31}}
+                          "div": 2402, "sqrt": 1964, "exp": 1079, "dsp_div": 4, "dsp_exp": 31, "norm": 3550, "softmax": 2000}}
 
 
 def unit_uses(mul=0, add=0, cmp=0, div=0, sqrt=0, exp=0) -> dict:
     """The float operations a layer needs, by kind (multiply, add / subtract, comparison, divide, square root, exponential)."""
     return {"mul": mul, "add": add, "cmp": cmp, "div": div, "sqrt": sqrt, "exp": exp}
+
+
+def loop_units(layer) -> tuple:
+    """The float operation kinds one loop of the layer needs, one shared unit each (`folded._fconv`, `_fpool`, `_fnorm`,
+    `_fsoftmax`)."""
+    if isinstance(layer, NORMS):
+        return ("add", "mul", "div", "sqrt")
+    if isinstance(layer, Softmax):
+        return ("cmp", "add", "mul", "div", "exp")
+    if isinstance(layer, MaxPool):
+        return ("cmp",)
+    return ("mul", "add")                                   # Dense, Conv, AvgPool
 
 
 class ModelDoesNotFit(ValueError):
@@ -323,6 +339,17 @@ class FloatModel:
         masked = np.zeros(shape, dtype=bool) if layer.mask is None else np.broadcast_to(layer.mask, shape)
         return [np.flatnonzero(~row) for row in masked.reshape(-1, f)]
 
+    def softmax_mask(self, layer: Softmax, shape):
+        """The mask of the loop form: ``(period, f)`` 0 / 1 rows (1 = left out) that repeat down the rows of the tensor, the
+        shortest period that does it; None without a mask."""
+        if layer.mask is None:
+            return None
+        f = shape[-1]
+        masked = np.broadcast_to(layer.mask, shape).reshape(-1, f).astype(np.int64)
+        period = next(p for p in range(1, len(masked) + 1)
+                      if len(masked) % p == 0 and np.array_equal(masked, np.tile(masked[:p], (len(masked) // p, 1))))
+        return masked[:period]
+
     def exp(self, x):
         """The float exponential of the format (softfloat's ``exp``, the algorithm of the hardware) of every value."""
         t = FloatType(self.e, self.m)
@@ -430,8 +457,8 @@ class FloatModel:
     def stage_uses(self):
         """(layer, {"mul", "add", "cmp", "div", "sqrt", "exp"}) of every layer that costs float units apart from ReLU and Add
         (Dense, Conv, pooling, LayerNorm, RMSNorm, Softmax): its float operations as the unrolled module writes them (a
-        convolution skips the taps in the zero padding). Only Dense, Conv and pooling have a loop form; the normalisations
-        and the Softmax stay unrolled, one unit per operation."""
+        convolution skips the taps in the zero padding). As loops (`layout.float_costs`) every one of these layers
+        has one shared unit per operation kind instead."""
         for i, layer in enumerate(self.layers):
             if isinstance(layer, NORMS):
                 shape = self.float_graph.shapes[self.float_graph.sources(i)[0]]
@@ -483,8 +510,10 @@ class FloatModel:
         name = device or DEFAULT_DEVICE
         lay = choose_layout(self, name)
         dev, ops, cost = DEVICES[name], self.op_counts(), FLOAT_COST[self.weight_format]
+        blocks = {"mul": cost["dsp"], "div": cost["dsp_div"], "exp": cost["dsp_exp"]}              # DSP48A1 per unit of a kind
+        shared = {k for l, _ in self.stage_uses() if id(l) in lay.ram_layers for k in loop_units(l)}      # one unit per kind
         dsp = sum(u["mul"] * cost["dsp"] + u["div"] * cost["dsp_div"] + u["exp"] * cost["dsp_exp"]
-                  for l, u in self.stage_uses() if id(l) not in lay.ram_layers) + (cost["dsp"] if lay.ram_layers else 0)
+                  for l, u in self.stage_uses() if id(l) not in lay.ram_layers) + sum(blocks.get(k, 0) for k in shared)
         return {"device": name, "luts": lay.luts, "device_luts": dev["luts"], "dsp": dsp, "device_dsp": dev["dsp"],
                 "weight_ram_bits": lay.ram_bits, "fits": lay.fits, "layout": lay, **ops}
 
@@ -530,7 +559,7 @@ class FloatModel:
             f"Cost      : {est['mul']} multiplies, {est['add']} adds, {est['cmp']} comparisons"
             + "".join(f", {est[k]} {name}" for k, name in (("div", "divisions"), ("sqrt", "square roots"), ("exp", "exponentials"))
                       if est[k]) + f" if unrolled; {self.n_weights} weights of {self.weight_bits} bits.",
-            f"Layout    : {len(ram)} layer(s) as hardware loops, one multiply-add (or comparison) per iteration, weights in block RAM "
+            f"Layout    : {len(ram)} layer(s) as hardware loops, one multiply-add, comparison or row element per iteration, weights in block RAM "
             f"ROMs: about {est['luts']} LUTs, {est['dsp']} DSP blocks, {est['weight_ram_bits']} RAM bits "
             f"(estimate; {est['device']} has {est['device_luts']} LUTs, {est['device_dsp']} DSP blocks)." if ram else
             f"Layout    : unrolled, one multiplier and adder per weight use: about {est['luts']} LUTs, {est['dsp']} DSP blocks "
@@ -558,7 +587,7 @@ class FloatModel:
         fused = set()                            # ReLU layers folded into the loop of the layer before them
         for i, layer in enumerate(graph_layers):
             if (i > 0 and isinstance(layer, ReLU) and g.sources(i) == (i,) and id(graph_layers[i - 1]) in ram and uses[i] == 1
-                    and isinstance(graph_layers[i - 1], (Dense, Conv2D))):
+                    and isinstance(graph_layers[i - 1], (Dense, Conv2D, *NORMS))):
                 fused.add(i)
         for i, layer in enumerate(graph_layers):
             srcs = [names[t] for t in g.sources(i)]
@@ -605,25 +634,41 @@ class FloatModel:
                     expr = f"_avgpool({args}, {inv})"
             elif isinstance(layer, NORMS):
                 shape = g.shapes[g.sources(i)[0]]
-                f, ln = shape[-1], isinstance(layer, LayerNorm)
-                lines.append(f"# Layer {i}: {layer.describe()}")
-                lines.append(f"L{i}_WEIGHT = [{lits(layer.weight)}]")
+                f, ln, looped = shape[-1], isinstance(layer, LayerNorm), id(layer) in ram
+                lines.append(f"# Layer {i}: {layer.describe()}" + (" + ReLU" if i + 1 in fused else ""))
+                rom = (lambda a: f"[{T}(v) for v in [{lits(a)}]]") if looped else (lambda a: f"[{lits(a)}]")   # noqa: E731
+                lines.append(f"L{i}_WEIGHT = {rom(layer.weight)}")
                 if ln:
-                    lines.append(f"L{i}_BIAS = [{lits(layer.bias)}]")
+                    lines.append(f"L{i}_BIAS = {rom(layer.bias)}")
                 lines.append("")
-                needed.add(_LAYERNORM if ln else _RMSNORM)
-                rest = (f"L{i}_WEIGHT, " + (f"L{i}_BIAS, " if ln else "")
-                        + f"{T}({literal(float(self.rnd(float(f))), e, m)}), {T}({literal(layer.eps, e, m)})")
-                expr = " + ".join(f"{'_layernorm' if ln else '_rmsnorm'}({_row(srcs[0], r, f, shape)}, {rest})"
-                                  for r in range(int(np.prod(shape)) // f))
+                consts = f"{T}({literal(float(self.rnd(float(f))), e, m)}), {T}({literal(layer.eps, e, m)})"
+                rows = int(np.prod(shape)) // f
+                if looped:
+                    needed.add(loops._fnorm)
+                    expr = (f"_fnorm({srcs[0]}, L{i}_WEIGHT, L{i}_{'BIAS' if ln else 'WEIGHT'}, {zero}, {T}(1.0), {consts}, {ln}, "
+                            f"{i + 1 in fused}, {3 if ln else 2}, {f}, {rows})")
+                else:
+                    needed.add(_LAYERNORM if ln else _RMSNORM)
+                    rest = f"L{i}_WEIGHT, " + (f"L{i}_BIAS, " if ln else "") + consts
+                    expr = " + ".join(f"{'_layernorm' if ln else '_rmsnorm'}({_row(srcs[0], r, f, shape)}, {rest})"
+                                      for r in range(rows))
             elif isinstance(layer, Softmax):
                 shape = g.shapes[g.sources(i)[0]]
                 f = shape[-1]
-                needed.add(_SOFTMAX)
                 kept_rows = self.softmax_rows(layer, shape)
-                if all(len(kept) == f for kept in kept_rows):
+                if id(layer) in ram:
+                    mask = self.softmax_mask(layer, shape)
+                    needed.add(loops._fsoftmax)
+                    if mask is not None:
+                        lines += [f"# 1 = left out of the Softmax; the {len(mask)} row(s) repeat down the tensor",
+                                  f"L{i}_MASK = [" + ", ".join(str(int(v)) for v in mask.reshape(-1)) + "]", ""]
+                    expr = (f"_fsoftmax({srcs[0]}, {zero}, {T}(1.0), {f'L{i}_MASK' if mask is not None else '[0]'}, "
+                            f"{mask is not None}, {1 if mask is None else len(mask)}, {f}, {len(kept_rows)})")
+                elif all(len(kept) == f for kept in kept_rows):
+                    needed.add(_SOFTMAX)
                     expr = " + ".join(f"_softmax({_row(srcs[0], r, f, shape)})" for r in range(len(kept_rows)))
                 else:                           # a masked tensor: the kept entries of each row, zeros in the masked places
+                    needed.add(_SOFTMAX)
                     cells = []
                     for r, kept in enumerate(kept_rows):
                         if len(kept):
@@ -659,7 +704,7 @@ class FloatModel:
         params = ", ".join(f"x_{k}: {T}" for k in range(n_in))
         order = (_DENSE, _CONV, _MAXPOOL, _AVGPOOL, _RELU, _ADD, _ADD_CONST, _LAYERNORM, _RMSNORM, _SOFTMAX, _ARGMAX)
         lines.append("")
-        folded_helpers = [inspect.getsource(f) for f in (loops._fconv, loops._fpool) if f in needed]
+        folded_helpers = [inspect.getsource(f) for f in (loops._fconv, loops._fpool, loops._fnorm, loops._fsoftmax) if f in needed]
         lines.append("\n\n\n".join([src.replace("{T}", T) for src in order if src in needed]
                                   + [h.rstrip("\n") for h in folded_helpers]))
         lines += ["", "", f"def {top_name}({params}) -> {ret_ann}:"] + body + ["    return " + ", ".join(rets)]
