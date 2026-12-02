@@ -98,6 +98,20 @@ Compile | Simulate | View hardware | Run on FPGA   -   42 LUT | 1 DSP | 3 cycles
   and whether the timing estimate meets the clock (the board's clock, or 50 MHz by default).
   Clicking the summary opens the hardware view on the resource table.
 
+**Enable for FPGA (built, Studio 0.2.0).** A function that is not hardware yet but has parameters (no types, or plain
+`int` / `float` / `list`) gets one lens, *Enable for FPGA*, instead of the entries above. Clicking it sends
+`infer_signature` (docs/SERVICE_PROTOCOL.md): the service decides each parameter in the compiler's own order (range
+asserts at the top of the body, proven; then the calls the program itself makes, observed by running it as `__main__`
+in a child process with no standard input, its output discarded and a 10 second limit; then nothing) and derives the
+return type by compiling the function with those types. Studio asks only what is open: a float format (Float32 by
+default; Float16, BFloat16, Float64 on request, with the note that hardware rounds in that format, unlike Python's
+double) and, for a parameter with no evidence, an input box for its range (`0..255`) or a type (`Float32`). A modal
+shows the signature with the evidence per parameter; *Add annotations* applies the service's edits as one
+`WorkspaceEdit` (one undo step: the parameter and return annotations, and the `from siliconize import` line, merged
+into an existing one), *Cancel* edits nothing. The lenses and the sidebar then show the function as hardware. A function
+the compiler cannot take (`input()`, `print`, strings, `try`) is refused with the compiler's reason and its line; a
+service without the method gets an *Upgrade siliconize* offer.
+
 **User story.** "I change `range(8)` to `range(16)` and press Compile. The summary changes from
 `42 LUT` to `80 LUT` and from `3 cycles` to `5 cycles`, before I open any other window."
 

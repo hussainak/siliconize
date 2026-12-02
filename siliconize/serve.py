@@ -1008,6 +1008,32 @@ class Server:
         return {"board": board.name, "port": port, "loaded": not sim, "check": "pins", "message": message,
                 "timing": None if sim else self.build_timing(d, board)}
 
+    # annotations for a function that is not hardware yet
+    def m_infer_signature(self, req, p):
+        """Hardware annotations for `function` of `file` as text edits (siliconize.annotate): the parameter types from
+        asserts, the program's own calls (run with no standard input, output discarded, a time limit) or ``given``,
+        the return type from range analysis. Nothing is written; the editor applies the edits."""
+        file, function = p.get("file"), p.get("function")
+        if not isinstance(file, str) or not isinstance(function, str):
+            raise ServiceError("invalidParams", "infer_signature needs `file` and `function`")
+        text = p.get("text")
+        if text is None:
+            try:
+                text = Path(file).read_text()
+            except OSError as exc:
+                raise ServiceError("invalidParams", f"cannot read {file}: {exc}") from None
+        given = p.get("given") or {}
+        if not isinstance(given, dict):
+            raise ServiceError("invalidParams", "`given` must be an object")
+        from . import annotate
+
+        try:
+            with _PY_LOCK, importing(Path(file).parent):
+                result = annotate.propose_signature(file, text, function, given, check=req.check)
+        except ValueError as exc:
+            raise ServiceError("invalidParams", str(exc)) from None
+        return {**result, "version": p.get("version"), "tool": self.tool_info()}
+
     # try it
     def m_try_call(self, req, p):
         """One call (``args``) or a batch of the compiler's test vectors (``random``: how many) on a target, next

@@ -371,6 +371,96 @@ def _fsoftmax(xs, zero, one, mask, has_mask, period, width, rows):
     return out
 
 
+
+def _frows(x, weights, biases, zero, relu, rows, n_in, n_out):
+    """Float Dense layer applied to every row of a (rows, n_in) tensor (a transformer's per-token layer), the weights a flat
+    ROM of floats in block RAM, one multiply-add per iteration (rows * n_out * n_in iterations; the ROM is read again for every
+    row). The golden order of `floatmodel`: acc = bias, then acc = acc + w * x for the inputs in order, the product and the sum
+    each rounded. `k` walks the inputs, `o` the outputs of the row, `wa` is the ROM address (it goes back to 0 at the next
+    row), `xa` the input address (back to the row's first input for the next output, on to the next row after the last
+    output), `q` the output address; `relu` fuses ReLU. The clamps never act (they bound the counters for the range analysis,
+    see `_fconv`)."""
+    n = rows * n_out
+    out = [zero] * n
+    acc = biases[0]
+    k = 0
+    o = 0
+    wa = 0
+    xa = 0
+    q = 0
+    for t in range(max(rows * n_out * n_in + 1, 1025)):
+        if t == rows * n_out * n_in:         # the exit check comes first: the loop leaves with every result stored
+            break
+        acc = acc + weights[max(min(wa, n_out * n_in - 1), 0)] * x[max(min(xa, rows * n_in - 1), 0)]
+        lk = k >= n_in - 1
+        lo = lk and o >= n_out - 1
+        if lk:
+            out[max(min(q, n - 1), 0)] = zero if relu and not acc > 0.0 else acc
+            q = max(min(q + 1, n - 1), 0)
+        k = 0 if lk else max(min(k + 1, n_in - 1), 0)
+        o = (0 if lo else max(min(o + 1, n_out - 1), 0)) if lk else o
+        wa = 0 if lo else max(min(wa + 1, n_out * n_in - 1), 0)
+        xa = max(min(xa - (n_in - 1) if lk and not lo else xa + 1, rows * n_in - 1), 0)
+        if lk:
+            acc = biases[o]
+    return out
+
+
+def _fmatmul(a, b, zero, alpha, batch, m, kk, n):
+    """Float MatMul of two activations: (batch, m, kk) @ (batch, kk, n) times `alpha` (1.0: no scale), one multiply-add per
+    iteration. The golden order of `floatmodel`: acc = 0, acc = acc + a * b for p = 0 .. kk - 1 (the product and the sum each
+    rounded), then the sum times alpha. The counters `p` (the inner index), `j`, `i` (the output's column and row) and `z`
+    (the batch) walk the outputs in row-major order; `q` is the output address. The clamps never act (see `_fconv`)."""
+    total = batch * m * n
+    out = [zero] * total
+    acc = zero
+    p = 0
+    j = 0
+    i = 0
+    z = 0
+    q = 0
+    for t in range(max(batch * m * n * kk + 1, 1025)):
+        if t == total * kk:
+            break
+        acc = acc + a[max(min((z * m + i) * kk + p, batch * m * kk - 1), 0)] * b[max(min((z * kk + p) * n + j, batch * kk * n - 1), 0)]
+        lp = p >= kk - 1
+        lj = lp and j >= n - 1
+        li = lj and i >= m - 1
+        if lp:
+            out[max(min(q, total - 1), 0)] = acc * alpha
+            q = max(min(q + 1, total - 1), 0)
+            acc = zero
+        p = 0 if lp else max(min(p + 1, kk - 1), 0)
+        j = (0 if lj else max(min(j + 1, n - 1), 0)) if lp else j
+        i = (0 if li else max(min(i + 1, m - 1), 0)) if lj else i
+        z = max(min(z + 1, batch - 1), 0) if li else z
+    return out
+
+
+def _fadd_loop(xs, ys, zero, n):
+    """`floatmodel._ADD` as a hardware loop, one rounded sum per iteration (the tensor is read and written through RAM)."""
+    out = [zero] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        out[i] = xs[i] + ys[i]
+    return out
+
+
+def _fgelu_loop(xs, zero, one, k1, c2, n):
+    """`floatmodel._GELU` as a hardware loop, one element per iteration: y = x / (1 + exp(c2 * (x + k1 * (x * x * x)))),
+    every operation rounded."""
+    out = [zero] * n
+    for t in range(max(n + 1, 1025)):
+        if t == n:
+            break
+        i = min(t, n - 1)
+        x = xs[i]
+        out[i] = x / (one + exp(c2 * (x + k1 * (x * x * x))))
+    return out
+
+
 def _lut_loop(xs, table, n):
     """`codegen._LUT` as a hardware loop, one element per iteration: the tensor is read and written through RAM, so the
     table is one ROM, not one copy per element. (The exit check comes first, so the loop leaves with every element

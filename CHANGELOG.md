@@ -5,12 +5,32 @@ All notable changes to siliconize are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
+Float models with normalisation, Softmax and transformer blocks, a faster float adder, and Siliconize Studio's
+"Enable for FPGA" (types written into a plain Python function). On a Spartan-6 board (Mojo V3) all 64 reference
+designs pass, bit-exact against Python, including a float16 model with LayerNorm and a Softmax output.
+
 ### Added
 
+* `siliconize.annotate` and the service method `infer_signature`: hardware type annotations for a plain Python function
+  as text edits (the editor's "Enable for FPGA"). Each `int` / unannotated / `float` / `list` parameter is decided in the
+  compiler's own order (range asserts, then the program's own calls, then a range or type the caller supplies); floats
+  get `Float32` (or the format the caller picks), fixed-length lists `Array[T, n]`; the return type is what range analysis
+  gives for those types; the function is compiled with the edits before they are returned, and one that cannot become
+  hardware is refused with the compiler's reason and line. The program is run only for its calls, in a child process with
+  no standard input, its output discarded and a 10 second limit (`api.observe_calls` has an `on_call` hook for this).
+  Protocol 1 is unchanged (docs/SERVICE_PROTOCOL.md).
 * Float LayerNorm, RMSNorm and Softmax as hardware loops (`weight_format=`): one element per iteration with one shared float
   unit per operation kind, chosen by the layout rule when the unrolled model does not fit the device (no flag). The float16
   Dense-LayerNorm-ReLU-Dense-Softmax test model goes from 44,115 LUTs (unrolled) to 4,735 LUTs and 7 DSP blocks (5,456 in the
   whole Mojo board flow) and fits the XC6SLX9; the arithmetic order, and so the results, are unchanged (Python = IR = RTL).
+
+* Float inference (`weight_format=`) does transformer blocks: Dense per row of a sequence, MatMul of two activations, Transpose /
+  Slice / Concat, GELU (tanh form, defined with softfloat `exp`) and residual Add, besides LayerNorm and Softmax. Unrolled and as hardware loops, priced by `layout.choose_layout`; one fixed rounding order shared by
+  `FloatModel.forward` and the hardware. The erf-form GELU, Mul and Gather are refused by name. int8 output is unchanged;
+  `examples/ml/train_tiny_transformer.py --weight-format float16` builds the float16 tiny transformer (26.7k LUTs on Spartan-6,
+  it does not fit the XC6SLX9).
 
 ### Changed
 

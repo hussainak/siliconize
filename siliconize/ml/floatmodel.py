@@ -22,6 +22,12 @@ golden model:
   ``inv = 1 / sum(e)`` (sum left to right), ``p = e * inv``. A Softmax that is the last layer (before the Argmax) leaves the
   class to its scores, like the int8 models: the class is the first largest *score*, and a model that outputs the class only
   does not compute the Softmax at all;
+* Dense on a sequence (a tensor of rows): the same ``acc = bias; acc = acc + w * x`` for every row; MatMul of two activations
+  (``(.., M, K) @ (.., K, N)``, attention scores and the weighted values): ``acc = 0``, then ``acc = acc + a * b`` for the
+  inner index in order, each product and sum rounded, then ``acc * alpha`` when the scale is not 1; Transpose, Slice,
+  Concat and Reshape only move values;
+* GELU (the tanh form): ``x / (1 + exp(C2 * (x + K1 * (x * x * x))))``, ``K1 = 0.044715``, ``C2 = -2 sqrt(2 / pi)`` rounded to the
+  format, every operation rounded (the erf form is refused: it has no definition from the softfloat operations);
 * the class is the first largest logit.
 
 :meth:`FloatModel.forward` repeats this in NumPy (exact: operations are done in float64, which holds every product
@@ -43,14 +49,21 @@ from ..floats import FloatType
 from ..softfloat import python_op
 from ..types import type_for_range
 from . import folded as loops
-from .graph import (ALIASES, Add, Argmax, AvgPool, Conv2D, Dense, LayerNorm, MaxPool, ModelGraph, ReLU, RMSNorm, Softmax,
-                    UnsupportedLayer)
+from .codegen import _TAKE, _fmt_list
+from .graph import (ALIASES, Activation, Add, Argmax, AvgPool, Conv2D, Dense, LayerNorm, MatMul, MaxPool, ModelGraph, ReLU,
+                    RMSNorm, Softmax, UnsupportedLayer, _Reindex)
 
 # name -> (exponent bits, stored mantissa bits, type name in the generated module)
 FORMATS = {"float16": (5, 10, "Float16"), "bfloat16": (8, 7, "BFloat16"), "float32": (8, 23, "Float32")}
 OUTPUT_MODES = ("both", "logits", "class")
 NORMS = (LayerNorm, RMSNorm)
-SUPPORTED = (Dense, Conv2D, MaxPool, AvgPool, ReLU, Add, Argmax, *NORMS, Softmax, *ALIASES)
+SUPPORTED = (Dense, Conv2D, MaxPool, AvgPool, ReLU, Add, Argmax, *NORMS, Softmax, MatMul, Activation, _Reindex, *ALIASES)
+
+# GELU (the tanh form, the one that is exactly 0.5 x (1 + tanh(u)) = x / (1 + exp(-2u)) with u = sqrt(2/pi) (x + 0.044715 x^3)):
+# y = x / (1 + exp(GELU_C2 * (x + GELU_K1 * (x * x * x)))), every operation rounded to the format, exp the float exponential of
+# softfloat. The erf form has no such definition from the softfloat operations: it is refused.
+GELU_K1 = 0.044715
+GELU_C2 = -2.0 * float(np.sqrt(2.0 / np.pi))
 
 
 # LUTs of one float adder and multiplier on its own (Yosys synth_xilinx, Spartan-6, LUT1..LUT6 cells: docs/FLOAT.md,
@@ -91,7 +104,11 @@ def loop_units(layer) -> tuple:
         return ("cmp", "add", "mul", "div", "exp")
     if isinstance(layer, MaxPool):
         return ("cmp",)
-    return ("mul", "add")                                   # Dense, Conv, AvgPool
+    if isinstance(layer, Activation):                       # GELU
+        return ("mul", "add", "div", "exp")
+    if isinstance(layer, Add):
+        return ("add",)
+    return ("mul", "add")                                   # Dense, Conv, AvgPool, MatMul
 
 
 class ModelDoesNotFit(ValueError):
@@ -202,6 +219,31 @@ _ADD_CONST = '''def _add_const(xs, consts):
     out = []
     for x, c in zip(xs, consts):
         out.append(x + c)
+    return out'''
+
+_MATMUL = '''def _matmul(a, b, batch, m, kk, n):
+    """(batch, m, kk) @ (batch, kk, n): acc = 0, acc = acc + a * b over the inner index in order, products and sums rounded to {T}."""
+    out = []
+    for z in range(batch):
+        for i in range(m):
+            for j in range(n):
+                acc = {T}(0.0)
+                for p in range(kk):
+                    acc = acc + a[(z * m + i) * kk + p] * b[(z * kk + p) * n + j]
+                out.append(acc)
+    return out'''
+
+_SCALE = '''def _scale(xs, alpha):
+    out = []
+    for x in xs:
+        out.append(x * alpha)
+    return out'''
+
+_GELU = '''def _gelu(xs, one, k1, c2):
+    """GELU (tanh form) of every value: x / (1 + exp(c2 * (x + k1 * (x * x * x)))), every operation rounded to {T}."""
+    out = []
+    for x in xs:
+        out.append(x / (one + exp(c2 * (x + k1 * (x * x * x)))))
     return out'''
 
 _ARGMAX = '''def _argmax(xs):
@@ -402,10 +444,32 @@ class FloatModel:
                 out[:, r, kept] = self.rnd(e * self.rnd(1.0 / total)[:, None])
         return out.reshape(n, -1)
 
-    def _layer(self, layer, a, b=None, shape=None):
-        n = len(a)
+    def _matmul(self, layer, a, b):
+        """MatMul of two activations in the order of the module docstring."""
+        n, (sa, sb) = len(a), layer.in_shapes
+        a, b = a.reshape(n, *sa), b.reshape(n, *sb)
+        acc = np.zeros((n, *sa[:-1], sb[-1]))
+        for p in range(sa[-1]):
+            acc = self.rnd(acc + self.rnd(a[..., :, p, None] * b[..., None, p, :]))
+        return (acc if layer.alpha == 1.0 else self.rnd(acc * layer.alpha)).reshape(n, -1)
+
+    def gelu_constants(self) -> tuple:
+        """(K1, C2) of the GELU, rounded to the format."""
+        return float(self.rnd(GELU_K1)), float(self.rnd(GELU_C2))
+
+    def _layer(self, layer, a, *rest, shape=None):
+        n, b = len(a), rest[0] if rest else None
         if isinstance(layer, ALIASES):
             return a
+        if isinstance(layer, _Reindex):
+            return layer.forward(a, *rest)
+        if isinstance(layer, MatMul):
+            return self._matmul(layer, a, b)
+        if isinstance(layer, Activation):
+            k1, c2 = self.gelu_constants()
+            with np.errstate(all="ignore"):
+                t = self.rnd(a + self.rnd(k1 * self.rnd(self.rnd(a * a) * a)))
+                return self.rnd(a / self.rnd(1.0 + self.exp(self.rnd(c2 * t))))
         if isinstance(layer, NORMS):
             return self._norm(layer, a, shape)
         if isinstance(layer, Softmax):
@@ -415,10 +479,11 @@ class FloatModel:
         if isinstance(layer, Add):
             return self.rnd(a + (b if layer.const is None else layer.operand(b)))
         if isinstance(layer, Dense):
-            acc = np.broadcast_to(layer.bias, (n, layer.out_features)).copy()
+            x = a.reshape(n, layer.rows, layer.in_features)
+            acc = np.broadcast_to(layer.bias, (n, layer.rows, layer.out_features)).copy()
             for k in range(layer.in_features):
-                acc = self.rnd(acc + self.rnd(layer.weight[None, :, k] * a[:, k, None]))
-            return acc
+                acc = self.rnd(acc + self.rnd(layer.weight[None, None, :, k] * x[:, :, None, k]))
+            return acc.reshape(n, -1)
         if isinstance(layer, Conv2D):
             c, h, w = layer.in_shape
             (kh, kw), (sh, sw), (ph, pw) = layer.kernel, layer.stride, layer.padding
@@ -455,8 +520,8 @@ class FloatModel:
 
     # -- cost accounting -----------------------------------------------------------------------------------------
     def stage_uses(self):
-        """(layer, {"mul", "add", "cmp", "div", "sqrt", "exp"}) of every layer that costs float units apart from ReLU and Add
-        (Dense, Conv, pooling, LayerNorm, RMSNorm, Softmax): its float operations as the unrolled module writes them (a
+        """(layer, {"mul", "add", "cmp", "div", "sqrt", "exp"}) of every layer that costs float units apart from ReLU
+        (Dense, Conv, pooling, LayerNorm, RMSNorm, Softmax, MatMul, GELU, Add): its float operations as the unrolled module writes them (a
         convolution skips the taps in the zero padding). As loops (`layout.float_costs`) every one of these layers
         has one shared unit per operation kind instead."""
         for i, layer in enumerate(self.layers):
@@ -471,7 +536,16 @@ class FloatModel:
                 yield layer, unit_uses(mul=sum(kept), add=sum(2 * k - 1 for k in kept), cmp=sum(k - 1 for k in kept), div=len(kept),
                                   exp=sum(kept))
             elif isinstance(layer, Dense):
-                yield layer, unit_uses(mul=layer.weight.size, add=layer.weight.size)
+                yield layer, unit_uses(mul=layer.rows * layer.weight.size, add=layer.rows * layer.weight.size)
+            elif isinstance(layer, MatMul):
+                sa, sb = layer.in_shapes
+                outputs, taps = int(np.prod(sa[:-1])) * sb[-1], int(np.prod(sa[:-1])) * sb[-1] * sa[-1]
+                yield layer, unit_uses(mul=taps + outputs * (layer.alpha != 1.0), add=taps)
+            elif isinstance(layer, Activation):
+                size = int(np.prod(self.float_graph.shapes[i + 1]))
+                yield layer, unit_uses(mul=4 * size, add=2 * size, div=size, exp=size)
+            elif isinstance(layer, Add):
+                yield layer, unit_uses(add=int(np.prod(self.float_graph.shapes[i + 1])))
             elif isinstance(layer, Conv2D):
                 c, h, w = layer.in_shape
                 (kh, kw), (sh, sw), (ph, pw) = layer.kernel, layer.stride, layer.padding
@@ -494,8 +568,6 @@ class FloatModel:
             size = int(np.prod(self.float_graph.shapes[i + 1])) if i + 1 < len(self.float_graph.shapes) else 0
             if isinstance(layer, ReLU):
                 ops["cmp"] += size
-            elif isinstance(layer, Add):
-                ops["add"] += size
         return ops
 
     def fit_estimate(self, device: str | None = None) -> dict:
@@ -572,7 +644,7 @@ class FloatModel:
         if report:
             doc += [""] + report.rstrip().splitlines()
         skipped = self.final_softmax if outputs == "class" else None            # a Softmax nobody reads: left out
-        needs_exp = any(isinstance(l, Softmax) and i != skipped for i, l in enumerate(self.layers))
+        needs_exp = any(isinstance(l, Softmax) and i != skipped or isinstance(l, Activation) for i, l in enumerate(self.layers))
         lines = ['"""' + "\n".join(doc).replace('"""', "'''") + '\n"""', "", f"from siliconize import {T}, UInt" + (", exp" if needs_exp else ""), ""]
         if class_names is not None:
             lines.append("CLASS_NAMES = " + repr(list(class_names)))
@@ -605,7 +677,11 @@ class FloatModel:
                     lines.append(f"L{i}_WEIGHTS = [\n" + "\n".join(f"    [{lits(row)}]," for row in rows) + "\n]")
                     lines.append(f"L{i}_BIASES = [{lits(layer.bias)}]")
                 lines.append("")
-            if isinstance(layer, (Dense, Conv2D)) and id(layer) in ram:
+            if isinstance(layer, Dense) and layer.rows > 1 and id(layer) in ram:
+                needed.add(loops._frows)
+                expr = (f"_frows({srcs[0]}, L{i}_WEIGHTS, L{i}_BIASES, {zero}, {i + 1 in fused}, {layer.rows}, "
+                        f"{layer.in_features}, {layer.out_features})")
+            elif isinstance(layer, (Dense, Conv2D)) and id(layer) in ram:
                 needed.add(loops._fconv)
                 (kh, kw), (sh, sw), (ph, pw), (c, h, w) = ((1, 1), (1, 1), (0, 0), (layer.in_features, 1, 1)) if isinstance(
                     layer, Dense) else (layer.kernel, layer.stride, layer.padding, layer.in_shape)
@@ -613,7 +689,9 @@ class FloatModel:
                         f"{sh}, {sw}, {ph}, {pw}, {layer.weight.shape[0]})")
             elif isinstance(layer, Dense):
                 needed.add(_DENSE)
-                expr = f"_dense({srcs[0]}, L{i}_WEIGHTS, L{i}_BIASES)"
+                shape = g.shapes[g.sources(i)[0]]
+                expr = " + ".join(f"_dense({_row(srcs[0], r, layer.in_features, shape)}, L{i}_WEIGHTS, L{i}_BIASES)"
+                                  for r in range(layer.rows))
             elif isinstance(layer, Conv2D):
                 needed.add(_CONV)
                 (kh, kw), (sh, sw), (ph, pw), (c, h, w) = layer.kernel, layer.stride, layer.padding, layer.in_shape
@@ -679,10 +757,48 @@ class FloatModel:
             elif isinstance(layer, ReLU):
                 needed.add(_RELU)
                 expr = f"_relu({srcs[0]})"
+            elif isinstance(layer, MatMul):
+                (*lead, mm, kk), n_cols = layer.in_shapes[0], layer.in_shapes[1][-1]
+                batch, alpha = int(np.prod(lead)), f"{T}({literal(layer.alpha, e, m)})"
+                if id(layer) in ram:
+                    needed.add(loops._fmatmul)
+                    expr = f"_fmatmul({srcs[0]}, {srcs[1]}, {zero}, {alpha}, {batch}, {mm}, {kk}, {n_cols})"
+                else:
+                    needed.add(_MATMUL)
+                    expr = f"_matmul({srcs[0]}, {srcs[1]}, {batch}, {mm}, {kk}, {n_cols})"
+                    if layer.alpha != 1.0:
+                        needed.add(_SCALE)
+                        expr = f"_scale({expr}, {alpha})"
+            elif isinstance(layer, Activation):                        # GELU, tanh form
+                k1, c2 = (f"{T}({literal(v, e, m)})" for v in self.gelu_constants())
+                if id(layer) in ram:
+                    needed.add(loops._fgelu_loop)
+                    expr = f"_fgelu_loop({srcs[0]}, {zero}, {T}(1.0), {k1}, {c2}, {int(np.prod(g.shapes[i + 1]))})"
+                else:
+                    needed.add(_GELU)
+                    expr = f"_gelu({srcs[0]}, {T}(1.0), {k1}, {c2})"
+            elif isinstance(layer, _Reindex):
+                index = [int(k) for k in layer.index()]
+                both = " + ".join(srcs)
+                if index == list(range(len(index))):
+                    expr = both                                        # a Concat of one input in order: wiring
+                else:
+                    lines += [f"# Layer {i}: {layer.describe()} (wiring only)", _fmt_list(f"G{i}_INDEX", index), ""]
+                    needed.add(_TAKE)
+                    expr = f"_take({both}, G{i}_INDEX)"
             else:                                                      # Add
-                if layer.const is None:
+                size = int(np.prod(g.shapes[i + 1]))
+                if layer.const is None and id(layer) in ram:
+                    needed.add(loops._fadd_loop)
+                    expr = f"_fadd_loop({srcs[0]}, {srcs[1]}, {zero}, {size})"
+                elif layer.const is None:
                     needed.add(_ADD)
                     expr = f"_add({srcs[0]}, {srcs[1]})"
+                elif id(layer) in ram:
+                    needed.add(loops._fadd_loop)
+                    lines.append(f"A{i}_CONST = [{T}(v) for v in [{lits(layer.operand(None))}]]")
+                    lines.append("")
+                    expr = f"_fadd_loop({srcs[0]}, A{i}_CONST, {zero}, {size})"
                 else:
                     needed.add(_ADD_CONST)
                     lines.append(f"A{i}_CONST = [{lits(layer.operand(None))}]")
@@ -702,9 +818,11 @@ class FloatModel:
             types.append(f"UInt[{class_type.width}]")
         ret_ann = types[0] if len(types) == 1 else "tuple[" + ", ".join(types) + "]"
         params = ", ".join(f"x_{k}: {T}" for k in range(n_in))
-        order = (_DENSE, _CONV, _MAXPOOL, _AVGPOOL, _RELU, _ADD, _ADD_CONST, _LAYERNORM, _RMSNORM, _SOFTMAX, _ARGMAX)
+        order = (_DENSE, _CONV, _MAXPOOL, _AVGPOOL, _RELU, _ADD, _ADD_CONST, _LAYERNORM, _RMSNORM, _SOFTMAX, _MATMUL, _SCALE, _GELU,
+                 _TAKE, _ARGMAX)
         lines.append("")
-        folded_helpers = [inspect.getsource(f) for f in (loops._fconv, loops._fpool, loops._fnorm, loops._fsoftmax) if f in needed]
+        folded_helpers = [inspect.getsource(f) for f in (loops._fconv, loops._fpool, loops._fnorm, loops._fsoftmax, loops._frows,
+                                                                                   loops._fmatmul, loops._fadd_loop, loops._fgelu_loop) if f in needed]
         lines.append("\n\n\n".join([src.replace("{T}", T) for src in order if src in needed]
                                   + [h.rstrip("\n") for h in folded_helpers]))
         lines += ["", "", f"def {top_name}({params}) -> {ret_ann}:"] + body + ["    return " + ", ".join(rets)]
@@ -755,12 +873,17 @@ def build_float_model(graph: ModelGraph, weight_format: str) -> FloatModel:
     """Round the weights of ``graph`` to the format; refuse (by layer) what float mode does not do yet."""
     e, m, _ = check_format(weight_format)
     for i, layer in enumerate(graph.layers):
-        if not isinstance(layer, SUPPORTED) or isinstance(layer, Dense) and layer.rows > 1:
+        if not isinstance(layer, SUPPORTED):
             what = layer.describe() if layer.describe().startswith(layer.kind) else f"{layer.kind}: {layer.describe()}"
             raise UnsupportedLayer(
                 f"layer {i} ({what}) is not supported with weight_format={weight_format!r}; float inference does "
-                "Dense, Conv, MaxPool, AvgPool, ReLU, Flatten, Add, LayerNorm, RMSNorm and Softmax (use the default int8 import "
-                "for other layers)")
+                "Dense (also per row of a sequence), Conv, MaxPool, AvgPool, ReLU, GELU (tanh form), Flatten, Reshape, Transpose, Slice, "
+                "Concat, Add, MatMul, LayerNorm, RMSNorm and Softmax (use the default int8 import for other layers)")
+        if isinstance(layer, Activation) and layer.op != "gelu_tanh":
+            raise UnsupportedLayer(
+                f"layer {i} (Activation: {layer.describe()}) is not supported with weight_format={weight_format!r}; the only "
+                "activation float inference does is GELU in its tanh form (gelu_tanh): the erf form and the others have no "
+                "definition from the softfloat operations (use the tanh form, or the default int8 import)")
         if isinstance(layer, Softmax):
             shape = graph.shapes[graph.sources(i)[0]]
             if layer.axis % len(shape) != len(shape) - 1:
@@ -773,6 +896,8 @@ def build_float_model(graph: ModelGraph, weight_format: str) -> FloatModel:
             new.weight, new.bias = round_to(layer.weight, e, m), round_to(layer.bias, e, m)
         elif isinstance(layer, Add) and layer.const is not None:
             new.const = round_to(layer.const, e, m)
+        elif isinstance(layer, MatMul):
+            new.alpha = float(round_to(layer.alpha, e, m))
         elif isinstance(layer, NORMS):
             new.weight, new.eps = round_to(layer.weight, e, m), float(round_to(layer.eps, e, m))
             if isinstance(layer, LayerNorm):

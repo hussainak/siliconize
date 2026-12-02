@@ -752,9 +752,10 @@ fm.forward(x), fm.predict(x)            # the NumPy reference (bit-exact to the 
 fm.fit_estimate(layout.board_device("<board>"))   # the layout's LUT / DSP / RAM estimate; write(device=...) refuses a model that does not fit
 ```
 
-**Layers.** Dense, Conv (any stride and padding), MaxPool, AvgPool, ReLU, Flatten/Reshape, Add (two activations or a
-constant), LayerNorm, RMSNorm, Softmax (last axis, optional mask; M14.13, below) and a final Argmax. Anything else
-(lookup-table activations, recurrent layers, Concat, attention, a Dense layer applied per row ...) is refused in float mode with
+**Layers.** Dense (also applied per row of a sequence), Conv (any stride and padding), MaxPool, AvgPool, ReLU, Flatten/Reshape,
+Transpose, Slice, Concat, Add (two activations or a constant), MatMul of two activations, GELU (tanh form), LayerNorm, RMSNorm,
+Softmax (last axis, optional mask; M14.13) and a final Argmax; the transformer block of M14.18 is described below. Anything else
+(the other lookup-table activations, the erf-form GELU, Mul, Gather, recurrent layers ...) is refused in float mode with
 an error naming the layer; import it with the default int8 flow instead.
 `calib_x` is not used (floats need no calibration; it is only the signature shared with the int8 import).
 
@@ -879,6 +880,38 @@ needs it (the placement stops as soon as the model fits): with `lfe5u-25f` as th
 unrolled, and the 10,418-LUT figure above is what that costs on the Spartan-6 flow, which is why the pooling comparisons are
 priced at 90 LUTs each in the estimate. Float arithmetic is still far larger than int8 for the same model, and the ISE
 netlist simulation and the Mojo board were not run for float models.
+
+
+**Transformer blocks (M14.18).** A float model also does what a small transformer block needs, in the same fixed rounding order
+for `FloatModel.forward` (the golden model) and the hardware:
+
+* Dense per row of a sequence (`(rows, in)` -> `(rows, out)`: the Dense rule for every row), MatMul of two activations
+  (`(.., M, K) @ (.., K, N)`; `acc = 0`, then `acc = acc + a * b` over the inner index in order, each product and sum rounded, then
+  `acc * alpha` rounded when the scale `alpha` (rounded to the format first, e.g. `1/sqrt(d)`) is not 1), Transpose / Slice / Concat /
+  Reshape (pure reindexing, the same `_take` wiring as int8), Add for residuals and position embeddings.
+* GELU, tanh form only: `y = x / (1 + exp(C2 * (x + K1 * (x * x * x))))` with `K1 = 0.044715`, `C2 = -2 sqrt(2/pi)` rounded to the
+  format, every operation rounded, `exp` the float exponential of softfloat. This is exactly `0.5 x (1 + tanh(u))`
+  rewritten without `tanh`. The erf form (PyTorch's default `nn.GELU()`) has no definition from the softfloat operations and is
+  refused by name; export with `approximate="tanh"`. Token embeddings (Gather) are refused: feed the tokens one-hot and use a
+  Linear layer (the example does).
+* Every one of these stages has a loop form priced by `layout.choose_layout` like the Dense layers: `folded._frows` (Dense per row),
+  `_fmatmul`, `_fadd_loop`, `_fgelu_loop`; LayerNorm / RMSNorm and Softmax use the loops of M14.15 (`_fnorm`, `_fsoftmax`, which
+  already take a row count and a mask period). One element per iteration; the scheduler shares one unit of each kind. The unrolled
+  form is the same arithmetic written out; `ReLU` after a per-row Dense fuses into its loop as before. A model that fits unrolled
+  stays unrolled; the Add layers are counted in the cost numbers of a module header now.
+
+*Example and resources* (`python examples/ml/train_tiny_transformer.py --weight-format float16 --board <board>`; the int8 flow and
+its committed module are unchanged): the example's task (8 tokens, `d = 16`, 2 heads, MLP 32, 3 classes), tokens one-hot (64 float16
+ports), tanh GELU. Float16 with every stage a loop (15 loops: 5 per-row Dense, 2 MatMul, 2 LayerNorm, 1 Softmax, 1 GELU, 3 Add, the
+output Dense), Yosys `synth_xilinx` Spartan-6 on the whole Mojo V3 design: **26,739 LUT, 21,264 FF, 13 DSP48A1, 17 block RAMs,
+268,615 cycles per inference (5.4 ms at 50 MHz)**; Python = IR = Verilator RTL bit for bit (513 vectors), lint clean. It does **not**
+fit the Mojo V3's XC6SLX9 (5,720 LUTs, 16 DSP): about 4.7x the LUTs. The cost is the loops' own control and operand multiplexing
+(about 1.8k LUTs a loop, fifteen loops) and the shared units (a float16 exponential is 11 DSP and the divider and square root are in
+the norm loops), not the weights (one RAM block each). `fit_estimate` says 17,458 LUTs (35% under the measured figure: the loops of M14.18 are priced as loop control plus one unit of each kind, not yet fitted to whole designs like M14.15's norm and Softmax loops). It fits an
+ECP5-45F (`--board ulx3s_45f`, 43,848 LUTs). `write(device=...)` for the XC6SLX9 raises `ModelDoesNotFit` with these numbers; the format is not
+narrowed. The int8 version of the same network takes 4,900 LUTs on that device. Accuracy and equality tests:
+`tests/test_ml_float_transformer.py` (Python module = NumPy reference unrolled and as loops in float16 / bfloat16 / float32,
+RTL float16 / bfloat16, the example's accuracy, the board-level UART simulation). ISE netlist simulation and the real board were not run.
 
 ## Recurrent layers, transposed convolution and upsampling
 

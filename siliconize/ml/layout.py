@@ -33,9 +33,9 @@ the later loops read it there, so the tensors cost no registers or multiplexers 
 whatever the tensor sizes. Wiring (Transpose, Slice) is address arithmetic in the reading loop.
 
 M14.9: a float model (``weight_format=``, floatmodel.py) follows the same rule (``_place``) over its Dense, Conv and pooling
-layers and (M14.13, M14.15) its LayerNorm, RMSNorm and Softmax: unrolled, one float multiplier and adder per weight use, one
+layers and (M14.13, M14.15, M14.18) its LayerNorm, RMSNorm, Softmax, MatMul, GELU and Add: unrolled, one float multiplier and adder per weight use, one
 divider / square root / exponential per row or element (``FLOAT_COST``); as a loop (``folded._fconv``, ``_fpool``, ``_fnorm``,
-``_fsoftmax``) one multiply-add, comparison or element of a row per iteration with the weights in a ROM of ``weight_bits``
+``_fsoftmax``, ``_frows``, ``_fmatmul``, ``_fgelu_loop``, ``_fadd_loop``) one multiply-add, comparison or element of a row per iteration with the weights in a ROM of ``weight_bits``
 words in block RAM. The format is never
 changed to make a model fit; one that does not fit even as loops is reported (``floatmodel.ModelDoesNotFit``).
 

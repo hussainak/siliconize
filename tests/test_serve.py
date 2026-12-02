@@ -154,7 +154,7 @@ def test_initialize_reports_tools_and_methods(svc):
     assert r["protocol"] == 1 and r["version"]
     assert set(r["tools"]) >= {"yosys", "verilator", "iverilog", "nextpnr-ice40", "vivado"}
     assert {"compile", "ir_graph", "schedule", "netlist_json", "placement", "fit", "simulate", "verify", "boards",
-            "run_board", "import_model", "doctor", "initialize"} <= set(r["methods"])
+            "run_board", "import_model", "infer_signature", "doctor", "initialize"} <= set(r["methods"])
     assert svc.fail("initialize", protocol=99)["data"]["kind"] == "invalidParams"
 
 
@@ -662,6 +662,36 @@ def test_run_board_builds_and_loads_a_design_on_pins(tmp_path, src, monkeypatch)
 def test_board_runs_need_a_board_compile(svc, src):
     h = svc.call("compile", file=src(ADD))["inputHash"]
     assert svc.fail("run_board", inputHash=h, port="sim")["data"]["kind"] == "invalidParams"
+
+
+# --- infer_signature (hardware annotations as text edits; the logic is tested in tests/test_annotate.py) ---------------
+
+INTERACTIVE = ("def add(a, b):\n    return a + b\n\n\ndef ask(prompt):\n    return int(input(prompt))\n\n\ndef main():\n"
+               "    print(add(ask('a: '), ask('b: ')))\n\n\nif __name__ == '__main__':\n    main()\n")
+
+
+def test_infer_signature_of_an_interactive_program_does_not_hang_and_the_service_stays_usable(svc, src):
+    path = src(INTERACTIVE)
+    t0 = time.monotonic()
+    first = svc.call("infer_signature", file=path, function="add", version=5)
+    assert time.monotonic() - t0 < 8 and first["version"] == 5      # (input() got EOF: nothing was waited for)
+    assert first["ok"] and not first["complete"] and [p["needsInput"] for p in first["params"]] == [True, True]
+    done = svc.call("infer_signature", file=path, function="add", given={"a": {"range": [0, 255]}, "b": {"range": [0, 255]}})
+    assert done["signature"] == "def add(a: UInt[8], b: UInt[8]) -> UInt[9]:" and done["imports"] == ["UInt"]
+    assert [e["newText"] for e in done["edits"]] == [": UInt[8]", ": UInt[8]", " -> UInt[9]", "from siliconize import UInt\n\n\n"]
+    refused = svc.call("infer_signature", file=path, function="ask")
+    assert not refused["ok"] and "str values" in refused["reason"] and refused["line"] == 6
+    assert svc.call("boards")                                           # (the protocol stream is intact)
+
+
+def test_infer_signature_uses_the_buffer_and_reports_bad_requests(svc, src):
+    path = src("def f(a):\n    return a\n")
+    buffer = "def f(a):\n    return a + 1\n\n\nif __name__ == '__main__':\n    f(200)\n"
+    r = svc.call("infer_signature", file=path, function="f", text=buffer)
+    assert r["signature"] == "def f(a: UInt[8]) -> UInt[9]:" and r["observed"]["calls"] == 1
+    assert svc.fail("infer_signature", file=path, function="nope")["data"]["kind"] == "invalidParams"
+    assert svc.fail("infer_signature", file=path, function="f", given={"a": "os.system('x')"})["data"]["kind"] == "invalidParams"
+    assert svc.fail("infer_signature", function="f")["data"]["kind"] == "invalidParams"
 
 
 # --- try it -------------------------------------------------------------------------------------------------

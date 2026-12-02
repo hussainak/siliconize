@@ -112,12 +112,14 @@ def apply_examples(compiler, top: str, example_args, margin: int = 0, what: str 
 DEFAULT_WIDTH = HWType(32, True)  # a parameter with no annotation and no observed call: like `int`
 
 
-def observe_calls(path, top: str, extra=()) -> list[tuple]:
+def observe_calls(path, top: str, extra=(), on_call=None) -> list[tuple]:
     """Run the user's program (`path` as ``__main__``, then each file in `extra`, also as ``__main__``)
     and record the arguments of every call of the function `top` defined in `path`.
 
     Only the files the user named are run, with their standard output discarded.  A program that
-    raises or exits early still yields the calls seen before that; the calls are what is wanted."""
+    raises or exits early still yields the calls seen before that; the calls are what is wanted.
+    With `on_call`, each call's arguments go to that function instead of the returned list (which stays empty):
+    a program that calls `top` a million times then costs no memory."""
     import contextlib
     import io
     import runpy
@@ -133,7 +135,8 @@ def observe_calls(path, top: str, extra=()) -> list[tuple]:
         if event == "call" and frame.f_code.co_name == top:
             code = frame.f_code
             if known.setdefault(code.co_filename, Path(code.co_filename).resolve() == path):
-                seen.append(tuple(frame.f_locals[v] for v in code.co_varnames[:code.co_argcount]))
+                args = tuple(frame.f_locals[v] for v in code.co_varnames[:code.co_argcount])
+                (on_call or seen.append)(args)
 
     saved_path, previous = list(sys.path), sys.getprofile()
     try:

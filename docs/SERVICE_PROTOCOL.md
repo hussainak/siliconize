@@ -114,6 +114,50 @@ false (the design is still compiled and its `inputHash` usable).
 Compiling runs the front end, the scheduling, the Verilog, the testbench and the golden vectors (1000, seed 1), and
 the Yosys resource count. A newer `compile` for the same `file` cancels an older one still running.
 
+### `infer_signature`
+
+Hardware annotations for a function that is not hardware yet (the editor's *Enable for FPGA*). Added after protocol
+1 was fixed, without changing it: it only adds a method, so a client checks `methods` of `initialize` (or handles
+`methodNotFound` from an older service). Nothing is written to disk; the client applies the returned edits.
+
+Params: `{"file", "function", "text"?, "version"?, "given"?}`. `text` is the buffer (default: the file). `given`
+holds the answers the service asked for (below): `{"<parameter>": "UInt[8]" | {"range": [lo, hi]} | {"format":
+"Float16"}, "return": "UInt[9]" | {"range": [lo, hi]}}`; a type text must be a siliconize type (`UInt[n]`,
+`SInt[n]`, `Float16`, `Array[SInt[8], 4]`, `bool`, ...), anything else is `invalidParams`.
+
+Each `int`, unannotated, `float` or `list` parameter is decided in the compiler's own order (docs/REFERENCE.md,
+"How a parameter's width is decided"): the caller's `given`, range asserts at the top of the body (proven), then
+the calls the program itself makes (UNPROVEN), then nothing. The program runs as `__main__` in a child process
+with no standard input (`input()` raises EOFError), its output discarded, stopped after 10 s; the calls seen before
+a failure or the stop count. It is run only when some parameter needs it. The return type is what the compiler
+derives by compiling the function with those parameter types (a float result gets the format of the inputs).
+
+Result when the function can become hardware:
+
+```jsonc
+{"ok": true, "function": "add", "line": 1, "version": 3,
+ "params": [{"name": "a", "annotation": null, "type": "UInt[8]" /* null: no answer yet */,
+             "evidence": "assert at line 2" | "3 observed calls, values 0..200" | "no evidence: ...",
+             "source": "annotation" | "given" | "assert" | "observed" | "none",
+             "formats": ["Float32", "Float16", "BFloat16", "Float64"] /* the type has a float format; else null */,
+             "needsInput": false}],
+ "return": {"type": "UInt[9]", "evidence": "...", "source": "annotation" | "given" | "inferred" | "none", "needsInput": false},
+ "complete": true,                                  // false: some needsInput is true; send `given` for each
+ "signature": "def add(a: UInt[8], b: UInt[8]) -> UInt[9]:",     // null while incomplete
+ "imports": ["UInt"],                               // names the edits add to `from siliconize import ...`
+ "edits": [{"range": {"start": {"line": 0, "character": 9}, "end": {...}}, "newText": ": UInt[8]"}],   // [] while incomplete
+ "observed": {"calls": 0, "ended": "finished" | "timeout"} | null,
+ "tool": {...}}
+```
+
+`edits` are LSP text edits (0-based lines, UTF-16 characters) against `text`: the annotations, and the import (an
+existing `from siliconize import ...` gets the names appended, else a line is added after the imports). The function is
+compiled with exactly these edits before they are returned. The return type needs input (`needsInput`) when the
+compiler cannot infer it (a function with a `while` loop): the client asks and sends `given.return`.
+
+Result when it cannot: `{"ok": false, "function", "line", "reason"}` with the compiler's message (for a parameter that
+received strings, a try statement, `input()`, ...). A missing function is `invalidParams`.
+
 ## Analyses
 
 All take `inputHash` (or `file` and friends) and return `inputHash`, `tool`, `cached` besides what is listed.

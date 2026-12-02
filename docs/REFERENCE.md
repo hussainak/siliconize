@@ -783,6 +783,14 @@ A program that fails part-way still gives the calls seen before the failure. The
 `siliconize.compile(fn)` never re-runs your program (it may be running already): it uses `example_args`
 or the default. Array/list arguments are not inferred; annotate them (clear error otherwise).
 
+**The editor writes these rules into the source.** Studio's *Enable for FPGA* (service method `infer_signature`,
+`siliconize.annotate`) applies the same order (asserts, observed calls, then a range or type the user types) and
+writes the annotations instead of keeping them as compiler inferences: ints get the smallest `UInt[n]` / `SInt[n]`,
+floats seen in the calls get `Float32` (or the format the user picks: `Float16`, `BFloat16`, `Float64`), lists of one
+fixed length `Array[T, n]` (different lengths are refused), and the return type is what range analysis gives for those
+types. The program is run only for its calls, in a child process with no standard input, output discarded and a 10
+second limit. See docs/SERVICE_PROTOCOL.md.
+
 ## Models from PyTorch, Keras, JAX and ONNX
 
 `siliconize.ml` turns a **trained** model into an ordinary siliconize Python module with integer-only
