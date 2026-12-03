@@ -7,8 +7,14 @@ order (docs/REFERENCE.md, "How a parameter's width is decided"): an annotation, 
 of the body (proven), then the calls the program itself makes (observed in a child process: stdin closed, output
 discarded, a time limit; UNPROVEN), then nothing (the caller supplies a range or a type: ``given``).  The return
 type is what the compiler derives from range analysis for those parameters.  The answer carries the text edits
-(annotations, and the ``from siliconize import ...`` line) so that an editor can apply them as one change; the
-function is compiled with exactly those edits applied before it is proposed, so the result is known to compile.
+(annotations, the ``@siliconize.hardware`` decorator with no board in the source, ``import siliconize`` when the
+module lacks it, and the ``from siliconize import ...`` line) so that an editor can apply them as one change; the
+function is compiled with exactly the annotation edits applied before it is proposed, so the result is known to compile.
+
+A function that cannot be hardware is refused with the real reason, checked BEFORE compiling (a parameter or result of a
+type that is not a number, input()/print()/open() and other I/O in the body, no parameters at all) or, failing
+those, the compiler's own message.  Every refusal carries ``rules``: what a function needs to run on the FPGA
+(:data:`RULES`, from docs/REFERENCE.md and docs/WHAT_BECOMES_HARDWARE.md).
 
 The child process is ``python -m siliconize.annotate FILE TOP OUT`` (see :func:`observe`)."""
 
@@ -34,6 +40,31 @@ OBSERVE_SECONDS = 10.0                       # a program that runs longer is sto
 FLOAT_FORMATS = ("Float32", "Float16", "BFloat16", "Float64")
 _PLAIN = {"int", "float", "list", "tuple"}   # annotations that say nothing the hardware can use
 _LINE_END = re.compile(r"\r\n|\r|\n")
+
+# What a function needs to run on the FPGA, in plain English (what the compiler accepts: docs/REFERENCE.md "Supported
+# Python", docs/WHAT_BECOMES_HARDWARE.md "Rules for the top function"). Sent with every refusal.
+RULES = [
+    "It takes parameters and returns a result: each call sends the arguments to the board and gets the result back.",
+    "Parameters and result are numbers: integers (UInt[8], SInt[16]), bool, floats (Float32), fixed point, or "
+    "fixed-size lists of them.",
+    "No text, dictionaries, objects, input(), print(), files, time or random: it only computes from its arguments.",
+    "Loops are bounded (range) or driven by the numbers (while b != 0); sizes are fixed when compiled.",
+    "It may call other functions like it, but not itself.",
+]
+
+# Names whose use in an annotation says the value is not a number (or a list of numbers).
+NOT_NUMBERS = {"str", "bytes", "bytearray", "dict", "set", "frozenset", "complex", "object", "memoryview", "Any",
+               "Dict", "Set", "FrozenSet", "Mapping", "MutableMapping", "Callable", "Path", "PurePath", "Iterator",
+               "Iterable", "Generator", "IO", "TextIO", "BinaryIO", "Optional", "Union", "Literal", "type", "Type"}
+# Calls in the body that do I/O or otherwise reach outside the function (name -> what it does).
+IO_CALLS = {"input": "reads the keyboard", "print": "prints", "open": "opens a file", "exec": "runs code",
+            "eval": "runs code", "exit": "exits the program", "quit": "exits the program",
+            "breakpoint": "starts the debugger", "__import__": "imports a module", "compile": "compiles code",
+            "globals": "reads the program's globals", "locals": "reads the program's locals",
+            "vars": "reads the program's variables", "getattr": "looks names up at run time",
+            "setattr": "changes objects", "delattr": "changes objects", "id": "reads a memory address"}
+IO_MODULES = {"sys", "os", "subprocess", "socket", "requests", "urllib", "http", "shutil", "pathlib", "logging", "time",
+              "random", "threading", "asyncio", "pickle", "json", "csv", "sqlite3", "datetime", "secrets", "uuid"}
 
 
 # -- what the program passes: a small summary per argument, merged call by call (runs in the child) -----------------
@@ -245,6 +276,19 @@ class Source:
         return len(self.text[:end].rstrip("\r\n"))
 
 
+def join_inserts(edits: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Insertions at the same offset as ONE edit, their texts in the order given: editors differ in how they order
+    several inserts at one position, one edit leaves no doubt."""
+    out: list[tuple[int, int, str]] = []
+    for start, end, new in edits:
+        i = next((k for k, e in enumerate(out) if e[0] == e[1] == start == end), None)
+        if i is None:
+            out.append((start, end, new))
+        else:
+            out[i] = (start, end, out[i][2] + new)
+    return out
+
+
 def apply_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
     for start, end, new in sorted(edits, reverse=True):
         text = text[:start] + new + text[end:]
@@ -279,24 +323,32 @@ def bound_names(tree: ast.Module) -> set[str]:
     return names
 
 
-def import_edit(src: Source, tree: ast.Module, fdef: ast.FunctionDef, names: list[str]) -> tuple[int, int, str] | None:
-    """The edit that makes `names` importable: they join an existing `from siliconize import ...`, else a new line.
-    None when there is nothing to add."""
-    if not names:
-        return None
-    for n in tree.body:
-        if isinstance(n, ast.ImportFrom) and n.module == "siliconize" and n.level == 0 and all(a.name != "*" for a in n.names):
-            at = src.offset(n.names[-1].end_lineno, n.names[-1].end_col_offset)
-            return at, at, "".join(f", {x}" for x in names)
-    line = f"from siliconize import {', '.join(names)}"
+def import_edits(src: Source, tree: ast.Module, fdef: ast.FunctionDef, names: list[str],
+                 module: bool = False) -> list[tuple[int, int, str]]:
+    """The edits that make `names` importable (they join an existing `from siliconize import ...`, else a new line) and,
+    with `module`, ``import siliconize``.  Empty when there is nothing to add."""
+    edits = []
+    lines = []
+    clause = next((n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "siliconize" and n.level == 0
+                   and all(a.name != "*" for a in n.names)), None)
+    if names and clause:
+        at = src.offset(clause.names[-1].end_lineno, clause.names[-1].end_col_offset)
+        edits.append((at, at, "".join(f", {x}" for x in names)))
     imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) and n.end_lineno < fdef.lineno]
-    first = tree.body[0] if tree.body else None
-    doc = first if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str) else None
-    last = imports[-1] if imports else doc
-    if last is None:
-        return 0, 0, line + "\n\n\n"
-    at = src.line_end(last.end_lineno - 1)
-    return at, at, ("\n" if imports else "\n\n") + line
+    if module:
+        lines.append("import siliconize")
+    if names and not clause:
+        lines.append(f"from siliconize import {', '.join(names)}")
+    if lines:
+        first = tree.body[0] if tree.body else None
+        doc = first if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str) else None
+        last = imports[-1] if imports else doc
+        if last is None:
+            edits.append((0, 0, "\n".join(lines) + "\n\n\n"))
+        else:
+            at = src.line_end(last.end_lineno - 1)
+            edits.append((at, at, ("\n" if imports else "\n\n") + "\n".join(lines)))
+    return edits
 
 
 def siliconize_names(edits: list[tuple[int, int, str]], tree: ast.Module) -> list[str]:
@@ -320,7 +372,62 @@ def no_stdin():
 # -- the proposal --------------------------------------------------------------------------------------------------
 
 def refuse(function: str, line: int, reason: str) -> dict:
-    return {"ok": False, "function": function, "line": line, "reason": reason}
+    return {"ok": False, "function": function, "line": line, "reason": reason, "rules": RULES}
+
+
+def annotation_names(node: ast.expr) -> list[str]:
+    """The names an annotation uses (a string annotation is read as the expression it holds)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            node = ast.parse(node.value, mode="eval").body
+        except SyntaxError:
+            return [node.value]
+    return [n.id if isinstance(n, ast.Name) else n.attr for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute))]
+
+
+def not_hardware(tree: ast.Module, fdef: ast.FunctionDef) -> tuple[int, str] | None:
+    """(line, reason) when `fdef` cannot be hardware for a reason that is visible in its source, before any compile:
+    no parameters, a parameter or result that is not a number, a call that does I/O.  None: nothing wrong seen."""
+    from .bundle import NO_INPUTS
+
+    classes = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+    if not fdef.args.args and not (fdef.args.vararg or fdef.args.kwarg or fdef.args.kwonlyargs or fdef.args.posonlyargs):
+        return fdef.lineno, NO_INPUTS
+    spots = [(f"parameter {a.arg!r}", a.annotation) for a in fdef.args.args] + [("the result", fdef.returns)]
+    for what, ann in spots:
+        if ann is None:
+            continue
+        bad = next((n for n in annotation_names(ann) if n in NOT_NUMBERS or n in classes), None)
+        if bad:
+            kind = "a class of your own" if bad in classes else "text" if bad in ("str", "bytes", "bytearray") else bad
+            return ann.lineno, (f"{what} is annotated {ast.unparse(ann)}, which is {kind}, not a number: hardware "
+                                "functions take and return numbers, bools, floats or fixed-size lists of them")
+    params = {a.arg for a in fdef.args.args}
+    for n in ast.walk(fdef):
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name) and f.id in IO_CALLS:
+                return n.lineno, (f"{f.id}() {IO_CALLS[f.id]}; hardware has no keyboard, screen or "
+                                  "files, and cannot do that")
+            root = f
+            while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
+                root = root.func if isinstance(root, ast.Call) else root.value
+            if isinstance(root, ast.Name) and root.id in IO_MODULES and root.id not in params:
+                return n.lineno, (f"{ast.unparse(f)}() uses the {root.id} module; hardware cannot read the "
+                                  "clock, the system or the network, nor make random numbers: it only computes its "
+                                  "result from its arguments")
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            return n.lineno, (f"{'global' if isinstance(n, ast.Global) else 'nonlocal'} state: "
+                              "a hardware function keeps nothing between calls")
+        elif isinstance(n, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
+            return n.lineno, "async code cannot become hardware"
+    return None
+
+
+def is_hardware_decorator(d: ast.expr) -> bool:
+    """`@hardware`, `@siliconize.hardware`, `@x.hardware(...)`: the function is already a hardware function."""
+    d = d.func if isinstance(d, ast.Call) else d
+    return (isinstance(d, ast.Name) and d.id == "hardware") or (isinstance(d, ast.Attribute) and d.attr == "hardware")
 
 
 def same_file(path: Path, text: str) -> bool:
@@ -364,6 +471,8 @@ def _propose(path: Path, text: str, top: str, given: dict, seconds: float, check
     if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults:
         return refuse(top, fdef.lineno, "only plain positional parameters (no defaults, *args, **kwargs) can be hardware")
     src = Source(text)
+    if (why := not_hardware(tree, fdef)) is not None:
+        return refuse(top, *why)
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / path.name
@@ -450,12 +559,13 @@ def _propose(path: Path, text: str, top: str, given: dict, seconds: float, check
 
         shift: list[tuple[int, int]] = []      # (offset, lines) of the import the candidate has: its line numbers are later
 
-        def edits_for(return_text: str | None) -> list[tuple[int, int, str]]:
-            """All the edits for these annotations and this return type: the import included."""
+        def edits_for(return_text: str | None, module: bool = False) -> list[tuple[int, int, str]]:
+            """All the edits for these annotations and this return type: the import included (`module`: and
+            ``import siliconize``)."""
             more = with_return(return_text)
-            imp = import_edit(src, tree, fdef, siliconize_names(more, tree))
-            shift[:] = [(imp[0], imp[2].count("\n"))] if imp else []
-            return more + ([imp] if imp else [])
+            imp = import_edits(src, tree, fdef, siliconize_names(more, tree), module)
+            shift[:] = [(imp[0][0], imp[0][2].count("\n"))] if imp else []
+            return more + imp
 
         def original_line(line: int | None) -> int:
             """The line of the program for a line of the candidate."""
@@ -503,18 +613,28 @@ def _propose(path: Path, text: str, top: str, given: dict, seconds: float, check
         if refusals:
             reason = refusals[0][1] + (f"; the compiler also reports (line {failure[0]}): {failure[1]}" if failure else "")
             return refuse(top, failure[0] if failure else fdef.lineno, reason)
-        if failure:
+        # A parameter still without a type was compiled with a placeholder (SInt[32]): a failure may come from the
+        # placeholder alone (a divisor `b` guarded by `while b != 0` is proven nonzero for 0..255 but not for SInt[32]),
+        # so the questions are asked first; the answers are compiled again and a real failure is reported then.
+        if failure and not any(p["needsInput"] for p in params):
             return refuse(top, *failure)
         if inferred is not None and ret["source"] == "none":
             ret.update(type=inferred, source="inferred", evidence="from range analysis of the function with these types")
         complete = not ret["needsInput"] and not any(p["needsInput"] for p in params)
         if not complete and ret["source"] == "inferred":
             ret.update(type=None, source="none", evidence="")    # (derived from placeholders: not an answer yet)
-        more = edits_for(ret["type"] if ret_open else None) if complete else []
+        decorated = any(is_hardware_decorator(d) for d in fdef.decorator_list)
+        more = edits_for(ret["type"] if ret_open else None, not decorated and "siliconize" not in bound_names(tree)) \
+            if complete else []
+        imports = siliconize_names(more, tree) if complete else []    # (before the decorator's own words are added)
+        if complete and not decorated:           # the outermost decorator; no board in the source
+            at = src.starts[min([d.lineno for d in fdef.decorator_list] + [fdef.lineno]) - 1]
+            more = join_inserts(more + [(at, at, "@siliconize.hardware\n")])
     head = ", ".join(f"{p['name']}: {p['type']}" if p["type"] else p["name"] for p in params)
     return {"ok": True, "function": top, "line": fdef.lineno, "params": params, "return": ret, "complete": complete,
             "signature": f"def {top}({head})" + (f" -> {ret['type']}" if ret["type"] else "") + ":" if complete else None,
-            "imports": siliconize_names(more, tree) if complete else [],
+            "imports": imports,
+            "decorator": complete and not decorated,
             "edits": [{"range": {"start": src.position(s), "end": src.position(e)}, "newText": t} for s, e, t in more],
             "observed": None if observed is None else {"calls": observed["calls"], "ended": observed["ended"]}}
 

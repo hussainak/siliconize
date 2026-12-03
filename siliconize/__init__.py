@@ -2,7 +2,7 @@
 # Copyright 2026 Hussain Khan and contributors
 """siliconize: compile Python functions to synthesizable Verilog for FPGAs."""
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 from .types import Array, ArrayType, Bool, HWType, SInt, UInt  # noqa: E402
 from .fixed import Fixed, FixedPoint, FixedType, SFixed, UFixed, saturate, wrap  # noqa: E402

@@ -130,6 +130,25 @@ FEATURES: tuple[Feature, ...] = (
     Feature("vendor.libero", "Vendor flow: Libero", ("libero",)),
 )
 
+def board_needs(board, build: bool = True) -> list[str]:
+    """The FEATURES (ids) a program needs to run on `board`: the host link, the board's loader and, with `build`, the
+    board's tested build flow (open-source, or the vendor tool). A board without a loader or a build flow siliconize
+    can run needs nothing more here; `siliconize run` then says what to do."""
+    from . import boards
+    from .vendors import flows
+
+    b = boards.get(board)
+    needs = ["boardLink"]
+    if b.loader and b.loader.startswith("openfpgaloader:"):
+        needs.append("boardLoad")
+    tc = flows.tested_flow(b) if build else None
+    if tc in flows.OPEN_FLOWS:
+        needs.append(f"bitstream.{flows.OPEN_FLOWS[tc][0]}")
+    elif tc:
+        needs.append(f"vendor.{tc}")
+    return needs
+
+
 _VERSION = re.compile(r"\d+(?:\.\d+)+")
 
 

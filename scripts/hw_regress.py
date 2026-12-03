@@ -115,6 +115,8 @@ DESIGNS = {
     "fixed_neuron": ("examples/fixed_neuron.py", None, []),
     "neuron_array": ("examples/neuron_array.py", None, []),
     "gcd": ("examples/gcd.py", None, []),
+    # two hardware functions in ONE board design (M15.1): one core each, the function select in the call frame
+    "bundle_add_gcd": ("tests/bundle_programs.py", None, ["--bundle"]),
     "float_axpy": ("examples/float_axpy.py", None, []),         # Float32 a * x + y (IEEE, M14)
     "float_newton": ("examples/float_newton.py", None, []),     # Float32 Newton sqrt in a while loop (M14.6)
     "float_moving_average": ("examples/float_moving_average.py", None, []),  # Float32 stream, multi-cycle update (M14.10)

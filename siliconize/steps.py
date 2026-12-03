@@ -45,13 +45,13 @@ class Compiled:
 
 
 def compile_design(source, top=None, *, clock_mhz=None, lanes=None, multipliers=None, dividers=None,
-                   example_args=None, margin=0, examples=(), board=None) -> Compiled:
+                   example_args=None, margin=0, examples=(), board=None, run_program=True) -> Compiled:
     """Front end, range analysis and scheduling of `top` in `source`. Raises :class:`CompileError`."""
     defaults = board_defaults(board) if board else {}
     options = {k: v for k, v in dict(clock=clock_mhz, lanes=lanes, multipliers=multipliers,
                                      dividers=dividers).items() if v is not None}
     graph, compiler = compile_file(source, top, options, example_args=example_args, margin=margin, observe=True,
-                                   examples_files=examples, option_defaults=defaults)
+                                   examples_files=examples, option_defaults=defaults, run_program=run_program)
     return Compiled(graph, compiler, Path(source), board, clock_mhz)
 
 

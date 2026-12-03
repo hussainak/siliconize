@@ -85,7 +85,8 @@ def test_ranges_given_by_the_user_become_the_signature_and_the_edit(prop):
     assert r["complete"] and r["signature"] == "def add(a: UInt[8], b: UInt[8]) -> UInt[9]:"
     assert r["imports"] == ["UInt"] and r["observed"] is None       # (the program was not run: nothing needed it)
     new = annotated(r, INTERACTIVE, path)
-    assert new.startswith("from siliconize import UInt\n\n\ndef add(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n")
+    assert new.startswith("import siliconize\nfrom siliconize import UInt\n\n\n@siliconize.hardware\n"
+                          "def add(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n")
     assert new.endswith(INTERACTIVE[INTERACTIVE.index("def read_number"):])   # nothing else changed
 
 
@@ -101,12 +102,11 @@ def test_a_type_text_is_taken_as_given_and_a_bad_one_is_an_error(prop):
         prop(INTERACTIVE, "add", {"zz": "UInt[3]"})
 
 
-def test_the_program_that_reads_input_is_refused_with_the_compilers_reason(prop):
-    r, _ = prop(INTERACTIVE, "read_number")
-    assert not r["ok"] and r["line"] == 7 and "Try statements are not supported" in r["reason"]
-    assert "'prompt' was passed str values" in r["reason"]            # (and what it received is told too)
+def test_a_function_that_reads_input_or_prints_is_refused_with_the_real_reason(prop):
+    r, _ = prop(INTERACTIVE, "read_number")        # the real reason, found before compiling: it reads the keyboard
+    assert not r["ok"] and r["line"] == 8 and "input() reads the keyboard" in r["reason"]
     r, _ = prop("def show(a):\n    print(a)\n    return a\n", "show", {"a": {"range": [0, 9]}})
-    assert not r["ok"] and r["line"] == 2 and "Expr statements are not supported" in r["reason"]
+    assert not r["ok"] and r["line"] == 2 and "print() prints" in r["reason"]
     r, _ = prop("def first(s):\n    return s[0]\n\n\nif __name__ == '__main__':\n    first('abc')\n", "first")
     assert not r["ok"] and "str values" in r["reason"]
 
@@ -119,7 +119,8 @@ def test_observed_calls_give_the_smallest_types_and_the_return_from_range_analys
         ("observed", "2 observed calls, values 3..200"), ("observed", "2 observed calls, values -5..7")]
     assert r["observed"] == {"calls": 2, "ended": "finished"} and r["imports"] == ["SInt", "UInt"]
     new = annotated(r, text, path)
-    assert new.startswith("from siliconize import SInt, UInt\n\n\ndef scale(a: UInt[8], b: SInt[4]) -> SInt[11]:")
+    assert new.startswith("import siliconize\nfrom siliconize import SInt, UInt\n\n\n@siliconize.hardware\n"
+                          "def scale(a: UInt[8], b: SInt[4]) -> SInt[11]:")
 
 
 def test_calls_seen_before_a_failure_count_and_the_output_is_discarded(prop):
@@ -191,14 +192,15 @@ def test_import_is_merged_into_an_existing_siliconize_import_and_placed_after_th
             "    f(1, 2)\n    f(20, 3)\n")
     r, path = prop(text, "f")
     new = annotated(r, text, path)
-    assert new.splitlines()[2] == "from siliconize import SInt, UInt"
+    assert new.splitlines()[2:4] == ["from siliconize import SInt, UInt", "import siliconize"]
     text2 = text.replace("from siliconize import SInt", "from siliconize import (\n    SInt,\n    UInt,\n)")
     r, path = prop(text2, "f")
     new = annotated(r, text2, path)          # UInt is already imported: nothing is added
-    assert new.count("import") == 2 and "(\n    SInt,\n    UInt,\n)" in new
+    assert new.count("import") == 3 and "(\n    SInt,\n    UInt,\n)" in new
     text3 = '"""Doc."""\n\n\ndef f(a, b):\n    return a - b\n\n\nif __name__ == "__main__":\n    f(1, 2)\n'
     r, path = prop(text3, "f")
-    assert annotated(r, text3, path).startswith('"""Doc."""\n\nfrom siliconize import SInt, UInt\n\n\ndef f(')
+    assert annotated(r, text3, path).startswith(
+        '"""Doc."""\n\nimport siliconize\nfrom siliconize import SInt, UInt\n\n\n@siliconize.hardware\ndef f(')
 
 
 def test_multiline_signatures_and_comments_keep_their_layout(prop):
@@ -254,5 +256,5 @@ def test_summaries_merge_by_kind():
 def test_edits_are_utf16_positions_after_non_ascii_text(prop):
     text = '"""Doc."""\nimport math  # \U0001F600\n\n\ndef f(a):\n    return a + 1\n\n\nif __name__ == "__main__":\n    f(3)\n'
     r, _ = prop(text, "f")
-    imp = r["edits"][-1]
-    assert imp["range"]["start"] == {"line": 1, "character": 17} and imp["newText"] == "\nfrom siliconize import UInt"
+    imp = next(e for e in r["edits"] if "from siliconize" in e["newText"])
+    assert imp["range"]["start"] == {"line": 1, "character": 17} and imp["newText"] == "\nimport siliconize\nfrom siliconize import UInt"

@@ -140,6 +140,8 @@ def frame_layout(graph: Graph, board: Board, fifo_depth: int | None = None) -> d
     if graph.out_shapes and any(n is not None for n in graph.out_shapes):
         lay["out_shapes"] = graph.out_shapes
         lay["out_is_tuple"] = graph.out_is_tuple
+    if getattr(graph, "functions", None):    # a bundle (siliconize.bundle): the functions behind the `fn` field
+        lay["functions"] = graph.functions
     return lay
 
 

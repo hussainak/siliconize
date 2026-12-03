@@ -185,9 +185,57 @@ For a board, use `target="fpga"` with `port="<port>"` (or `port="sim"` for the s
 design must be loaded first, and the Device API refuses a board whose design hash does not match the
 source.
 
+### Run a whole program with the board
+
+The simplest way to use the FPGA from Python: mark the functions that should be hardware and run the program with
+`siliconize run`.
+
+```python
+import siliconize
+from siliconize import UInt
+
+@siliconize.hardware
+def add(a: UInt[8], b: UInt[8]) -> UInt[9]:
+    return a + b
+
+if __name__ == "__main__":
+    a = int(input("a = "))
+    b = int(input("b = "))
+    print("sum:", add(a, b))      # computed by the FPGA
+```
+
+```console
+$ python -m siliconize run --board <your-board> program.py              # a real board, found by its USB id
+$ python -m siliconize run --board <your-board> --port sim program.py   # the simulated board
+```
+
+At the first call of a hardware function, every `@siliconize.hardware` function of the program (from all its modules)
+is compiled into one design, verified against the Python functions (IR, RTL simulation, the board-level simulation
+and, where the vendor tools are installed, the vendor netlist), built, and loaded into the FPGA's RAM. Progress lines
+start with `siliconize:` on standard error. Every later call goes to the board; the rest of the program, including
+`input()` and `print()`, runs as usual. Results are cached in `.siliconize/` next to the program, so the next run of
+an unchanged program skips the build, and the load too when the board still holds the design. If something is not
+possible (no board found, a tool missing, the design does not fit), the reason is printed once and the functions run
+as plain Python; a verification mismatch stops the program.
+
+`--bitstream BIN` loads a bitstream built elsewhere instead of building one, for a computer without the board's
+build tools (Xilinx ISE for Spartan-6 boards, for example; Lattice and Gowin boards build with open-source tools that
+`pip install "siliconize[place]"` installs). The board must then report this program's design, so a file built for
+another program is refused.
+
+The board comes from `--board` (or the environment variable `SILICONIZE_BOARD`), the port from `--port`
+(`SILICONIZE_PORT`) or the board's USB id; nothing about the board is written in the source. In VS Code, Siliconize
+Studio's **Enable for FPGA** adds the types and the decorator to a plain function, and **Run on FPGA** runs this
+command for the board selected in the status bar.
+
+What a hardware function can be: it takes parameters and returns a result; parameters and result are numbers
+(integers, `bool`, floats, fixed point, fixed-size lists of them); no strings, `input()`, `print()`, files, time or
+random inside it; loops are bounded or driven by the numbers. Keep the program's input and output in ordinary
+functions that call the hardware ones.
+
 ### The `@siliconize.hardware` decorator
 
-To use the board from your own program, decorate the function:
+Without `siliconize run`, the decorator names the board itself:
 
 ```python
 import siliconize

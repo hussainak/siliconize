@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Hussain Khan and contributors
-"""The board link protocol (version 4): CRC-16-checked, tagged call frames, and a design identity query.
+"""The board link protocol (version 5): CRC-16-checked, tagged call frames, and a design identity query.
 
 Shared by the Verilog board wrapper (:mod:`siliconize.boards.bridge`), its testbench, the simulated
 board and the host (:mod:`siliconize.host`), so that all of them agree byte for byte.
@@ -61,7 +61,17 @@ Identity record (after the 'I'), all multi-byte numbers little-endian::
     8  design hash         first 8 bytes of :func:`design_hash`
     2  in_bytes, 2 out_bytes, 1 log2(fifo_depth)
     1  n = len(name), n bytes name (the compiled function, ASCII, at most 32 bytes)
+    1  nf = number of functions of a bundle (0: the design is one function, `name`)
+    nf x (1 len, len bytes name, 8 bytes: the function's own design hash)
     2  CRC-16 of all the bytes before it (from the 'I'), high byte first
+
+A bundle (siliconize.bundle) holds several functions in one board design, one core each.  Its call frame
+carries the function select as its first field (``fn``, the low bits of the argument word), the arguments of
+the selected function follow in the field ``pay``; the result is one field ``res`` (zero padded to the widest
+function's result).  The identity record lists the functions, so that the host can tell which board holds a
+bundle containing a given function (the function's own hash is the design hash it has compiled alone).
+Version 5 differs from 4 only by that list (the call and result frames of a single-function design are
+unchanged).
 
 The design hash covers the *hardware-relevant* text of the generated design Verilog (comments
 and whitespace removed), the frame layout (ports, widths, fixed-point formats, FIFO depth,
@@ -79,13 +89,15 @@ import hashlib
 import json
 import re
 
-PROTOCOL = 4
-WRAPPER_VERSION = "5.0"   # bump whenever the wrapper's logic changes (2.2: Mojo toggle-ACK flow control,
+PROTOCOL = 5
+MAX_FUNCTIONS = 16      # functions in one bundle
+WRAPPER_VERSION = "5.1"   # bump whenever the wrapper's logic changes (2.2: Mojo toggle-ACK flow control,
 #                          2.3: output back-pressure (out_ready), stream designs, 3.0: CRC-8 per frame,
 #                          3.1: input register before the design, 2-entry FIFOs as registers,
 #                          4.0: byte FIFOs in block RAM (a frame is held in registers once, in the input
 #                          register), depth from the frame sizes; the wire protocol is still 3,
-#                          5.0: CRC-16 per frame, link protocol 4)
+#                          5.0: CRC-16 per frame, link protocol 4,
+#                          5.1: the identity record lists the functions of a bundle, link protocol 5)
 CMD_ID = 0x49
 CMD_PING = 0x50
 MAGIC = b"silicz"    # 6 bytes, as before the rename: the identity ROM, and so the wrapper LUTs, stay the same size
@@ -139,7 +151,8 @@ def normalize_verilog(text: str) -> str:
 
 def _layout_identity(lay: dict) -> dict:
     keep = ("board", "top", "baud", "inputs", "outputs", "in_bytes", "out_bytes", "fifo_depth",
-            "arg_shapes", "out_shapes", "out_is_tuple", "protocol", "clock_hz", "stream", "in_end", "out_end", "memory")
+            "arg_shapes", "out_shapes", "out_is_tuple", "protocol", "clock_hz", "stream", "in_end", "out_end", "memory",
+            "functions")
     return {k: lay[k] for k in keep if k in lay}
 
 
@@ -161,6 +174,11 @@ def id_record(lay: dict, status: int = 0, crc_errors: int = 0) -> bytes:
     rec += lay["in_bytes"].to_bytes(2, "little") + lay["out_bytes"].to_bytes(2, "little")
     rec += bytes([depth.bit_length() - 1, len(name)]) + name
     assert len(rec) == ID_FIXED + len(name)
+    funcs = lay.get("functions", [])
+    rec += bytes([len(funcs)])
+    for f in funcs:
+        fname = f["name"].encode("ascii", "replace")[:MAX_NAME]
+        rec += bytes([len(fname)]) + fname + bytes.fromhex(f["design_hash"])
     return with_crc(rec)
 
 
@@ -184,10 +202,29 @@ def parse_id(buf: bytes) -> tuple[dict | None, int]:
             return None, 0
         n = rec[ID_FIXED - 1]
         if n <= MAX_NAME:
-            total = ID_FIXED + n + CRC_BYTES
-            if len(rec) < total:
+            pos = ID_FIXED + n                      # the function count follows the name
+            if len(rec) <= pos:
                 return None, 0
-            if crc16(rec[:total]) == 0:
+            nf = rec[pos]
+            pos += 1
+            funcs, ok = [], True
+            for _ in range(nf):
+                if len(rec) <= pos:
+                    return None, 0
+                k = rec[pos]
+                if k > MAX_NAME:
+                    ok = False
+                    break
+                end = pos + 1 + k + 8
+                if len(rec) < end:
+                    return None, 0
+                funcs.append({"name": rec[pos + 1:pos + 1 + k].decode("ascii", "replace"),
+                              "design_hash": rec[pos + 1 + k:end].hex()})
+                pos = end
+            total = pos + CRC_BYTES
+            if ok and len(rec) < total:
+                return None, 0
+            if ok and crc16(rec[:total]) == 0:
                 ident = {
                     "protocol": rec[p],
                     "status": rec[p + 1],
@@ -197,12 +234,19 @@ def parse_id(buf: bytes) -> tuple[dict | None, int]:
                     "out_bytes": int.from_bytes(rec[p + 13:p + 15], "little"),
                     "fifo_depth": 1 << rec[p + 15],
                     "top": rec[ID_FIXED:ID_FIXED + n].decode("ascii", "replace"),
+                    "functions": funcs,              # a bundle's functions (empty: a single-function design)
                     "skipped_bytes": start,          # stale bytes before the record
                     "stale": buf[:start],
                 }
                 return ident, start + total
         start = buf.find(magic, start + 1)
     return None, 0
+
+
+def holds(ident: dict, function_hash: str) -> bool:
+    """True if the board that sent `ident` holds the design with this hash alone, or as one function of a bundle."""
+    return ident["design_hash"] == function_hash or any(f["design_hash"] == function_hash
+                                                       for f in ident.get("functions", ()))
 
 
 def status_text(status: int) -> str:

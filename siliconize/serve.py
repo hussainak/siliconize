@@ -547,7 +547,8 @@ class Server:
             out.append({"name": b.name, "title": b.title, "vendor": b.vendor, "family": b.family, "part": b.part,
                         "device": board_defaults(name).get("fit"), "clockHz": b.clock_hz, "baud": b.baud,
                         "flow": list(b.toolchains), "testedFlows": [t for t in b.toolchains if t in flows.TESTED],
-                        "loader": b.loader, "hardwareTested": b.hardware_tested})
+                        "loader": b.loader, "hardwareTested": b.hardware_tested,
+                        "runNeeds": doctor.board_needs(name), "loadNeeds": doctor.board_needs(name, build=False)})
         return out
 
     def m_compile(self, req, p):

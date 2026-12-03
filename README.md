@@ -5,6 +5,9 @@
 * **Trained model or Python function in, verified hardware out.** The integer Python that describes your
   design is the specification *and* the test oracle: the generated Verilog is checked against it in RTL
   simulation, on the synthesized netlist, and on a real board.
+* **Run your whole program with the FPGA.** Mark functions with `@siliconize.hardware`, run
+  `python -m siliconize run --board <board> program.py`: the program runs as usual and those functions are built,
+  verified, loaded and called on the board ([how](#run-a-whole-program-with-the-fpga)).
 * **Zero dependencies to compile.** The compiler is pure Python (3.10+). Simulation, lint, synthesis and
   place-and-route use open-source tools that `pip` installs.
 * **Any FPGA.** The output is plain Verilog-2001: no vendor primitives, no SystemVerilog. `--board` adds the
@@ -16,6 +19,7 @@
 
 Contents: [Put a trained model on an FPGA](#put-a-trained-model-on-an-fpga) |
 [Or start from plain Python](#or-start-from-plain-python) |
+[Run a whole program with the FPGA](#run-a-whole-program-with-the-fpga) |
 [See the hardware in VS Code](#see-the-hardware-in-vs-code) | [How it works](#how-it-works) |
 [Install](#install) | [Boards](#boards) | [Documentation](#documentation)
 
@@ -225,27 +229,61 @@ language goes well beyond adders:
 | `SFixed` / `UFixed`, NumPy integer types | fixed point; NumPy's exact wrap-around |
 | `Float16`, `BFloat16`, `Float32`, `Float64`, `Float8E4M3FN`, any `Float[E, M]`, `np.float16/32/64`, arrays of them | IEEE-754 floating point, bit-exact (round to nearest even, subnormals, infinities, NaN) incl. square root, in loops and streams, pipelined to the clock |
 
-To call the hardware from your own program, decorate the function:
+### Run a whole program with the FPGA
+
+Mark the functions that should be hardware with `@siliconize.hardware` and run the program with `siliconize run`.
+Everything else (input, printing, the loop) stays ordinary Python. This is
+[`examples/calculator.py`](https://github.com/hussainak/siliconize/blob/main/examples/calculator.py), shortened:
 
 ```python
 import siliconize
 from siliconize import UInt
 
-@siliconize.hardware(board="icebreaker", port="sim")   # "sim": the simulated board; leave port out to find a real one
+@siliconize.hardware
 def add(a: UInt[8], b: UInt[8]) -> UInt[9]:
     return a + b
 
+@siliconize.hardware
+def gcd(a: UInt[8], b: UInt[8]) -> UInt[8]:
+    while b != 0:
+        a, b = b, a % b
+    return a
+
+def main():
+    while (line := input("Two numbers from 0 to 255 (q quits): ")) != "q":
+        a, b = map(int, line.split())
+        print(f"  {a} + {b} = {add(a, b)}    gcd({a}, {b}) = {gcd(a, b)}")
+
 if __name__ == "__main__":
-    print(add(200, 100))                    # computed by the hardware
-    print(add.call_many([(1, 2), (3, 4)]))  # batched and pipelined on the link
-    print(add.python(200, 100))             # the original Python function
+    main()
 ```
 
-```text
-300
-[3, 7]
-300
+```console
+$ python -m siliconize run --board <your-board> examples/calculator.py
+Two numbers from 0 to 255 (q quits): 12 18
+siliconize: compiling add, gcd for <your-board>
+siliconize: verifying add, gcd: Python = IR = RTL simulation = board simulation = vendor netlist simulation
+siliconize: building with <the board's toolchain> (cached by content; the first build takes minutes)
+siliconize: loading into the RAM of the FPGA on <port>
+siliconize: on the FPGA: add, gcd
+  12 + 18 = 30    gcd(12, 18) = 6
+Two numbers from 0 to 255 (q quits): 200 100
+  200 + 100 = 300    gcd(200, 100) = 100
 ```
+
+At the first call of a hardware function, every hardware function of the program goes into one design, which is
+checked against your Python, built, and loaded into the FPGA's RAM (never its flash). From then on each call goes over
+USB to the board and the result comes back. The build is cached, so an unchanged program starts in a second next time.
+`--port sim` runs the same flow on a simulated board. Without a board the functions run as plain Python, with a
+one-line notice; if the hardware ever disagreed with Python, the program would stop with the mismatch.
+
+In VS Code, [Siliconize Studio](#see-the-hardware-in-vs-code) does all of this from the editor: **Enable for FPGA**
+adds the types and the decorator to a plain function, and **Run on FPGA** runs the program:
+
+![VS Code: the calculator program with its two hardware functions, and the terminal of Run on FPGA showing the build, the load and the answers computed by the board](https://raw.githubusercontent.com/hussainak/siliconize/main/docs/images/run_program_terminal.png)
+
+`@siliconize.hardware(board=..., port=...)` also works in a program started with plain `python`; `add.python(...)`
+is always the original function, and `add.call_many([...])` batches calls on the link.
 
 ### Hello world on the pins: blinky
 

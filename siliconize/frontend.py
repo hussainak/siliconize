@@ -140,6 +140,40 @@ MAX_WIDTH = 1024  # widest value a variable shift or ** may produce (Compiler.ma
 MAX_INLINE_DEPTH = 64
 
 
+def exec_definitions(module, path: Path) -> None:
+    """Execute only what DEFINES things in the program at `path`: imports, functions, classes and plain assignments
+    (an assignment that fails, e.g. ``n = int(input())`` with no input, is skipped).  Used while `siliconize run` is
+    running the program itself, so that compiling its functions never runs the program a second time (it must not read
+    its input or print again); the statements that do something (calls, loops, ``if __name__ == "__main__"``) are left
+    to the real run."""
+    import __future__
+    import contextlib
+    import io
+
+    tree = ast.parse(path.read_text(), filename=str(path))
+    flags = 0
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            flags |= sum(getattr(__future__, a.name).compiler_flag for a in stmt.names if hasattr(__future__, a.name))
+    keep = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    quiet = (ast.Assign, ast.AnnAssign)
+    for stmt in tree.body:
+        if not isinstance(stmt, keep + quiet):
+            continue
+        code = compile(ast.Module([stmt], []), str(path), "exec", flags=flags, dont_inherit=True)
+        if isinstance(stmt, keep):
+            exec(code, module.__dict__)
+            continue
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            stdin, sys.stdin = sys.stdin, io.StringIO("")
+            try:
+                exec(code, module.__dict__)
+            except Exception:
+                pass
+            finally:
+                sys.stdin = stdin
+
+
 def load_module(path: str | Path):
     """Import the user's program as an ordinary Python module."""
     path = Path(path).resolve()
@@ -150,11 +184,14 @@ def load_module(path: str | Path):
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     sys.path.insert(0, str(path.parent))      # like running the script: it may import its neighbours
-    from .hardware import compiling
+    from .hardware import compiling, running_program
 
     try:
         with compiling():                     # @siliconize.hardware leaves the function alone: it is the golden model
-            spec.loader.exec_module(module)
+            if running_program():
+                exec_definitions(module, path)
+            else:
+                spec.loader.exec_module(module)
     finally:
         sys.path.remove(str(path.parent))
     return module
@@ -1550,11 +1587,13 @@ class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
 
 def compile_file(path: str | Path, top: str | None = None, options: dict | None = None,
                  example_args=None, margin: int = 0, observe: bool = False,
-                 examples_files=(), option_defaults: dict | None = None) -> tuple[ir.Graph, Compiler]:
+                 examples_files=(), option_defaults: dict | None = None,
+                 run_program: bool = True) -> tuple[ir.Graph, Compiler]:
     """Compile `top` from the file at `path`. ``example_args``/``margin``: UNPROVEN prototyping mode,
     port widths of ``int`` parameters inferred from example calls (see siliconize.api).  ``observe``: with
     no ``example_args``, run the program (and `examples_files`) as ``__main__`` and infer the widths of
-    unannotated parameters from the calls seen, else a warned default (``api.infer_from_program``)."""
+    unannotated parameters from the calls seen, else a warned default (``api.infer_from_program``);
+    ``run_program=False`` does not run anything: the warned default."""
     compiler = Compiler(path)
     compiler.option_defaults = dict(option_defaults or {})   # e.g. the board's clock and device (lowest priority)
     if top is None:
@@ -1570,7 +1609,7 @@ def compile_file(path: str | Path, top: str | None = None, options: dict | None 
         if example_args is not None:
             notes = apply_examples(compiler, top, example_args, margin)
         elif observe:
-            notes = infer_from_program(compiler, top, margin, examples_files)
+            notes = infer_from_program(compiler, top, margin, examples_files, observe=run_program)
         else:
             return compiler.compile(top, options), compiler
     except ValueError as exc:

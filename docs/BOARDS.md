@@ -79,7 +79,7 @@ ATmega32U4 at 500 kbaud) and shows the low 8 bits of the result on the LEDs.
    python -m siliconize.host build/add_board.json --port /dev/ttyACM0 --identify  # which design is loaded?
    ```
 
-**The board identifies its design.** Link protocol 4 (below): every
+**The board identifies its design.** Link protocol 5 (below): every
 call frame is a tag byte `1ttttttt` plus the arguments packed little-endian (first parameter in
 the lowest bits) plus a CRC-16, and the board answers with the same tag plus the results plus a
 CRC-16. Before any call the
@@ -109,7 +109,7 @@ results as they arrive. The UART is then the limit: `add` (5 bytes each way: tag
 bits per byte at 500 kbaud, full duplex) can do up to **10 000 calls/s**; real figures also depend on the USB round trip (at most `fifo_depth` calls per
 round trip) and, on the Mojo, the AVR's forwarding speed.
 
-## The link protocol (version 4)
+## The link protocol (version 5)
 
 Defined once in [siliconize/boards/protocol.py](../siliconize/boards/protocol.py) and shared by the
 wrapper, its testbench, the simulated board and the host.
@@ -119,7 +119,7 @@ wrapper, its testbench, the simulated board and the host.
 | host → FPGA | `1ttttttt` + IN_BYTES + CRC16 | call with 7-bit tag `t`; arguments little-endian, first parameter in the lowest bits |
 | FPGA → host | `1ttttttt` + OUT_BYTES + CRC16 | its result (always in call order) |
 | host → FPGA | `0x49` (`I`) | IDENTIFY |
-| FPGA → host | `I` `siliconize` ver status crc_errors hash[8] in[2] out[2] log2(depth) n name[n] CRC16 | identity record |
+| FPGA → host | `I` `siliconize` ver status crc_errors hash[8] in[2] out[2] log2(depth) n name[n] nf {len name hash[8]}×nf CRC16 | identity record (`nf`: the functions of a bundle, 0 for a single function) |
 | host → FPGA | `0x50` (`P`) | PING |
 | FPGA → host | `P` | answer to PING |
 | host → FPGA | other `0x00`–`0x7f` | reserved: ignored, sets status bit 1 |
@@ -135,6 +135,22 @@ wrapper, its testbench, the simulated board and the host.
   (no CRC, CRC-8) is refused with a message to rebuild. Overrides:
   `--no-verify`, `verify=False`, `--siliconize-no-verify`. `python -m siliconize.host ... --identify`
   only asks.
+* **Bundles** (protocol 5, wrapper 5.1; siliconize/bundle.py). A program with several `@siliconize.hardware`
+  functions goes into ONE board design: one core per function and a small `bundle` module that routes each call to
+  the core its function select names, keeps the order of the calls and returns the results in call order. The call
+  frame is the ordinary frame with two fields: `fn` (the function number, `ceil(log2(n))` bits, in the lowest bits) and
+  `pay` (that function's arguments packed exactly like its own single-function frame, zero padded to the widest);
+  the result frame has one field `res`, zero padded to the widest result and unpacked by the host with the called
+  function's own result fields. The wrapper, the CRC, tags, credit and barriers are unchanged, so a single-function
+  design has the same call and result frames as in protocol 4 (only the identity record gained the count `nf`, 0). One design hash covers the
+  bundle (all cores, the frame layout and the list of functions); the identity record lists each function's name and
+  the design hash it has when compiled alone for the board, so a host can tell that the board holds a bundle containing
+  a given function (`protocol.holds`). `Board.check_identity` names the bundle when the board holds one instead of the
+  expected design. At most 16 functions with distinct ASCII names; dataflow functions only: stream designs (their
+  frames carry end markers and their results do not pair with calls) and designs on pins are refused by name with the
+  reason. `siliconize FILE --bundle --board B` builds the bundle of the file's hardware functions with the same checks
+  as one function (lint, RTL and board simulation with the calls of all functions interleaved, the netlist
+  simulation); `python -m siliconize run` builds and loads it by itself.
 * **Barrier.** The wrapper answers IDENTIFY and PING only after every earlier call has been
   answered, so the host also uses IDENTIFY to resynchronise after an error: everything before
   the record is a stale result and is dropped.
@@ -148,7 +164,7 @@ wrapper, its testbench, the simulated board and the host.
   full `fifo_depth` window is used. Protocol-1 bitstreams keep the earlier workaround (an extra
   flush call, window `fifo_depth - 1`). `tests/test_device.py::test_host_survives_usb_without_zero_length_packets`
   reproduces the withholding on the simulated board.
-* **CRC-16 on every frame** (protocol 4, wrapper 5.0; protocol 3 had a CRC-8, which let about 1
+* **CRC-16 on every frame** (protocol 4, wrapper 5.0, unchanged in protocol 5; protocol 3 had a CRC-8, which let about 1
   damaged frame in 200 through in a fault-injection fuzz under heavy byte loss). Each call and
   result frame ends in two CRC bytes, high byte first: CRC-16/CCITT-FALSE, polynomial 0x1021,
   initial value 0xFFFF, MSB first, no reflection, no final XOR (check value `0x29B1` for

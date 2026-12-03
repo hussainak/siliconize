@@ -3,7 +3,52 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-03
+
+### Added
+
+* **Bundled designs (M15.1).** A program with several `@siliconize.hardware` functions (also in several modules) becomes
+  ONE board design: one core per function and a `bundle` module that routes each call by a function select in the call
+  frame and returns the results in call order (`siliconize/bundle.py`). One design hash covers the bundle; the identity
+  record lists the functions with the design hash each has compiled alone, so a host can tell that a board holds a bundle
+  containing a given function. Link protocol 5 (wrapper 5.1): the call and result frames of a single-function design are
+  unchanged, only the identity record gained a function count (0). `siliconize FILE --bundle --board B` builds and checks
+  a bundle (lint, RTL and board simulation with all functions' calls interleaved, netlist simulation, fit of the whole
+  design, `--build`); `hw_regress` has a two-function bundle (`bundle_add_gcd`) built with `--board` alone. Stream designs
+  and designs on pins are refused in a bundle, by name, with the reason.
+* **`python -m siliconize run [--board B] [--port P] FILE [ARGS]` (M15.2).** Runs a whole program as `__main__` (stdin and
+  stdout untouched, `input()` works, the program's exit status) with its `@siliconize.hardware` functions on the FPGA: at the
+  first call of any, every hardware function registered so far is compiled, verified (fit, lint, Python = IR = RTL simulation
+  = board simulation, the vendor netlist when ISE exists), built and loaded into the FPGA's RAM as one design, cached by
+  content in `.siliconize/build/<key>` next to the program; a board that already holds the design is not loaded again; a
+  function registered later triggers a rebuild with a notice. Progress goes to stderr as `siliconize:` lines. Anything
+  that makes the board impossible is a printed reason and the functions run as plain Python; a verification mismatch stops
+  the program. `@siliconize.hardware` can be used bare (`@siliconize.hardware`, `@siliconize.hardware()`); the board
+  comes from `board=`, `run --board` or `SILICONIZE_BOARD`, the port from `port=`, `run --port` (`sim`: the simulated
+  board), `SILICONIZE_PORT` or the search by USB ids; with no board the function runs as plain Python.
+* **`infer_signature` (M15.3):** the edits add the bare `@siliconize.hardware` decorator (and `import siliconize` when the
+  module lacks it); refusals name the real reason, found before compiling (a parameter or result that is text, bytes, a
+  dictionary, a set or a class; `input()`, `print()`, `open()` and other I/O; no parameters at all), and every refusal
+  carries `rules`, what a function needs to run on the FPGA. Protocol 1 and the method are unchanged
+  (docs/SERVICE_PROTOCOL.md).
+
+* `siliconize run --bitstream BIN` loads a bitstream built elsewhere instead of building one (no vendor tools needed on
+  that computer); the board must then report the program's design.
+* The service's `boards` gives each board's `runNeeds` / `loadNeeds`: the doctor features a program needs to run on it
+  (`siliconize.doctor.board_needs`).
+
+### Fixed
+
+* `infer_signature` no longer refuses a function whose parameters still need a range because of the placeholder type
+  it compiles with: `gcd`'s `a % b` under `while b != 0` was refused as a possible division by zero before the ranges
+  were asked. The questions come first; the answers are compiled again and a real problem is reported then.
+* `siliconize run` says "on the simulated board" for `--port sim`, says when the board already holds the design, and
+  runs the vendor netlist simulation only for boards built with ISE.
+
+### Changed
+
+* Link protocol 5 (wrapper 5.1): every design's identity record carries a function count (0 for a single function), so
+  bitstreams built by earlier versions must be rebuilt (the host refuses them with that message, as before).
 
 ## [0.8.0] - 2026-12-02
 

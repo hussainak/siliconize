@@ -191,12 +191,12 @@ def test_old_protocol_layouts_and_bitstreams_are_refused():
             self.chunks.append(["i", bytearray(old)])
             return len(data)
 
-    with pytest.raises(DesignMismatch, match="speaks link protocol 2, this siliconize 4"):
+    with pytest.raises(DesignMismatch, match=f"speaks link protocol 2, this siliconize {protocol.PROTOCOL}"):
         Board(None, fake.lay, transport=OldBoard(graph, compiler.module.add, 8))
     old3 = bytearray(protocol.id_record(fake.lay))
     old3[protocol.STATUS_INDEX - 1] = 3                                    # a protocol-3 board's version byte
     OldBoard.write = lambda self, data: (self.chunks.append(["i", bytearray(old3)]), len(data))[1]
-    with pytest.raises(DesignMismatch, match="speaks link protocol 3, this siliconize 4"):
+    with pytest.raises(DesignMismatch, match=f"speaks link protocol 3, this siliconize {protocol.PROTOCOL}"):
         Board(None, fake.lay, transport=OldBoard(graph, compiler.module.add, 8))
 
 

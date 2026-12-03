@@ -260,6 +260,66 @@ class FpgaDevice(Device):
         self.board.close()
 
 
+class BundleLink:
+    """The board holding a bundle (siliconize.bundle): one host link shared by the devices of its functions,
+    closed when the last of them is."""
+
+    def __init__(self, bundle, board):
+        self.bundle = bundle
+        self.board = board                  # siliconize.host.Board
+        self.open_members: set[int] = set()
+
+    def close(self):
+        self.open_members.clear()
+        self.board.close()
+
+
+class BundleMemberDevice(Device):
+    """One function of a bundle on the board: a call is the function select and the arguments packed as that
+    function's own frame, the result is unpacked with its own result fields."""
+
+    target = "fpga"
+
+    def __init__(self, link: BundleLink, index: int):
+        m = link.bundle.members[index]
+        super().__init__(m.graph, m.fn, m.source)
+        self.link, self.index, self.member = link, index, m
+        link.open_members.add(index)
+
+    def _run(self, arg_list):
+        calls = [(self.index, pack_word(a, self.member.in_fields)) for a in arg_list]
+        return [unpack_word(r[0], self.member.out_fields) for r in self.link.board.call_many(calls)]
+
+    def close(self):
+        self.link.open_members.discard(self.index)
+        if not self.link.open_members:
+            self.link.board.close()
+
+
+def open_design(design, port: str, *, bitstream: str | Path | None = None, flash: bool = False,
+                window: int | None = None, timeout: float = 1.0, verify: bool = True) -> dict[str, Device]:
+    """The functions of a compiled board design (siliconize.bundle: a single function or a bundle) on the board at
+    `port` (``"sim"``: the simulated board), by name.  As :func:`open` with ``target="fpga"``, the board must
+    identify itself as this design; a bundle's functions share one link."""
+    from . import boards
+    from .host import open_board
+
+    spec = boards.get(design.board)
+    if bitstream and port != "sim":
+        import time
+
+        boards.load_bitstream(spec, bitstream, port, flash=flash)
+        time.sleep(0.3)
+    if len(design.members) == 1:
+        m = design.members[0]
+        return {m.name: FpgaDevice(m.graph, m.fn, m.source, port, board=design.board, window=window, timeout=timeout,
+                                   verify=verify, verilog=m.built.verilog)}
+    board = open_board(port, design.layout(), graph=design.graph, verilog=design.verilog, timeout=timeout,
+                       window=window, verify=verify, board=spec)
+    link = BundleLink(design, board)
+    return {m.name: BundleMemberDevice(link, i) for i, m in enumerate(design.members)}
+
+
 def open(source: str | Path, top: str | None = None, target: str = "python", *, port: str | None = None,
          board: str | None = None, bitstream: str | Path | None = None, **options) -> Device:
     """Compile `source` (function `top`, default: the only one) and open it on `target`.

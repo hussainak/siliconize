@@ -22,6 +22,46 @@ $ python -m siliconize design.py --board <your-board> # generate the board desig
 
 Real runs with their output are in the [README](../README.md) and [GETTING_STARTED.md](GETTING_STARTED.md).
 
+### Run a whole program with its hardware functions on the board
+
+```console
+$ python -m siliconize run --board mojo_v3 program.py [ARGS]     # or SILICONIZE_BOARD=mojo_v3; --port sim: simulated board
+```
+
+`program.py` runs as `__main__` (`sys.argv = [program.py, *ARGS]`, its folder on `sys.path`, standard input and output
+untouched, so `input()` works) and its exit status is the program's. Its functions marked `@siliconize.hardware` (bare,
+`@siliconize.hardware()`, or with `board=` / `port=`) are collected as the program imports them. At the first call of any
+of them, every hardware function registered so far is compiled for the board, verified, built and loaded into the
+FPGA's RAM (never the flash) as one board design (several: [BOARDS.md](BOARDS.md) "Bundles"; one: the ordinary design),
+and every call goes to the board from then on:
+
+```text
+siliconize: compiling add, gcd for mojo_v3
+siliconize: verifying add, gcd: Python = IR = RTL simulation = board simulation
+siliconize: building with ise (cached by content; the first build takes minutes)
+siliconize: loading into the RAM of the FPGA on /dev/ttyACM0
+siliconize: on the FPGA: add, gcd
+```
+
+* **Checks** are those of "Prepare for FPGA": the fit against the device, lint, Python = IR, Python = RTL simulation
+  (every function, calls interleaved), the board-level simulation, and the vendor netlist simulation when the
+  toolchain (Xilinx ISE) exists. A **mismatch stops the program** with the error (exit status 1): hardware that disagrees
+  with Python never answers silently. Anything else that makes the board impossible (a tool is missing, the design does
+  not fit, no board is found, a function the compiler refuses, a stream or pin design, a function without parameters)
+  prints its reason once on standard error and that function runs as plain Python.
+* **Caching.** Everything is kept by content in `.siliconize/build/<key>` next to the program (the key covers the
+  generated design, the board and the siliconize version; the vendor builds are cached by the hash of their inputs in
+  `.siliconize/flows`). An unchanged program is not verified or built again, and when the board already identifies as
+  that design (its hash) it is not loaded again.
+* **Board and port**: `board=` / `port=` of the decorator, else `--board` / `--port`, else `SILICONIZE_BOARD` /
+  `SILICONIZE_PORT`; the port is otherwise found by the board's USB ids. With no board at all the functions run as plain
+  Python (`no board chosen: ...`).
+* A function registered after the design was built (a lazy import) triggers a rebuild that includes it, with a notice.
+  While the program runs, siliconize compiles its functions from the program's definitions only (imports, functions,
+  classes and plain assignments), so compiling never runs the program's own top-level code a second time.
+* Unannotated parameters take the default width with the usual warning here: `run` never runs the program to observe its
+  calls (annotate the parameters, or use Enable for FPGA).
+
 With `--board`, the command generates the design and the board wrapper (UART
 bridge, constraints, build scripts), then checks it with the open-source tools: the lint, the RTL
 simulation against the Python vectors, the board-level UART simulation and the simulation of the
@@ -949,7 +989,7 @@ calibrated, its error, and before/after results for the benchmark designs are in
 | [siliconize/testbench.py](../siliconize/testbench.py) | golden vectors from Python + self-checking testbench (random input gaps and output stalls) |
 | [siliconize/boards/spec.py](../siliconize/boards/spec.py) | boards as data: part, clock, ports/pins and their roles |
 | [siliconize/boards/bridge.py](../siliconize/boards/bridge.py) | generic UART-bridge wrapper, board testbench, host frame layout |
-| [siliconize/boards/protocol.py](../siliconize/boards/protocol.py) | link protocol 4: tagged CRC-16 frames, IDENTIFY, design hash |
+| [siliconize/boards/protocol.py](../siliconize/boards/protocol.py) | link protocol 5: tagged CRC-16 frames, IDENTIFY, design hash, the functions of a bundle |
 | [siliconize/boards/catalog.py](../siliconize/boards/catalog.py), [mojo_v3.py](../siliconize/boards/mojo_v3.py) | the registered boards |
 | [siliconize/vendors/flows.py](../siliconize/vendors/flows.py) | constraints + build scripts for ISE, icestorm, trellis, apicula, Vivado, Quartus, Radiant, Diamond, Gowin, Libero |
 | [siliconize/host.py](../siliconize/host.py) | talks to the board over USB (pipelined, credit flow control) and checks it against Python |

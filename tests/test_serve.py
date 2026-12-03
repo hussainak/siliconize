@@ -678,9 +678,12 @@ def test_infer_signature_of_an_interactive_program_does_not_hang_and_the_service
     assert first["ok"] and not first["complete"] and [p["needsInput"] for p in first["params"]] == [True, True]
     done = svc.call("infer_signature", file=path, function="add", given={"a": {"range": [0, 255]}, "b": {"range": [0, 255]}})
     assert done["signature"] == "def add(a: UInt[8], b: UInt[8]) -> UInt[9]:" and done["imports"] == ["UInt"]
-    assert [e["newText"] for e in done["edits"]] == [": UInt[8]", ": UInt[8]", " -> UInt[9]", "from siliconize import UInt\n\n\n"]
+    assert [e["newText"] for e in done["edits"]] == [": UInt[8]", ": UInt[8]", " -> UInt[9]",
+                                                        "import siliconize\nfrom siliconize import UInt\n\n\n@siliconize.hardware\n"]
+    assert done["decorator"] is True and "rules" not in done
     refused = svc.call("infer_signature", file=path, function="ask")
-    assert not refused["ok"] and "str values" in refused["reason"] and refused["line"] == 6
+    assert not refused["ok"] and "input() reads the keyboard" in refused["reason"] and refused["line"] == 6
+    assert refused["rules"] and any("input()" in rule for rule in refused["rules"])       # (every refusal carries the rules)
     assert svc.call("boards")                                           # (the protocol stream is intact)
 
 

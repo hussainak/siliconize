@@ -145,18 +145,38 @@ Result when the function can become hardware:
  "complete": true,                                  // false: some needsInput is true; send `given` for each
  "signature": "def add(a: UInt[8], b: UInt[8]) -> UInt[9]:",     // null while incomplete
  "imports": ["UInt"],                               // names the edits add to `from siliconize import ...`
+ "decorator": true,                                 // the edits add `@siliconize.hardware`; false: it is already there
  "edits": [{"range": {"start": {"line": 0, "character": 9}, "end": {...}}, "newText": ": UInt[8]"}],   // [] while incomplete
  "observed": {"calls": 0, "ended": "finished" | "timeout"} | null,
  "tool": {...}}
 ```
 
-`edits` are LSP text edits (0-based lines, UTF-16 characters) against `text`: the annotations, and the import (an
-existing `from siliconize import ...` gets the names appended, else a line is added after the imports). The function is
-compiled with exactly these edits before they are returned. The return type needs input (`needsInput`) when the
+`edits` are LSP text edits (0-based lines, UTF-16 characters) against `text`: the annotations, the import (an
+existing `from siliconize import ...` gets the names appended, else a line is added after the imports) and the
+**decorator**: a bare `@siliconize.hardware` line above the function (above any other decorator; no board in the
+source, the board comes from `siliconize run --board` or `SILICONIZE_BOARD`), with `import siliconize` added after the
+other imports when the module does not bind the name `siliconize`. A function that already has a hardware decorator
+(`@siliconize.hardware`, `@hardware(board=...)`, ...) gets neither (`"decorator": false`). Insertions at one offset are
+one edit, so no client has to order edits that start at the same position. The function is compiled with
+exactly the annotation edits before they are returned (the decorator and `import siliconize` do not change what compiles). The return type needs input (`needsInput`) when the
 compiler cannot infer it (a function with a `while` loop): the client asks and sends `given.return`.
 
-Result when it cannot: `{"ok": false, "function", "line", "reason"}` with the compiler's message (for a parameter that
-received strings, a try statement, `input()`, ...). A missing function is `invalidParams`.
+Result when it cannot: `{"ok": false, "function", "line", "reason", "rules": [string]}`. The `reason` is the real
+one. These are checked in the source before anything is compiled: a parameter or result annotated with a type that is
+not a number (`str`, `bytes`, `dict`, `set`, a class of the file, `Any`, `Optional`, ...), a call in the body that does
+I/O or reaches outside (`input()`, `print()`, `open()`, `exec`/`eval`, the `sys`, `os`, `time`, `random`, `socket`, ...
+modules), `global`/`nonlocal`, `async`, and **a function with no parameters** (`a hardware function needs inputs: ...`:
+every call is a frame of arguments sent to the board and a frame of results coming back, and the board wrapper has
+no frame for zero arguments). When none of them applies, the reason is the compiler's own message with its line (a
+try statement, a parameter that received strings in the program's own calls, an unsupported construct, ...).
+
+`rules` is on EVERY refusal: a short list of plain-English sentences saying what a function needs to run on the FPGA
+(it takes at least one parameter; parameters and the result are numbers, bools, floats or fixed-size lists of
+them; no text, dictionaries, objects, `input()`, `print()`, files, network, time or random; sizes known when the program
+is compiled; loops bounded or driven by numbers; calls to functions of this kind, no recursion; divisors and indexes
+safe for every input). A client shows them next to the reason (the Studio's modal). The list is the same for every
+refusal and is derived from what the compiler accepts (docs/REFERENCE.md "Supported Python",
+docs/WHAT_BECOMES_HARDWARE.md). A missing function is `invalidParams`.
 
 ## Analyses
 
@@ -373,7 +393,9 @@ files and the first differing cycle (the testbenches do not dump waveforms yet).
 ### `boards`
 
 No params. Result: a list of `{"name", "title", "vendor", "family", "part", "device" (fit device or null),
-"clockHz", "baud", "flow": [toolchains], "testedFlows", "loader", "hardwareTested"}`.
+"clockHz", "baud", "flow": [toolchains], "testedFlows", "loader", "hardwareTested", "runNeeds", "loadNeeds"}`.
+`runNeeds` / `loadNeeds`: the `doctor` feature ids a program needs to run on the board with a build here / with a
+bitstream built elsewhere (`siliconize.doctor.board_needs`: the host link, the board's loader, the board's build flow).
 
 ### `run_board`
 

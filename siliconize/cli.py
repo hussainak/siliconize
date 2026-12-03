@@ -19,7 +19,9 @@ from .vendors.yosys_netlist import FAMILIES as NETLIST_FAMILIES
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="siliconize", description="Compile a Python function into Verilog for FPGAs.",
-                                epilog="other commands: `siliconize doctor [--json]` (which tools are installed, what "
+                                epilog="other commands: `siliconize run [--board B] [--port P] FILE [ARGS]` (run a whole program, its "
+                                       "@siliconize.hardware functions on the board), "
+                                       "`siliconize doctor [--json]` (which tools are installed, what "
                                        "each feature needs) and `siliconize serve` (the editor service, JSON-RPC on "
                                        "stdio; docs/SERVICE_PROTOCOL.md)")
     p.add_argument("source", type=Path, nargs="?", help="Python file containing the function")
@@ -44,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "Yosys netlist simulation for the board's FPGA family (--quick skips the last; an "
                         "explicit action switch below runs just that action; the optional Xilinx ISE flow "
                         "is --netlist ise / --timing ise / --build)")
+    p.add_argument("--bundle", action="store_true",
+                   help="with --board: build ALL the @siliconize.hardware functions of the file as one board design "
+                        "(one core each, a function select in the call frame; siliconize/bundle.py)")
     p.add_argument("--list-boards", action="store_true", help="list the known boards and their build flows")
     p.add_argument("--toolchain", action="append", metavar="NAME",
                    help="with --board: generate only these build flows (repeatable; default: all of the board's)")
@@ -88,6 +93,10 @@ def main(argv: list[str] | None = None) -> int:
         from .serve import main as serve_main
 
         return serve_main(argv[1:])
+    if argv[:1] == ["run"]:
+        from .run import main as run_main
+
+        return run_main(argv[1:])
     if argv[:1] == ["doctor"]:
         from .doctor import main as doctor_main
 
@@ -100,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.source is None:
         parser.error("the source file is required (unless --list-boards)")
+    if args.bundle:
+        return _main_bundle(args, parser)
     from .pipeline import parse_clock
 
     clock_mhz = None
@@ -210,15 +221,20 @@ def _signature(graph) -> tuple[str, str]:
 def _write_board(args, out, graph, design, inputs, outputs, stream, **kw):
     """--board: write and list the top level, constraints, build scripts, board testbench and host layout.
     Returns (board, files), or None after reporting an unknown toolchain."""
-    from .vendors import flows
-
     try:
         board, files = steps.write_board(args.board, out, graph, design, inputs, outputs, stream,
                                          toolchains=args.toolchain, leds=args.leds, **kw)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return None
-    note = ", stream frames" if stream else ", LEDs" if args.leds else ""
+    _list_board_files(out, board, files, stream, args.leds)
+    return board, files
+
+
+def _list_board_files(out, board, files, stream, leds=False) -> None:
+    from .vendors import flows
+
+    note = ", stream frames" if stream else ", LEDs" if leds else ""
     print(f"  {str(out / files['wrapper']):<34} {board.title} top level `{board.top}` "
           f"(UART bridge, {board.baud} baud{note})")
     for tc, names in files["flows"].items():
@@ -227,7 +243,36 @@ def _write_board(args, out, graph, design, inputs, outputs, stream, **kw):
     print(f"  {str(out / files['tb']):<34} board-level UART testbench")
     golden = f", golden streams {files['streams']}" if stream else ""
     print(f"  {str(out / files['layout']):<34} host layout (design hash {files['design_hash']}{golden})")
-    return board, files
+
+
+def _main_bundle(args, parser) -> int:
+    """--bundle: every @siliconize.hardware function of the file as ONE board design (siliconize/bundle.py), then the
+    same tools as a single function."""
+    from . import bundle
+
+    if not args.board:
+        parser.error("--bundle needs --board")
+    try:
+        names = bundle.hardware_functions(args.source)
+        if len(names) < 2:
+            print(f"error: {args.source} has {len(names)} @siliconize.hardware function(s); a bundle needs at least two",
+                  file=sys.stderr)
+            return 1
+        design = bundle.design_of([bundle.compile_member(args.source, n, args.board) for n in names], args.board)
+        out = args.out
+        out.mkdir(parents=True, exist_ok=True)
+        gen, board, files = design.write(out, args.vectors, args.seed, toolchains=args.toolchain, leds=args.leds)
+    except (CompileError, bundle.BundleError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"siliconize: bundled {args.source}: " + "; ".join(
+        f"{m.name}({steps.signature(m.graph)[0]}) -> {steps.signature(m.graph)[1]}" for m in design.members))
+    print(f"  {str(out / gen.design):<34} design ({len(names)} cores and `bundle`, function select in the call frame)")
+    print(f"  {str(out / gen.tb):<34} self-checking testbench ({len(gen.inputs)} golden vectors of all functions, interleaved)")
+    _list_board_files(out, board, files, False, args.leds)
+    if not board.hardware_tested:
+        print(f"  note: siliconize has not been run on a real {board.title} yet (pins from {board.sources[0]})")
+    return _run_tools(args, out, gen.design, gen.tb, design.graph.module, design.graph, files, board, None)
 
 
 def _indented(text: str) -> str:

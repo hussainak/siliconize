@@ -308,8 +308,14 @@ class Board:
         want = {"design_hash": lay.get("design_hash"), "in_bytes": lay["in_bytes"], "out_bytes": lay["out_bytes"],
                 "fifo_depth": lay.get("fifo_depth", 1), "protocol": self.protocol}
         diffs = [f"{k} {ident[k]} (expected {v})" for k, v in want.items() if ident[k] != v]
+        got_fns = [(f["name"], f["design_hash"]) for f in ident.get("functions", [])]
+        want_fns = [(f["name"], f["design_hash"]) for f in lay.get("functions", [])]
+        if got_fns != want_fns:
+            diffs.append(f"functions {[n for n, _ in got_fns]} (expected {[n for n, _ in want_fns]})")
         if diffs:
             board = f"`{ident['top']}` (design hash {ident['design_hash']})"
+            if got_fns:
+                board = f"the bundle {board} of {', '.join(n for n, _ in got_fns)}"
             raise DesignMismatch(
                 f"the board holds {board}, not `{lay['top']}` (design hash {lay.get('design_hash')}): "
                 + ", ".join(diffs) + ". Load the right bitstream (rebuild it if the source changed), "
@@ -815,7 +821,14 @@ def _run(p, args) -> int:
 
         if not args.source:
             p.error("--port sim needs --source <program.py>")
-        graph, _, verilog = compile_board_design(args.source, lay["top"], lay["board"])
+        if lay.get("functions"):       # a bundle (siliconize.bundle): every function of the layout, from the source
+            from . import bundle
+
+            design = bundle.design_of([bundle.compile_member(args.source, f["name"], lay["board"])
+                                       for f in lay["functions"]], lay["board"])
+            graph, verilog = design.graph, design.verilog
+        else:
+            graph, _, verilog = compile_board_design(args.source, lay["top"], lay["board"])
     board = open_board(args.port, lay, graph=graph, verilog=verilog, window=args.window,
                        verify=not (args.no_verify or args.identify))
     with contextlib.closing(board):
@@ -832,6 +845,7 @@ def _exercise(p, args, lay, board) -> int:
         print(f"board holds `{ident['top']}` (design hash {ident['design_hash']}, protocol {ident['protocol']}, "
               f"{ident['in_bytes']}/{ident['out_bytes']} bytes, FIFO {ident['fifo_depth']}, status: "
               f"{protocol.status_text(ident['status'])}, {ident['crc_errors']} CRC error(s) so far)"
+              + (f", functions {', '.join(f['name'] for f in ident['functions'])}" if ident.get("functions") else "")
               + (": matches the layout" if same else ": does NOT match the layout"))
         if args.identify:
             return 0 if same else 2
