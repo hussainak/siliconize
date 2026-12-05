@@ -16,11 +16,13 @@ from .scheduling import DEVICES, is_multicycle
 
 def board_defaults(board_name: str) -> dict:
     """What a design built for a board gets unless the user says otherwise (no hand tuning): the board's clock as
-    the timing target, its family's delay model, and its device's DSP blocks as the multiplier budget."""
+    the timing target, its family's delay model and its device's DSP blocks as the multiplier budget.  (The link
+    rate, which decides automatic lanes, is added only by :func:`compile_for_board`, the one flow that checks that
+    the lanes fit the device.)"""
     b = boards.get(board_name)
     out = {"clock": b.clock_hz / 1e6, "family": delay_family(board_name)}
-    part = b.part.split("-")[0].lower()          # (a part number goes on after the device: xc7a35t + icsg324)
-    device = next((d for d in DEVICES if part.startswith(d)), None)
+    part = b.part.lower()          # (a part number goes on after the device: xc7a35t + icsg324, lfe5u-25f + -6bg381c)
+    device = max((d for d in DEVICES if part.startswith(d)), key=len, default=None)
     if device:
         out["fit"] = device
     return out
@@ -78,11 +80,100 @@ def design_verilog(graph, compiler, source_name: str, clock_mhz: float | None = 
     return unproven_header(graph) + (plan.verilog() if plan else emit_verilog(graph, label)), plan, clock_mhz
 
 
+def fit_pipelining(graph, compiler, source_name: str, board_name: str | None, recompile, clock_mhz=None):
+    """(graph, compiler) with software pipelining (siliconize.scheduling._modulo_schedule) only where the board design
+    fits the board's device. Overlapping iterations costs registers, so a design that fills the device unpipelined
+    can overflow it pipelined; when the LUT estimate of the pipelined board design (siliconize.fit, the check every
+    build makes) refuses it, or finds it crowded (above `fit.CROWDED` of the LUTs: ISE then packs 99% of the slices
+    and misses the clock, ocr8_cnn4 pipelined 31.5 ns against 20 ns, unpipelined 73% of the LUTs), `recompile()` (the
+    same compilation with pipelining off) is used instead. Without a
+    board or device, a pipelined loop, Yosys or a calibrated estimate, nothing changes."""
+    blocks = getattr(graph, "blocks", None) or []
+    if (not board_name or getattr(graph, "is_stream", False) or getattr(graph, "is_cycle", False)
+            or not any(getattr(b, "II", None) for b in blocks)):
+        return graph, compiler
+    f = _board_fit(graph, compiler, source_name, board_name, clock_mhz)
+    return (recompile() if f is not None and f.enforced and (not f.fits or f.crowded) else (graph, compiler))
+
+
 def compile_board_design(source: str | Path, top: str | None, board_name: str):
     """(graph, compiler, Verilog text) of `source` exactly as `siliconize SOURCE --top TOP --board B` builds it."""
     source = Path(source)
-    graph, compiler = compile_file(source, top, {}, observe=True, option_defaults=board_defaults(board_name))
+    graph, compiler = compile_for_board(source, top, board_name, observe=True)
     if getattr(graph, "is_cycle", False):
         return graph, compiler, None
     verilog, _, _ = design_verilog(graph, compiler, source.name, None, board_name)
     return graph, compiler, verilog
+
+
+def compile_for_board(source: str | Path, top: str | None, board_name: str, options: dict | None = None,
+                      clock_mhz: float | None = None, **kw):
+    """(graph, compiler) of `source` with the board's defaults and `options` (the explicit ones), as every flow that
+    must agree with the bitstream compiles it.  When the compiler chose a number of lanes itself
+    (:func:`siliconize.scheduling.auto_lanes`), the copies must fit the device: Yosys estimates the LUTs of the whole
+    board design (siliconize.fit), and the count goes down until it fits.  Without Yosys nothing proves that copies
+    fit, so the design gets one lane.  Then a software-pipelined loop must fit too (:func:`fit_pipelining`)."""
+    options = dict(options or {})
+    source = Path(source)
+    defaults = {**board_defaults(board_name), "link": boards.get(board_name).baud / 10}   # bytes/s, 10 bits a byte
+    graph, compiler = compile_file(source, top, options, option_defaults=defaults, **kw)
+    n = graph.lanes if getattr(graph, "lanes_auto", False) else 1
+    while n > 1:
+        luts = _board_fit(graph, compiler, source.name, board_name, clock_mhz)
+        if luts is not None and luts.fits:
+            break
+        n = max(1, min(n - 1, int(n * luts.limit / luts.luts))) if luts is not None else 1
+        options = {**options, "lanes": n}
+        graph, compiler = compile_file(source, top, options, option_defaults=defaults, **kw)
+        if n > 1:
+            graph.notes.append(f"lanes: {n} chosen automatically (more would not fit {defaults['fit']})")
+    graph, compiler = fit_pipelining(graph, compiler, source.name, board_name, lambda: compile_file(
+        source, top, {**options, "modulo": False}, option_defaults=defaults, **kw), clock_mhz)
+    return fit_crowding(graph, compiler, source.name, board_name, lambda factor: compile_file(
+        source, top, {**options, "lanes": graph.lanes, "modulo": any(getattr(b, "II", None) for b in getattr(graph, "blocks", None) or [])},
+        option_defaults={**defaults, "crowding": factor}, **kw), clock_mhz)
+
+
+def fit_crowding(graph, compiler, source_name: str, board_name: str | None, recompile, clock_mhz=None):
+    """(graph, compiler) with the phases of a multi-cycle design budgeted for the nets of a crowded device. The delay
+    model is calibrated on small probes; a design that fills the device places its logic far apart and its nets are
+    slower. `timing.fit_crowd` fits that from the measured designs (docs/TIMING.md 2c): where the family has a
+    `crowd_slope`, Yosys' LUT4 count of the whole board design (siliconize.fit), as a share of the device above
+    `timing.CROWD_FREE`, shrinks the phase budget by `1 + slope * (share - CROWD_FREE)`; `recompile(factor)` schedules
+    again (with the lane count and pipelining already chosen). Without a board, device, Yosys or slope, or for a design
+    with no phases, nothing changes (Spartan-6 and iCE40 output is unchanged)."""
+    if (not board_name or getattr(graph, "is_stream", False) or getattr(graph, "is_cycle", False)
+            or not is_multicycle(graph) or not timing.family(delay_family(board_name)).crowd_slope):
+        return graph, compiler
+    f = _board_fit(graph, compiler, source_name, board_name, clock_mhz)
+    if f is None:
+        why = "no device budget for this board" if board_defaults(board_name).get("fit") is None else "Yosys is missing or failed"
+        graph.warnings.append(f"fit check failed ({why}): crowding not applied, timing estimate may be optimistic")
+        return graph, compiler
+    use = f.yosys_luts / f.limit
+    factor = 1.0 + timing.family(delay_family(board_name)).crowd_slope * max(0.0, use - timing.CROWD_FREE)
+    if factor <= 1.0:
+        return graph, compiler
+    graph, compiler = recompile(round(factor, 2))
+    graph.notes.append(f"crowded device (Yosys counts {use:.0%} of the LUTs): phases budgeted for nets {factor:.2f} times slower")
+    return graph, compiler
+
+
+def _board_fit(graph, compiler, source_name: str, board_name: str, clock_mhz=None):
+    """The :class:`siliconize.fit.Fit` of the whole board design of `graph` (None: no device known, Yosys missing or
+    failed)."""
+    import tempfile
+
+    from . import fit
+    from .boards import bridge
+
+    device = board_defaults(board_name).get("fit")
+    if device is None:
+        return None
+    board = boards.get(board_name)
+    verilog, _, _ = design_verilog(graph, compiler, source_name, clock_mhz, board_name)
+    with tempfile.TemporaryDirectory(prefix="siliconize_fit_") as tmp:
+        out = Path(tmp)
+        (out / "design.v").write_text(verilog)
+        (out / "wrapper.v").write_text(bridge.emit_wrapper(graph, board, False, None, verilog))
+        return fit.check(out, "design.v", "wrapper.v", board.top, device, board)

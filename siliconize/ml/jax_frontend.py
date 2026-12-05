@@ -16,13 +16,18 @@ the activation map to layers:
   ``elu`` / ``leaky_relu`` / ``relu6`` / ``hard_swish``, ``jnp.exp``, ``jnp.clip``, ``x * 2``, ...  built from the
   primitives in ``_ELEMENTWISE`` and scalar constants) -> one :class:`Activation`, a 256-entry int8 lookup table of
   the whole function
-* ``dot_general`` of two activations (``q @ k.T``, batched)  -> MatMul (a transposed right operand adds a Transpose)
+* ``dot_general`` of two activations (``q @ k.T``, batched, the batch axes anywhere: Flax's ``bqhd,bkhd->bhqk``)  -> MatMul
+  (Transpose layers put the batch axes first); ``dot_general`` with a parameter that has several output or contracted axes
+  (``DenseGeneral``: ``btd,dhk->bthk``) -> Reshape, Dense, Reshape
+* ``jnp.where(constant mask, scores, -large)`` (``select_n``) -> an additive mask, folded into the Softmax; a positive scalar
+  scale of the scores (a MatMul output) or of the queries (a Dense output) is folded into the MatMul / the Dense
+  (``jax.nn.dot_product_attention`` is not read: its 5-D grouped ``dot_general`` is refused)
 * ``transpose``, ``reshape``, ``concatenate``, ``slice``, ``split``  -> Transpose, Reshape / Flatten, Concat, Slice
 * ``table[ids]`` / ``jnp.take`` of integer token ids (the example input is then an integer array) -> Gather
 * ``max(x, 0)``                                   -> ReLU (``jax.nn.relu``, ``jnp.maximum(x, 0)``)
 * ``argmax(x)`` on the feature axis               -> Argmax
 * ``lax.conv_general_dilated(x, W)`` (+ ``b``)    -> Conv2D / Conv1D (any layout, e.g. NCHW/OIHW or flax's
-  NHWC/HWIO; symmetric padding, no dilation or groups)
+  NHWC/HWIO; symmetric padding, ``feature_group_count``, ``rhs_dilation``)
 * ``reduce_window_max`` / ``reduce_window_sum`` followed by ``/ window size`` -> MaxPool / AvgPool (no padding)
 * ``x.reshape(N, C, H, W)`` of the input row      -> its image shape; ``y.reshape(N, -1)`` of a feature map -> Flatten
 * type conversions / copies / no-op reshapes      -> nothing
@@ -44,7 +49,7 @@ from __future__ import annotations
 import numpy as np
 
 from .graph import (Activation, Add, Argmax, AvgPool, Concat, Conv1D, Conv2D, Dense, Flatten, Gather, Identity, MatMul, MaxPool,
-                    ModelGraph, Mul, ReLU, Reshape, Slice, Softmax, Transpose, UnsupportedLayer)
+                    ModelGraph, Mul, ReLU, Reshape, Slice, Softmax, Transpose, UnsupportedLayer, fold_bias_after_reshape, mask_from_additive)
 
 _CALLS = ("pjit", "jit", "closed_call", "core_call", "custom_jvp_call", "custom_vjp_call", "custom_vjp_call_jaxpr",
           "remat", "checkpoint", "remat2", "custom_lin")
@@ -259,6 +264,11 @@ class _Interpreter:
             return self.split(eqn, acts[0])
         if len(eqn.outvars) != 1:
             raise UnsupportedLayer(f"JAX primitive {prim} with several results is not supported on the activation")
+        if prim == "select_n" and not isinstance(vals[0], (_Act, _Elem)):     # a constant condition: an attention mask
+            return [self.mask(eqn, vals)]
+        scaled = self.scale_scores(eqn, vals, prim)
+        if scaled is not None:
+            return [scaled]
         if any(isinstance(a, _Elem) for a in acts):              # a pending elementwise function
             if prim in _ELEMENTWISE and self.composable(vals):
                 return [self.elementwise(eqn, vals)]
@@ -431,17 +441,20 @@ class _Interpreter:
             raise UnsupportedLayer("conv_general_dilated: the batch must be the first axis")
         if len(lhs) not in (3, 4):
             raise UnsupportedLayer(f"conv_general_dilated: only 1-D and 2-D convolutions are supported ({len(lhs) - 2}-D)")
-        if any(d != 1 for d in (*p["lhs_dilation"], *p["rhs_dilation"])) or p["feature_group_count"] != 1 \
-                or p["batch_group_count"] != 1:
-            raise UnsupportedLayer("conv_general_dilated: dilation and groups are not supported")
+        if any(d != 1 for d in p["lhs_dilation"]):
+            raise UnsupportedLayer("conv_general_dilated: input (lhs) dilation is not supported")
+        if p["batch_group_count"] != 1:
+            raise UnsupportedLayer("conv_general_dilated: batch groups are not supported")
         pads = [tuple(int(v) for v in q) for q in p["padding"]]
         if any(a != b for a, b in pads):
             raise UnsupportedLayer(f"conv_general_dilated: only symmetric padding is supported ({pads})")
         x = self.named(x, lhs[1:], "conv_general_dilated")
         weight = np.transpose(np.asarray(w, dtype=np.float64), rhs)          # (out, in, spatial...) like OIHW
         stride, pad = tuple(p["window_strides"]), tuple(a for a, _ in pads)
-        self.push(Conv2D(weight, None, stride, pad) if len(lhs) == 4 else
-                  Conv1D(weight, None, stride[0], pad[0]), x)
+        groups = int(p["feature_group_count"])
+        dilation = tuple(p["rhs_dilation"])
+        self.push(Conv2D(weight, None, stride, pad, groups=groups, dilation=dilation) if len(lhs) == 4 else
+                  Conv1D(weight, None, stride[0], pad[0], groups, dilation[0]), x)
         return _Act(len(self.layers), eqn.outvars[0].aval.shape, out[1:])
 
     def pool(self, eqn, act, prim):
@@ -484,6 +497,8 @@ class _Interpreter:
             return self.matmul(eqn, a, b, lc, rc, lb, rb)
         if lb or rb:
             raise UnsupportedLayer("dot_general with batch dimensions is only supported between two activations")
+        if isinstance(a, _Act) and not isinstance(b, _Act) and (np.ndim(b) > 2 or len(lc) > 1):
+            return self.dense_general(eqn, a, np.asarray(b, dtype=np.float64), lc, rc)
         if isinstance(a, _Act) and not isinstance(b, _Act):
             w = np.asarray(b, dtype=np.float64)
             if w.ndim != 2 or lc != (len(a.shape) - 1,):
@@ -504,22 +519,84 @@ class _Interpreter:
         self.push(Dense(weight), act)
         return self.out_act(eqn, act)
 
+    def dense_general(self, eqn, a, w, lc, rc):
+        """``x @ W`` with the last ``k`` axes of the activation contracted against the first ``k`` of a parameter ``W`` that
+        may have several output axes (Flax ``DenseGeneral``: ``einsum('btd,dhk->bthk')``, the heads' output projection
+        ``'bthk,hkd->btd'``): a Reshape to one feature axis if needed, a Dense, a Reshape to the output axes."""
+        k, rank = len(lc), len(a.shape)
+        rc, lc = (tuple(t) for t in zip(*sorted(zip(rc, lc))))              # contracted axis pairs, in W's order
+        if tuple(lc) != tuple(range(rank - k, rank)) or tuple(rc) != tuple(range(k)) or a.image or rank - k < a.off:
+            raise UnsupportedLayer("dot_general: expected x @ W contracting the last axes of x with the first axes of W")
+        if k > 1:
+            self.push(Reshape((*a.shape[a.off:rank - k], int(np.prod(a.shape[rank - k:])))), a)
+            a = a.like(len(self.layers), (*a.shape[:rank - k], int(np.prod(a.shape[rank - k:]))))
+        self.push(Dense(w.reshape(int(np.prod(w.shape[:k])), -1).T), a)
+        out = eqn.outvars[0].aval.shape
+        dense = a.like(len(self.layers), (*a.shape[:-1], int(np.prod(w.shape[k:]))))
+        if len(w.shape) - k > 1:
+            self.push(Reshape(out[a.off:]), dense)
+            return a.like(len(self.layers), out)
+        return dense
+
     def matmul(self, eqn, a, b, lc, rc, lb, rb):
-        """``a @ b`` of two activations: (..., M, K) @ (..., K, N) with equal leading (batch) axes, or with the right
-        operand transposed (contracting its last axis: ``q @ k.T``)."""
+        """``a @ b`` of two activations with one contracted axis, one free axis on each side and the batch axes ``lb`` / ``rb``
+        (the example's batch axis first): (..., M, K) @ (..., K, N), ``q @ k.T``, or the heads anywhere
+        (``einsum('bqhd,bkhd->bhqk')`` of Flax). Each side is transposed to (batch..., rows, K) / (batch..., K, columns) when it
+        is not so already; the result is (batch..., M, N), in the order ``dot_general`` gives."""
         rank = len(a.shape)
-        lead = tuple(range(rank - 2))
-        if rank < 2 + a.off or len(b.shape) != rank or a.batched != b.batched or lb != lead or rb != lead or lc != (rank - 1,) \
-                or rc not in ((rank - 2,), (rank - 1,)):
-            raise UnsupportedLayer("dot_general of two activations: only (..., M, K) @ (..., K, N), or @ the transpose "
-                                   "of (..., N, K), with the same leading axes (the batch axis first) is supported")
-        if rc == (rank - 1,):                                # b is (..., N, K): transpose its last two axes
-            perm = list(range(rank - a.off))
-            perm[-2:] = perm[-1], perm[-2]
-            self.push(Transpose(perm), b)
-            b = b.like(len(self.layers), (*b.shape[:-2], b.shape[-1], b.shape[-2]))
-        self.push(MatMul(), a, b)
+        if len(b.shape) != rank or a.batched != b.batched or len(lc) != 1 or len(rc) != 1 or len(lb) != len(rb) \
+                or rank != len(lb) + 2 or (a.batched and (lb[:1] != (0,) or rb[:1] != (0,))):
+            raise UnsupportedLayer("dot_general of two activations: only one contracted and one free axis on each side, "
+                                   "with matching batch axes (the example's batch axis first) is supported")
+        free = lambda v, c, bt: next(d for d in range(rank) if d not in (*c, *bt))              # noqa: E731
+        operands = []
+        for act, perm in ((a, (*lb, free(a, lc, lb), *lc)), (b, (*rb, *rc, free(b, rc, rb)))):
+            if perm != tuple(range(rank)):
+                self.push(Transpose([p - act.off for p in perm[act.off:]]), act)
+                act = act.like(len(self.layers), tuple(act.shape[p] for p in perm))
+            operands.append(act)
+        self.push(MatMul(), *operands)
         return self.out_act(eqn, a)
+
+    def scale_scores(self, eqn, vals, prim):
+        """``x * c`` / ``x / c`` with a positive scalar right after a MatMul or a Dense (a DenseGeneral's Reshape in between)
+        that nothing else reads, as attention scales its scores or its queries. After a MatMul: a Mul layer, which the graph
+        folds into the MatMul's requantization (:func:`graph._fuse_attention`). After a Dense: its weights and bias are
+        scaled. None for anything else (the elementwise table)."""
+        acts = [v for v in vals if isinstance(v, _Act)]
+        consts = [v for v in vals if not isinstance(v, _Act)]
+        if prim not in ("mul", "div") or len(acts) != 1 or len(consts) != 1 or np.size(consts[0]) != 1 \
+                or not isinstance(acts[0], _Act) or isinstance(acts[0], _Elem) or (prim == "div" and acts[0] is not vals[0]) \
+                or not self.layers or acts[0].version != len(self.layers) or float(np.ravel(consts[0])[0]) <= 0 \
+                or self.uses.get(next(v for v, x in zip(eqn.invars, vals) if x is acts[0]), 0) != 1:
+            return None
+        c = float(np.ravel(consts[0])[0])
+        factor = c if prim == "mul" else 1.0 / c
+        last = self.layers[-1]
+        if isinstance(last, MatMul):
+            self.push(Mul(np.float64(factor)), acts[0])
+            return self.out_act(eqn, acts[0])
+        dense = self.layers[-2] if isinstance(last, Reshape) and len(self.layers) > 1 else last
+        if not isinstance(dense, Dense):
+            return None
+        dense.weight, dense.bias = dense.weight * factor, dense.bias * factor
+        return acts[0].like(acts[0].version, eqn.outvars[0].aval.shape)
+
+    def mask(self, eqn, vals):
+        """``jnp.where(keep, scores, -large)``: ``select_n`` of a constant condition between an activation and a constant
+        becomes an additive mask (0 or the large negative number), which the graph folds into the Softmax."""
+        pred, *cases = vals
+        acts = [i for i, v in enumerate(cases) if isinstance(v, _Act)]
+        if isinstance(pred, _Act) or len(acts) != 1 or len(cases) != 2 or any(isinstance(v, _Elem) for v in cases):
+            raise UnsupportedLayer("select_n: only jnp.where(constant condition, scores, constant) is supported "
+                                   "(an attention mask)")
+        act, fill = cases[acts[0]], np.broadcast_to(np.asarray(cases[1 - acts[0]], dtype=np.float64), eqn.outvars[0].aval.shape)
+        excluded = np.broadcast_to(np.asarray(pred) == bool(acts[0] == 0), fill.shape)       # the constant is chosen here
+        c = np.where(excluded, fill, 0.0)
+        if mask_from_additive(c) is None:
+            raise UnsupportedLayer("select_n: the replaced scores must be a large negative number (an attention mask)")
+        self.push(Add(c[0] if act.batched else c), act)
+        return self.out_act(eqn, act)
 
     def fold_bias(self, eqn, vals, prim):
         """``x + c`` / ``x - c`` right after a Dense / Conv layer whose output nothing else reads: that layer's bias
@@ -528,12 +605,14 @@ class _Interpreter:
         consts = [v for v in vals if not isinstance(v, _Act)]
         last = self.layers[-1] if self.layers else None
         if len(acts) != 1 or len(consts) != 1 or (prim == "sub" and not isinstance(vals[0], _Act)) \
-                or not isinstance(last, (Dense, Conv2D)) or acts[0].version != len(self.layers):
+                or not isinstance(last, (Dense, Conv2D, Reshape)) or acts[0].version != len(self.layers):
             return None
         act = acts[0]
         if self.uses.get(next(v for v, x in zip(eqn.invars, vals) if x is act), 0) != 1:
             return None
         c = np.broadcast_to(np.asarray(consts[0], dtype=np.float64), eqn.outvars[0].aval.shape)
+        if isinstance(last, Reshape):                                        # the Reshape that split a DenseGeneral's features
+            return self.out_act(eqn, act) if fold_bias_after_reshape(self.layers, -c if prim == "sub" else c, c.shape) else None
         feature = act.axes[0] if act.axes else len(act.shape) - 1           # one value per output feature / channel
         cols = np.moveaxis(c, feature, -1).reshape(-1, act.shape[feature])
         if not np.all(cols == cols[0]):

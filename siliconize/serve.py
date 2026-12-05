@@ -42,7 +42,8 @@ ERROR_CODES = {
     "internalError": -32603, "compileError": -32001, "toolMissing": -32002, "stale": -32003, "timeout": -32004,
     "boardBusy": -32005, "boardError": -32006, "toolFailed": -32007, "cancelled": -32800,
 }
-OPTION_KEYS = ("board", "clock", "strict", "lanes", "multipliers", "dividers")
+OPTION_KEYS = ("board", "clock", "strict", "lanes", "multipliers", "dividers", "autoLanes", "exampleArgs", "exampleMargin",
+               "examples")
 MAX_SIMS = 4                        # simulations kept running for try_call
 _PY_LOCK = threading.RLock()        # the user's program runs as an imported module: one at a time
 
@@ -257,8 +258,16 @@ class Server:
         """Everything that decides the generated design: the file name and text, the local modules it imports, the
         top, the options that change the output, the protocol and the compiler's version."""
         payload = {"protocol": PROTOCOL, "version": __version__, "name": Path(file).name, "text": text,
-                   "imports": local_imports(Path(file), text), "top": top, "options": options}
+                   "imports": local_imports(Path(file), text), "top": top, "options": options,
+                   "examples": [self.read_text(f) for f in options.get("examples", ())]}
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
+
+    @staticmethod
+    def read_text(path: str) -> str | None:
+        try:
+            return Path(path).read_text()
+        except OSError:
+            return None
 
     def hash_lock(self, h: str) -> threading.Lock:
         with self.pending_lock:
@@ -350,6 +359,18 @@ class Server:
             except ValueError as exc:
                 raise ServiceError("invalidParams", f"bad clock: {exc}") from None
         out["strict"] = bool(out.get("strict", False))
+        if "exampleArgs" in out:
+            try:
+                ast.literal_eval(out["exampleArgs"])
+            except (ValueError, SyntaxError, TypeError) as exc:
+                raise ServiceError("invalidParams", f"exampleArgs must be a Python literal list of tuples: {exc}") from None
+        if out.get("exampleMargin") == 0:
+            del out["exampleMargin"]
+        if not out.get("examples"):
+            out.pop("examples", None)
+        if out.pop("autoLanes", True):        # on is the default: only "off" is part of the design's identity
+            return out
+        out["autoLanes"] = False
         return out
 
     def compile(self, req: Request, p: dict) -> dict:
@@ -398,7 +419,10 @@ class Server:
         """Front end, the Verilog and the testbench files into d.dir/build, under the lock of the user's program."""
         o = d.options
         d.c = steps.compile_design(d.src, d.top, clock_mhz=o.get("clock"), lanes=o.get("lanes"),
-                                   multipliers=o.get("multipliers"), dividers=o.get("dividers"), board=o.get("board"))
+                                   multipliers=o.get("multipliers"), dividers=o.get("dividers"), board=o.get("board"),
+                                   auto_lanes=o.get("autoLanes", True),
+                                   example_args=ast.literal_eval(o["exampleArgs"]) if "exampleArgs" in o else None,
+                                   margin=o.get("exampleMargin", 0), examples=[Path(f) for f in o.get("examples", ())])
         d.top = d.c.top
         d.build.mkdir(parents=True, exist_ok=True)
         if d.c.kind == "dataflow":
@@ -766,11 +790,12 @@ class Server:
             from . import fit
 
             out, files = self.board_files(d, board)
-            f = fit.check(out, d.gen.design, files["wrapper"], board.top, device)
+            f = fit.check(out, d.gen.design, files["wrapper"], board.top, device, board)
             req.check()
             if f is None:
                 raise ServiceError("internalError", "the Yosys synthesis of the board design failed")
             return {"device": device, "luts": f.luts, "limit": f.limit, "enforced": f.enforced, "fits": f.fits,
+                    "crowded": f.crowded, "message": f.message(), "parts": [[n, b] for n, b in f.parts],
                     "yosysLuts": f.yosys_luts, "summary": f.summary()}
 
         return {"inputHash": d.hash, "tool": self.tool_info("yosys"), **self.cached(d, ["fit", board.name, device], compute)}
@@ -869,19 +894,19 @@ class Server:
         return {"state": "pass" if r.ok else "fail", "detail": r.summary.splitlines()[0] if r.summary else "", "log": "" if r.ok else r.output[-3000:]}
 
     def verify_netlist(self, req, d, p, work, gen, vectors, seed):
-        from .vendors import ise, yosys_netlist
+        from .vendors import yosys_netlist
 
         board = boards.get(d.options["board"]) if d.options.get("board") else None
-        family = p.get("family") or (steps.netlist_family(board) if board else None) or "xc6s"
-        if family == "ise":
-            reason, tool = ise.available(), "ise"
+        family = (p.get("family") or (steps.netlist_family(board) if board else None) or "xc6s").removeprefix("yosys-")
+        if family in steps.VENDORS:
+            reason, tool = steps.vendor_module(family).available(), family
         elif family in yosys_netlist.FAMILIES:
             reason, tool = yosys_netlist.available(family), "yosys"
         else:
-            raise ServiceError("invalidParams", f"unknown netlist family {family!r}; known: ise, {', '.join(yosys_netlist.FAMILIES)}")
+            raise ServiceError("invalidParams", f"unknown netlist family {family!r}; known: {', '.join(steps.VENDORS)}, {', '.join(yosys_netlist.FAMILIES)}")
         if reason:
             return {"state": "notRun", "detail": f"not run: {reason}", "tool": tool, "family": family}
-        r = steps.run_netlist(work, gen.design, d.module, gen.tb, "ise" if family == "ise" else f"yosys-{family}")
+        r = steps.run_netlist(work, gen.design, d.module, gen.tb, family if family in steps.VENDORS else f"yosys-{family}")
         req.check()
         n = len(gen.inputs) if hasattr(gen, "inputs") else None
         return {"state": "pass" if r.ok else "fail", "detail": f"{r.tool}: {r.summary.splitlines()[0] if r.summary else ''}",
@@ -1125,7 +1150,7 @@ class Server:
             raise ServiceError("invalidParams", f"{type(exc).__name__}: {exc}") from None
         req.check()
         top = p.get("top") or Path(out).stem.replace("-", "_")
-        module = qm.write(out, top)
+        module = qm.write(out, top, device=ml.layout.board_device(p.get("board")))   # laid out for the board, if known
         report = {"layers": [s.describe() if hasattr(s, "describe") else type(s).__name__ for s in qm.float_graph.layers],
                   "inputs": int(len(np.atleast_2d(calib)))}
         float_pred = np.argmax(qm.float_graph.forward(calib), axis=-1)

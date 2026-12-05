@@ -12,7 +12,7 @@ module lacks it, and the ``from siliconize import ...`` line) so that an editor 
 function is compiled with exactly the annotation edits applied before it is proposed, so the result is known to compile.
 
 A function that cannot be hardware is refused with the real reason, checked BEFORE compiling (a parameter or result of a
-type that is not a number, input()/print()/open() and other I/O in the body, no parameters at all) or, failing
+type that is not a number, input()/print()/open() and other I/O in the body) or, failing
 those, the compiler's own message.  Every refusal carries ``rules``: what a function needs to run on the FPGA
 (:data:`RULES`, from docs/REFERENCE.md and docs/WHAT_BECOMES_HARDWARE.md).
 
@@ -44,7 +44,7 @@ _LINE_END = re.compile(r"\r\n|\r|\n")
 # What a function needs to run on the FPGA, in plain English (what the compiler accepts: docs/REFERENCE.md "Supported
 # Python", docs/WHAT_BECOMES_HARDWARE.md "Rules for the top function"). Sent with every refusal.
 RULES = [
-    "It takes parameters and returns a result: each call sends the arguments to the board and gets the result back.",
+    "It returns a result and takes parameters (or none): each call sends the arguments to the board and gets the result back.",
     "Parameters and result are numbers: integers (UInt[8], SInt[16]), bool, floats (Float32), fixed point, or "
     "fixed-size lists of them.",
     "No text, dictionaries, objects, input(), print(), files, time or random: it only computes from its arguments.",
@@ -387,12 +387,8 @@ def annotation_names(node: ast.expr) -> list[str]:
 
 def not_hardware(tree: ast.Module, fdef: ast.FunctionDef) -> tuple[int, str] | None:
     """(line, reason) when `fdef` cannot be hardware for a reason that is visible in its source, before any compile:
-    no parameters, a parameter or result that is not a number, a call that does I/O.  None: nothing wrong seen."""
-    from .bundle import NO_INPUTS
-
+    a parameter or result that is not a number, a call that does I/O.  None: nothing wrong seen."""
     classes = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
-    if not fdef.args.args and not (fdef.args.vararg or fdef.args.kwarg or fdef.args.kwonlyargs or fdef.args.posonlyargs):
-        return fdef.lineno, NO_INPUTS
     spots = [(f"parameter {a.arg!r}", a.annotation) for a in fdef.args.args] + [("the result", fdef.returns)]
     for what, ann in spots:
         if ann is None:

@@ -32,6 +32,10 @@ wrongly) and the host's timeout and IDENTIFY retry handle it; the PING answer 'P
 well.  The identity record has its own CRC-16 (covering everything from the 'I', the protocol version
 byte included: a record is only accepted when it checks, so a flipped version byte is never believed).
 
+A design with run-time tables (siliconize.memory, docs/BOARDS.md "Weights loaded at run time") has one more flag bit after its
+arguments in the call frame (``layout["tables"]["ld_bit"]``): a frame with it set is not a call but the write of one table word
+(``mem``, ``addr``, ``data`` from bit 0), consumed without an answer; the frame format and the protocol number are unchanged.
+
 IDENTIFY and PING are barriers: the wrapper answers them only once every call received before
 them has been answered.  So after an error the host can send IDENTIFY and discard everything up to the
 reply, and is then exactly in step with the board again.  The echoed tag lets the host check
@@ -71,7 +75,8 @@ the selected function follow in the field ``pay``; the result is one field ``res
 function's result).  The identity record lists the functions, so that the host can tell which board holds a
 bundle containing a given function (the function's own hash is the design hash it has compiled alone).
 Version 5 differs from 4 only by that list (the call and result frames of a single-function design are
-unchanged).
+unchanged).  A bundle with a stream among its functions is a stream design on the link (the frame also carries the
+end flag, as every stream design's does; docs/BOARDS.md "Bundles"): no change of the protocol.
 
 The design hash covers the *hardware-relevant* text of the generated design Verilog (comments
 and whitespace removed), the frame layout (ports, widths, fixed-point formats, FIFO depth,
@@ -152,7 +157,7 @@ def normalize_verilog(text: str) -> str:
 def _layout_identity(lay: dict) -> dict:
     keep = ("board", "top", "baud", "inputs", "outputs", "in_bytes", "out_bytes", "fifo_depth",
             "arg_shapes", "out_shapes", "out_is_tuple", "protocol", "clock_hz", "stream", "in_end", "out_end", "memory",
-            "functions")
+            "functions", "tables")
     return {k: lay[k] for k in keep if k in lay}
 
 

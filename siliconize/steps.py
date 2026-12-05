@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import boards, timing
-from .board_design import board_defaults, delay_family, delay_model_label, design_verilog
+from .board_design import board_defaults, compile_for_board, delay_family, delay_model_label, design_verilog
 from .boards import bridge
 from .fixed import port_formats
 from .frontend import compile_file
@@ -45,13 +45,17 @@ class Compiled:
 
 
 def compile_design(source, top=None, *, clock_mhz=None, lanes=None, multipliers=None, dividers=None,
-                   example_args=None, margin=0, examples=(), board=None, run_program=True) -> Compiled:
-    """Front end, range analysis and scheduling of `top` in `source`. Raises :class:`CompileError`."""
-    defaults = board_defaults(board) if board else {}
+                   example_args=None, margin=0, examples=(), board=None, run_program=True,
+                   auto_lanes=True) -> Compiled:
+    """Front end, range analysis and scheduling of `top` in `source`. Raises :class:`CompileError`.
+    With a board and no `lanes`, the compiler picks the lane count of a loop design unless `auto_lanes` is False."""
     options = {k: v for k, v in dict(clock=clock_mhz, lanes=lanes, multipliers=multipliers,
                                      dividers=dividers).items() if v is not None}
-    graph, compiler = compile_file(source, top, options, example_args=example_args, margin=margin, observe=True,
-                                   examples_files=examples, option_defaults=defaults, run_program=run_program)
+    if not auto_lanes:
+        options["auto_lanes"] = False
+    kw = dict(example_args=example_args, margin=margin, observe=True, examples_files=examples, run_program=run_program)
+    graph, compiler = (compile_for_board(source, top, board, options, clock_mhz, **kw) if board
+                       else compile_file(source, top, options, **kw))
     return Compiled(graph, compiler, Path(source), board, clock_mhz)
 
 
@@ -95,6 +99,12 @@ def build_dataflow(c: Compiled) -> Built:
                  unproven_header(c.graph))
 
 
+def build_stream(c: Compiled) -> Built:
+    """The Verilog of a stream design as the CLI builds it (only the design: no files, no vectors)."""
+    verilog, plan, clock_mhz = design_verilog(c.graph, c.compiler, c.source.name, c.clock_mhz, c.board)
+    return Built(verilog, plan, clock_mhz, delay_family(c.board), delay_model_label(c.board), False, "")
+
+
 @dataclass
 class Generated:
     """The files of a dataflow design (names inside the output directory) and what was written into them."""
@@ -126,6 +136,22 @@ def write_dataflow(c: Compiled, built: Built, out: Path, vectors: int, seed: int
         trace = graph.stream(sample)
         gen.span, gen.sample = trace[-1][1] - trace[0][0], len(sample)
     return gen
+
+
+def run_proof(c: Compiled, built: Built, gen: Generated):
+    """Prove that the generated Verilog equals the IR for every input (siliconize.formal)."""
+    from . import formal
+
+    return formal.prove(c.graph, built.verilog, gen.latency)
+
+
+def verification_line(gen: Generated, proof=None) -> str:
+    """How far the design is checked against its IR: simulation (exhaustive, or corner cases plus random vectors)
+    and the formal proof (proved for every input, or why not)."""
+    sim = "exhaustive" if gen.exhaustive else "random"
+    if proof is None:
+        return f"verification: simulation {sim}; formal proof not run (--prove)"
+    return f"verification: simulation {sim}; formal proof {proof.status}" + ("" if proof.proved else f" ({proof.detail})")
 
 
 def timing_lines(graph, plan, built: Built, clock_mhz: float | None) -> list[str]:
@@ -320,7 +346,7 @@ def check_fit(out: Path, design: str, board_files, board) -> FitReport:
     layout = json.loads((out / board_files["layout"]).read_text())
     if layout.get("kind") == "pins":     # a cycle-level design has no bridge frames to size (not estimated yet)
         return FitReport("skipped", device)
-    f = fit.check(out, design, board_files["wrapper"], board.top, device)
+    f = fit.check(out, design, board_files["wrapper"], board.top, device, board)
     return FitReport("unavailable", device) if f is None else FitReport("checked", device, f)
 
 
@@ -366,12 +392,20 @@ def run_board_simulation(out: Path, design: str, board_files, board, simulator: 
     return simulate(out, f"{design} {board_files['wrapper']}", board_files["tb"], board.top, simulator, vcd)
 
 
-def run_netlist(out: Path, design: str, top: str, tb: str, netlist: str) -> ToolResult:
-    """Synthesize with the vendor tool (``ise``) or Yosys (``yosys-<family>``) and simulate the netlist."""
-    if netlist == "ise":
-        from .vendors import ise
+def vendor_module(name: str):
+    """The module of the vendor flow `name` (``ise``, ``quartus``, ``vivado``): netlist_check, timing_check, *_LABEL, ..."""
+    import importlib
 
-        return ise.netlist_check(out, design, top, tb)
+    return importlib.import_module(f".vendors.{name}", __package__)
+
+
+VENDORS = ("ise", "quartus", "vivado")
+
+
+def run_netlist(out: Path, design: str, top: str, tb: str, netlist: str) -> ToolResult:
+    """Synthesize with the vendor tool (``ise``, ``quartus``, ``vivado``) or Yosys (``yosys-<family>``) and simulate the netlist."""
+    if netlist in VENDORS:
+        return vendor_module(netlist).netlist_check(out, design, top, tb)
     from .vendors import yosys_netlist
 
     return yosys_netlist.netlist_check(out, design, top, tb, netlist.removeprefix("yosys-"))
@@ -412,15 +446,16 @@ def vendor_timing(out: Path, design: str, graph, board_files, board, vendor: str
     """The vendor's place and route and timing verdict. The register harness it uses wraps a dataflow design's
     ports; a cycle-level design has pins instead, so its timing is the board build's own report (the vendor flow
     of --board, when it has one) rather than a harness result."""
-    from .vendors import flows, ise
+    from .vendors import flows
 
+    tool = vendor_module(vendor)
     if getattr(graph, "is_cycle", False):
         if board_files and vendor in board_files["flows"]:
-            reason = ise.timing_available()
+            reason = tool.timing_available()
             if reason:
                 return VendorTiming("skipped", False, reason=reason)
             r = flows.run_flow(out, board, vendor)
             return VendorTiming("flow", r.ok and r.timing_met is not False, r)
         return VendorTiming("not-applicable", True)
-    r = ise.timing_check(out, design, graph, clock_mhz or 50.0)
+    r = tool.timing_check(out, design, graph, clock_mhz or 50.0)
     return VendorTiming("harness", r.ok, r)

@@ -17,6 +17,7 @@ it. Each step names the one page to read first.
 | Page | Contents |
 |---|---|
 | [GETTING_STARTED.md](GETTING_STARTED.md) | **Start here.** Install, a model file, a first function, simulate, board, the Device API, your tests on every target |
+| [FLOAT.md](FLOAT.md) | floating point (`Float32` and other formats): the arithmetic, its cost and how it is verified |
 | [WHAT_BECOMES_HARDWARE.md](WHAT_BECOMES_HARDWARE.md) | which parts of a Python file become hardware, and the rules for the top function |
 | [REFERENCE.md](REFERENCE.md) | the supported Python subset, [multi-cycle designs](REFERENCE.md#multi-cycle-designs), [lists in RAM](REFERENCE.md#lists-in-ram), [fixed point](REFERENCE.md#fixed-point), [NumPy types](REFERENCE.md#using-numpy-types), command-line switches |
 | [../examples/README.md](../examples/README.md) | every example and the command to run it |

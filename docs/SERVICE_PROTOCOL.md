@@ -33,7 +33,10 @@ extension's side of it is one module, `studio/src/protocol.ts`; the hardware vie
 * `cached` in a result says whether it came from the cache. Cached results are keyed by the method, its parameters
   and the tool versions, so installing a tool or a new version of one gives fresh answers.
 * **Options** (the `options` of `compile`; all optional): `board` (a name from `boards`), `clock` (MHz, a number, or
-  text such as `"50MHz"` or `"20ns"`), `strict` (warnings are errors), `lanes`, `multipliers`, `dividers`. The clock
+  text such as `"50MHz"` or `"20ns"`), `strict` (warnings are errors), `lanes`, `multipliers`, `dividers`, `exampleArgs` (UNPROVEN prototyping: a Python literal list of example calls, `--example-args`),
+  `exampleMargin` (extra bits, `--example-margin`), `examples` (a list of Python files, `--examples`; their text is part of
+  the `inputHash`), `autoLanes` (boolean, default true: with a board
+  and no `lanes`, the compiler picks the number of lanes of a loop design; false: one lane). The clock
   defaults to the board's, else 50 MHz is reported and the design is not pipelined for it. Unknown keys are
   `invalidParams`. Nothing here is a per-design tuning knob beyond what the command line has.
 * Nothing is written into the source tree. Build products live in the cache directory
@@ -99,7 +102,7 @@ Result:
              "clockMHz": 50.0, "fmaxMHz": 381.0,     // fmax: the delay model's estimate (null for loop designs)
              "timingMet": true,                      // ... and its verdict: an estimate, not a tool's report
              "family": "spartan6",                   // the delay model: the board family's (Spartan-6 without a board)
-             "timingModel": "spartan6 model",        // how to describe it: "ice40 model, not calibrated", or, for a family
+             "timingModel": "spartan6 model",        // how to describe it: "xilinx7 model, not calibrated", or, for a family
                                                      // with no model, "estimate (no calibrated model for gw1n; spartan6 delays)"
              "resourceSource": "yosys synth spartan6"},   // or the flow's command, "yosys synth_ice40 -dsp"
  "signature": {"inputs": [{"name": "a", "type": "SInt[8]"}], "outputs": [{"name": "result", "type": "SInt[17]"}]},
@@ -165,9 +168,8 @@ Result when it cannot: `{"ok": false, "function", "line", "reason", "rules": [st
 one. These are checked in the source before anything is compiled: a parameter or result annotated with a type that is
 not a number (`str`, `bytes`, `dict`, `set`, a class of the file, `Any`, `Optional`, ...), a call in the body that does
 I/O or reaches outside (`input()`, `print()`, `open()`, `exec`/`eval`, the `sys`, `os`, `time`, `random`, `socket`, ...
-modules), `global`/`nonlocal`, `async`, and **a function with no parameters** (`a hardware function needs inputs: ...`:
-every call is a frame of arguments sent to the board and a frame of results coming back, and the board wrapper has
-no frame for zero arguments). When none of them applies, the reason is the compiler's own message with its line (a
+modules), `global`/`nonlocal` and `async`. (A function with no parameters is hardware: its call frame carries no arguments.)
+When none of them applies, the reason is the compiler's own message with its line (a
 try statement, a parameter that received strings in the program's own calls, an unsupported construct, ...).
 
 `rules` is on EVERY refusal: a short list of plain-English sentences saying what a function needs to run on the FPGA
@@ -258,7 +260,7 @@ Params: `{"family"?, "board"?}`. `family` is a Yosys synthesis target (`generic`
                 {"kind": "while", "line": 19, "endLine": 23, "parent": 0}]}},
    "top": "gcd"},
  "timing": {"fmaxMHz": 140.8, "periodNs": 7.1,           // see "Timing" below: here always the delay model's estimate
-            "clockMHz": 12.0, "met": true, "estimated": true, "source": "ice40 model, not calibrated"},
+            "clockMHz": 12.0, "met": true, "estimated": true, "source": "ice40 model"},
  "critical": {"nodes": [IR node ids], "delayNs": 7.1, "cells": null, "source": "delay model; netlist cells are not mapped"}}
 ```
 
@@ -359,6 +361,10 @@ only).
 Needs a board (the design must have been compiled with `options.board`). Params: `{"board"?, "device"?}`. Result:
 `{"device": "xc6slx9", "luts": 497, "limit": 5720, "enforced": true, "fits": true, "yosysLuts": 380, "summary"}`:
 the fit model's estimate of the whole board design (siliconize.fit). `enforced` is false for uncalibrated families.
+Also `"crowded"` (it fits but takes more than 90% of the LUTs, so the router may not finish: a warning, not a refusal),
+`"message"` (when `fits` is false or `crowded` is true: why, in numbers, with the largest parts; else `""`) and
+`"parts"` (`[[label, flipFlopBits], ...]`, the largest hardware loops of the design). The Verilog is written whether or
+not the design fits; only the vendor build is refused.
 
 ## Checking
 
@@ -373,7 +379,7 @@ log). No simulator: `toolMissing`.
 
 Params: `{"steps"?: ["ir","rtl","netlist"], "vectors", "seed", "family"?, "simulator"?, "port"?}`. Steps: `ir`
 (Python = the IR interpreter), `rtl` (testbench simulation), `lint` (Verilator `-Wall`), `netlist` (Yosys
-synthesis for `family`, default the board's, else `xc6s`; or `ise`; simulated with the family's cell models), `board`
+synthesis for `family`, default the board's, else `xc6s`; or the vendor tools `ise`, `quartus` and `vivado`; `yosys-<family>` is the CLI spelling of `<family>`; simulated with the family's cell models), `board`
 (only with `port`: `run_board`). As each step ends the service sends a notification
 `verify/step` with `{"id": <request id>, "step", "state", "detail"}`. Result:
 
@@ -385,8 +391,8 @@ synthesis for `family`, default the board's, else `xc6s`; or `ise`; simulated wi
             "mismatches": [{"vector": 17, "detail": "MISMATCH #17: …"}], "log": ""}]}
 ```
 
-A step whose tool is missing is `notRun` with `detail: "not run: <reason>"`, never a pass. Not implemented: VCD
-files and the first differing cycle (the testbenches do not dump waveforms yet).
+A step whose tool is missing is `notRun` with `detail: "not run: <reason>"`, never a pass. Not returned: VCD
+waveforms and the first differing cycle. (The CLI `--vcd` and `simulate(vcd=True)` write waveforms; the service does not send them.)
 
 ## Boards
 
@@ -458,7 +464,7 @@ dataflow designs can be called.
 
 ### `import_model`
 
-Params: `{"path": "m.onnx", "calib": "calib.npy", "out": "m_fpga.py", "top"?, "labels"?}`. Formats: `.onnx`,
+Params: `{"path": "m.onnx", "calib": "calib.npy", "out": "m_fpga.py", "top"?, "labels"?, "board"?}` (with a `board` the layout of the Dense, norm and recurrent stages is chosen for its FPGA, else for the largest known device). Formats: `.onnx`,
 `.tflite`, `.keras`, `.h5`, `.pt2`; `calib` (required) is a `.npy` or `.csv` file of example inputs. A `.safetensors`
 file has no architecture: `invalidParams` (the extension refuses it before asking). A missing framework is
 `toolMissing`. Result: `{"module": "<path of out>", "top": "m_fpga", "report": {"layers": ["<description>", ...],
@@ -517,7 +523,7 @@ installed. The `install` of a missing tool is a `pip install "siliconize[<extra>
 * `placement` returns `utilization` as `[used, available]` pairs and the device as a grid with typed columns or
   tiles; an estimate has a drawn grid, no cells.
 * `fit` also returns `fits` and `summary`; it needs a board whose device the fit model knows.
-* `verify` has no VCD output yet; it has an extra `lint` step and `allRan`; a step that did not run is `notRun`.
+* `verify` returns no waveforms (VCD is a CLI/API feature, not part of the service); it has an extra `lint` step and `allRan`; a step that did not run is `notRun`.
 * There is no `load_board`: loading is `run_board` with `build` (or `bitstream`), which then runs the golden
   vectors. `try_call` takes `args` or `random`.
 * `import_model` needs `calib`, reports the agreement of the integer and float models (and accuracies when labels

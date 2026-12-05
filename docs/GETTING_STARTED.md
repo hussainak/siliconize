@@ -32,7 +32,7 @@ $ pip install -e '.[tools]'
 | `numpy` | NumPy 2 | NumPy types in your program ([REFERENCE.md](REFERENCE.md)) |
 | `ml` | PyTorch, TensorFlow, JAX, ONNX, scikit-learn, XGBoost, LightGBM | every model front end ([MODEL_IMPORT.md](MODEL_IMPORT.md)); or install only the framework you use, plus `numpy` |
 | `bench` | `pycryptodome` | the AES benchmark test |
-| `dev` | `pytest`, `pytest-xdist`, the tools, NumPy, `pycryptodome` | the test suite ([CONTRIBUTING.md](../CONTRIBUTING.md)) |
+| `dev` | `pytest`, `pytest-xdist`, `pytest-split`, `pytest-testmon`, the tools, NumPy, `pycryptodome` | the test suite ([CONTRIBUTING.md](../CONTRIBUTING.md)) |
 
 If `iverilog` (Icarus Verilog) is on your `PATH` it is used for simulation; otherwise Verilator is.
 Verilator from pip cannot run from a folder whose path contains a space (its driver script splits the path), so
@@ -228,10 +228,31 @@ The board comes from `--board` (or the environment variable `SILICONIZE_BOARD`),
 Studio's **Enable for FPGA** adds the types and the decorator to a plain function, and **Run on FPGA** runs this
 command for the board selected in the status bar.
 
-What a hardware function can be: it takes parameters and returns a result; parameters and result are numbers
+What a hardware function can be: it returns a result and takes parameters (or none: then every call computes the same answer, which is still useful for a function that works for many cycles); parameters and result are numbers
 (integers, `bool`, floats, fixed point, fixed-size lists of them); no strings, `input()`, `print()`, files, time or
 random inside it; loops are bounded or driven by the numbers. Keep the program's input and output in ordinary
 functions that call the hardware ones.
+
+#### Many calls: use `call_many`
+
+A call is one round trip over USB, so a Python loop of single calls waits for the board once per call. For many calls,
+hand the whole list to `call_many`: the calls go out back to back, many in flight at once, and the results come back
+in order. It works for every hardware function of a `siliconize run` program, and gives the same results.
+
+```python
+results = [add(a, b) for a, b in pairs]      # one round trip per call: slow
+results = add.call_many(pairs)               # the same results, batched and pipelined on the link
+squares = square.call_many(range(100))       # a function of one argument takes plain values
+```
+
+`scripts/call_rate.py` measures both ways on a board that holds a design. On the simulated board
+(`--port sim`) the numbers only show that it works; the real figures come from the board.
+
+A loop design (a `while` loop) takes one call at a time. When the link could feed it more calls than one copy
+finishes, the compiler builds several copies (lanes) and chooses their number itself: the calls per second the link
+carries against the cycles one call takes at the board's clock, as many copies as the device has room for. Most loop
+designs finish far faster than the link can feed them and keep one. `--no-auto-lanes` (or `SILICONIZE_AUTO_LANES=0`)
+asks for one copy, and `@siliconize.schedule(lanes=N)` or `--lanes N` for exactly N.
 
 ### The `@siliconize.hardware` decorator
 

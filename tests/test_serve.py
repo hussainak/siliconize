@@ -436,7 +436,7 @@ def test_timing_is_estimated_with_the_delay_model_of_the_board(svc, src):
     multi-cycle design is its slowest cycle, not its whole input-to-output path."""
     r = svc.call("compile", file=src(GCD, "gcd.py"), options={"board": "icebreaker"})
     s = r["summary"]
-    assert (s["family"], s["timingModel"], s["clockMHz"]) == ("ice40", "ice40 model, not calibrated", 12.0)
+    assert (s["family"], s["timingModel"], s["clockMHz"]) == ("ice40", "ice40 model", 12.0)
     assert "(83.33 ns, ice40)" in Path(r["verilog"]["design"]).read_text()
     n = svc.call("netlist_json", inputHash=r["inputHash"])
     t = n["timing"]
@@ -899,3 +899,23 @@ def test_summary_counts_match_board_flow(svc, src, board):
         pytest.skip(exc.args[0]["message"])       # the place tools (siliconize[place]) are not installed
     if p["kind"] == "placed":
         assert s["dsp"] == p["utilization"]["dsp"][0]
+
+
+def test_auto_lanes_option_is_on_by_default_and_off_gives_one_lane(svc, src):
+    """M16.1: the service compiles a loop design slower than the link with 2 lanes for a board, 1 with autoLanes false."""
+    from .test_auto_lanes import LOOP
+
+    path = src(LOOP.format(decorator=""))
+    on = svc.call("compile", file=path, options={"board": "mojo_v3"})
+    off = svc.call("compile", file=path, options={"board": "mojo_v3", "autoLanes": False})
+    assert svc.call("schedule", inputHash=on["inputHash"])["lanes"] == 2
+    assert svc.call("schedule", inputHash=off["inputHash"])["lanes"] == 1
+    assert svc.call("compile", file=path, options={"board": "mojo_v3", "autoLanes": True})["inputHash"] == on["inputHash"]
+
+
+def test_example_options_reach_the_compiler_and_a_bad_literal_is_refused(svc, src):
+    f = src("def k(a, b):\n    return a + b\n")
+    bad = svc.fail("compile", file=f, options={"exampleArgs": "[(1,"})
+    assert bad["data"]["kind"] == "invalidParams"
+    r = svc.call("compile", file=f, options={"exampleArgs": "[(1, 2), (300, -5)]", "exampleMargin": 1})
+    assert r["ok"] and r["summary"]

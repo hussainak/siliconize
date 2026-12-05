@@ -1,0 +1,370 @@
+[
+ {
+  "design": "ratios_1div",
+  "source": "M16.4",
+  "yosys_lut4": 534,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.0,
+  "nextpnr_ns": 31.55
+ },
+ {
+  "design": "gcd",
+  "source": "M16.4",
+  "yosys_lut4": 647,
+  "device_lut4": 24288,
+  "model_phase_ns": 7.8,
+  "nextpnr_ns": 7.71
+ },
+ {
+  "design": "mul_shiftadd_s",
+  "source": "M16.4",
+  "yosys_lut4": 645,
+  "device_lut4": 24288,
+  "model_phase_ns": 7.3,
+  "nextpnr_ns": 10.59
+ },
+ {
+  "design": "systolic2",
+  "source": "M16.4",
+  "yosys_lut4": 779,
+  "device_lut4": 24288,
+  "model_phase_ns": 17.1,
+  "nextpnr_ns": 11.73
+ },
+ {
+  "design": "bundle_add_gcd",
+  "source": "M16.4",
+  "yosys_lut4": 831,
+  "device_lut4": 24288,
+  "model_phase_ns": 7.8,
+  "nextpnr_ns": 11.18
+ },
+ {
+  "design": "gcd_lanes",
+  "source": "M16.4",
+  "yosys_lut4": 820,
+  "device_lut4": 24288,
+  "model_phase_ns": 7.8,
+  "nextpnr_ns": 8.09
+ },
+ {
+  "design": "systolic4",
+  "source": "M16.4",
+  "yosys_lut4": 1047,
+  "device_lut4": 24288,
+  "model_phase_ns": 18.7,
+  "nextpnr_ns": 17.22
+ },
+ {
+  "design": "matmul4_fit",
+  "source": "mine",
+  "yosys_lut4": 1300,
+  "device_lut4": 24288,
+  "model_phase_ns": 17.6,
+  "nextpnr_ns": 17.84
+ },
+ {
+  "design": "mlp_shared",
+  "source": "M16.4",
+  "yosys_lut4": 1749,
+  "device_lut4": 24288,
+  "model_phase_ns": 32.6,
+  "nextpnr_ns": 21.56
+ },
+ {
+  "design": "mlp_fit",
+  "source": "mine",
+  "yosys_lut4": 1938,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.8,
+  "nextpnr_ns": 23.21
+ },
+ {
+  "design": "sha256",
+  "source": "M16.4",
+  "yosys_lut4": 2301,
+  "device_lut4": 24288,
+  "model_phase_ns": 20.2,
+  "nextpnr_ns": 12.0
+ },
+ {
+  "design": "matmul8_loop",
+  "source": "M16.4",
+  "yosys_lut4": 2503,
+  "device_lut4": 24288,
+  "model_phase_ns": 19.8,
+  "nextpnr_ns": 18.04
+ },
+ {
+  "design": "float_newton",
+  "source": "M16.4",
+  "yosys_lut4": 3210,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.8,
+  "nextpnr_ns": 30.28
+ },
+ {
+  "design": "ml_float16",
+  "source": "M16.4",
+  "yosys_lut4": 3293,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.5,
+  "nextpnr_ns": 24.55
+ },
+ {
+  "design": "fft32_loop",
+  "source": "M16.4",
+  "yosys_lut4": 4531,
+  "device_lut4": 24288,
+  "model_phase_ns": 16.4,
+  "nextpnr_ns": 18.81
+ },
+ {
+  "design": "ml_float16_norm",
+  "source": "M16.4",
+  "yosys_lut4": 5363,
+  "device_lut4": 24288,
+  "model_phase_ns": 35.0,
+  "nextpnr_ns": 39.43
+ },
+ {
+  "design": "aes128",
+  "source": "M16.4",
+  "yosys_lut4": 5675,
+  "device_lut4": 24288,
+  "model_phase_ns": 19.5,
+  "nextpnr_ns": 13.65
+ },
+ {
+  "design": "riscv",
+  "source": "M16.4",
+  "yosys_lut4": 5836,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.5,
+  "nextpnr_ns": 20.88
+ },
+ {
+  "design": "ocr8_jax",
+  "source": "mine",
+  "yosys_lut4": 6026,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.0,
+  "nextpnr_ns": 37.0
+ },
+ {
+  "design": "ocr8_cnn",
+  "source": "mine",
+  "yosys_lut4": 6039,
+  "device_lut4": 24288,
+  "model_phase_ns": 33.9,
+  "nextpnr_ns": 32.57
+ },
+ {
+  "design": "bitonic32_loop",
+  "source": "M16.4",
+  "yosys_lut4": 6152,
+  "device_lut4": 24288,
+  "model_phase_ns": 18.0,
+  "nextpnr_ns": 18.68
+ },
+ {
+  "design": "fft64_loop",
+  "source": "M16.4",
+  "yosys_lut4": 7447,
+  "device_lut4": 24288,
+  "model_phase_ns": 25.0,
+  "nextpnr_ns": 26.34
+ },
+ {
+  "design": "ocr8_cnn4",
+  "source": "mine",
+  "yosys_lut4": 7869,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.1,
+  "nextpnr_ns": 37.68
+ },
+ {
+  "design": "tiny_transformer",
+  "source": "M16.4",
+  "yosys_lut4": 9712,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.8,
+  "nextpnr_ns": 44.94
+ },
+ {
+  "design": "seq_lstm",
+  "source": "mine",
+  "yosys_lut4": 11296,
+  "device_lut4": 24288,
+  "model_phase_ns": 27.9,
+  "nextpnr_ns": 33.05
+ },
+ {
+  "design": "seq_lstm_uncrowded",
+  "source": "mine",
+  "yosys_lut4": 11251,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.9,
+  "nextpnr_ns": 44.78
+ },
+ {
+  "design": "tiny_transformer",
+  "source": "M16.14",
+  "yosys_lut4": 9395,
+  "device_lut4": 24288,
+  "model_phase_ns": 27.5,
+  "nextpnr_ns": 41.43
+ },
+ {
+  "design": "matmul4_fit (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 1300,
+  "device_lut4": 24288,
+  "model_phase_ns": 17.6,
+  "nextpnr_ns": 17.84
+ },
+ {
+  "design": "mlp_fit (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 2026,
+  "device_lut4": 24288,
+  "model_phase_ns": 32.4,
+  "nextpnr_ns": 24.2
+ },
+ {
+  "design": "ocr8_jax (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 5858,
+  "device_lut4": 24288,
+  "model_phase_ns": 25.7,
+  "nextpnr_ns": 29.07
+ },
+ {
+  "design": "ocr8_cnn (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 5981,
+  "device_lut4": 24288,
+  "model_phase_ns": 26.4,
+  "nextpnr_ns": 29.56
+ },
+ {
+  "design": "ocr8_cnn4 (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 7809,
+  "device_lut4": 24288,
+  "model_phase_ns": 23.1,
+  "nextpnr_ns": 36.25
+ },
+ {
+  "design": "seq_lstm (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 11544,
+  "device_lut4": 24288,
+  "model_phase_ns": 20.3,
+  "nextpnr_ns": 24.82
+ },
+ {
+  "design": "tiny_transformer (round 2)",
+  "source": "M16.14 round 2",
+  "yosys_lut4": 9190,
+  "device_lut4": 24288,
+  "model_phase_ns": 21.2,
+  "nextpnr_ns": 29.01
+ },
+ {
+  "design": "matmul4_fit (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 1300,
+  "device_lut4": 24288,
+  "model_phase_ns": 17.6,
+  "nextpnr_ns": 17.84
+ },
+ {
+  "design": "mlp_fit (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 1958,
+  "device_lut4": 24288,
+  "model_phase_ns": 34.3,
+  "nextpnr_ns": 22.68
+ },
+ {
+  "design": "ocr8_jax (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 6189,
+  "device_lut4": 24288,
+  "model_phase_ns": 28.6,
+  "nextpnr_ns": 31.7
+ },
+ {
+  "design": "ocr8_cnn (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 6044,
+  "device_lut4": 24288,
+  "model_phase_ns": 29.0,
+  "nextpnr_ns": 31.59
+ },
+ {
+  "design": "ocr8_cnn4 (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 7777,
+  "device_lut4": 24288,
+  "model_phase_ns": 25.8,
+  "nextpnr_ns": 38.61
+ },
+ {
+  "design": "seq_lstm (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 11219,
+  "device_lut4": 24288,
+  "model_phase_ns": 21.6,
+  "nextpnr_ns": 26.8
+ },
+ {
+  "design": "tiny_transformer (round 1)",
+  "source": "M16.14 round 1",
+  "yosys_lut4": 9158,
+  "device_lut4": 24288,
+  "model_phase_ns": 22.6,
+  "nextpnr_ns": 32.14
+ },
+ {
+  "design": "ocr8_jax (round 3)",
+  "source": "M16.14 round 3",
+  "yosys_lut4": 6030,
+  "device_lut4": 24288,
+  "model_phase_ns": 24.2,
+  "nextpnr_ns": 29.39
+ },
+ {
+  "design": "ocr8_cnn (round 3)",
+  "source": "M16.14 round 3",
+  "yosys_lut4": 5901,
+  "device_lut4": 24288,
+  "model_phase_ns": 25.2,
+  "nextpnr_ns": 29.27
+ },
+ {
+  "design": "ocr8_cnn4 (round 3)",
+  "source": "M16.14 round 3",
+  "yosys_lut4": 7667,
+  "device_lut4": 24288,
+  "model_phase_ns": 22.8,
+  "nextpnr_ns": 37.02
+ },
+ {
+  "design": "seq_lstm (round 3)",
+  "source": "M16.14 round 3",
+  "yosys_lut4": 11434,
+  "device_lut4": 24288,
+  "model_phase_ns": 19.0,
+  "nextpnr_ns": 23.24
+ },
+ {
+  "design": "tiny_transformer (round 3)",
+  "source": "M16.14 round 3",
+  "yosys_lut4": 9085,
+  "device_lut4": 24288,
+  "model_phase_ns": 20.4,
+  "nextpnr_ns": 30.58
+ }
+]

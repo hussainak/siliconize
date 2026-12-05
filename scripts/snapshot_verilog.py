@@ -7,10 +7,11 @@
     python scripts/snapshot_verilog.py build/snapshot_after.json --compare build/snapshot_before.json
 
 Every public function of the test program modules, the examples and the benchmarks is compiled through the
-command line (in-process) in three variants: default, ``--clock 50MHz`` and ``--board mojo_v3`` (without the
-default check chain: only generation is hashed).  The SHA-256
+command line (in-process) in five variants: default, ``--clock 50MHz``, ``--board mojo_v3`` (Spartan-6) and ``--board icebreaker`` /
+``ulx3s_25f`` (iCE40 and ECP5, the delay models of the open flows), without the
+default check chain: only generation is hashed.  The SHA-256
 of every file written (Verilog, testbench, vectors, board wrapper, host layout JSON, board testbench, build
-scripts) and of the console output goes into the JSON file.  A design or variant that legitimately fails to
+scripts; not the tools' logs, which hold their run times) and of the console output goes into the JSON file.  A design or variant that legitimately fails to
 compile is recorded with its exit code and the hash of its error message.
 
 ``--ignore-src-comments`` hashes the files without the Python source comments (``// file.py:line``,
@@ -35,7 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = [f"tests/{n}.py" for n in ("programs", "seq_programs", "fixed_programs", "sched_programs",
                                      "pipe_programs", "stream_programs", "numpy_programs")]
-VARIANTS = {"default": [], "clock50": ["--clock", "50MHz"], "board": ["--board", "mojo_v3"]}
+VARIANTS = {"default": [], "clock50": ["--clock", "50MHz"], "board": ["--board", "mojo_v3"],
+            "ice40": ["--board", "icebreaker"], "ecp5": ["--board", "ulx3s_25f"]}   # (the open families: their delay models)
 
 
 def sha(data: bytes) -> str:
@@ -95,7 +97,7 @@ def run_one(task: tuple[str, str, str, bool]) -> tuple[str, dict]:
             code = exc.code
         except Exception as exc:  # noqa: BLE001  a crash is a result too
             code = f"crash {type(exc).__name__}: {exc}"
-        files = {p.name: sha(content(p)) for p in sorted(Path("o").glob("*")) if p.is_file()} if Path("o").exists() else {}
+        files = {p.name: sha(content(p)) for p in sorted(Path("o").glob("*")) if p.is_file() and p.suffix != ".log"} if Path("o").exists() else {}
         console = sha((out.getvalue() + "\n--\n" + err.getvalue()).replace(str(work.parent), str(Path(src).parent)).encode())
         return key, {"exit": code, "files": files, "console": console}
 
@@ -107,11 +109,12 @@ def main() -> int:
     ap.add_argument("-j", type=int, default=4)
     ap.add_argument("--skip", action="append", default=[], help="leave out sources whose path contains this "
                     "(quick runs: --skip benchmarks; the comparison then covers only what ran)")
+    ap.add_argument("--variant", action="append", choices=list(VARIANTS), help="only these variants (default: all)")
     ap.add_argument("--ignore-src-comments", action="store_true", help="hash Verilog without the source comments")
     args = ap.parse_args()
     sys.path.insert(0, str(ROOT))
     tasks = [(str(p), top, v, args.ignore_src_comments) for p in sources() if not any(x in str(p) for x in args.skip)
-             for top in functions(p) for v in VARIANTS]
+             for top in functions(p) for v in (args.variant or VARIANTS)]
     with ProcessPoolExecutor(args.j) as pool:
         result = dict(pool.map(run_one, tasks, chunksize=4))
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +123,7 @@ def main() -> int:
     print(f"{len(result)} design x variant runs, {ok} compiled, {len(result) - ok} failed (recorded)")
     if args.compare:
         before = json.loads(args.compare.read_text())
-        bad = [k for k in sorted(set(result) if args.skip else set(before) | set(result)) if before.get(k) != result.get(k)]
+        bad = [k for k in sorted(set(result) if args.skip or args.variant else set(before) | set(result)) if before.get(k) != result.get(k)]
         for k in bad:
             print("DIFFERS:", k)
         print("IDENTICAL" if not bad else f"{len(bad)} DIFFER")

@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 
 from benchmarks import harness
-from siliconize.board_design import board_defaults
 from siliconize.tools import find_verilator
 
 np = pytest.importorskip("numpy")
@@ -215,7 +214,7 @@ def test_rtl_is_bit_exact_with_python(fmt, loops, tmp_path, monkeypatch):
     g, x = _block(seq=3, feats=2, d=4, ffn=8, mask=True) if loops else _block(seq=2, feats=2, d=2, ffn=2, classes=2, mask=True)
     fm = ml.from_graph(g, x, weight_format=fmt)
     path = fm.write(tmp_path / "net.py", "net", device=_device(monkeypatch, fm, loops))
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=3, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=3, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary
@@ -246,7 +245,8 @@ def test_example_is_accurate_and_laid_out_as_loops_for_the_board(board_transform
 
 @pytest.mark.slow
 def test_example_does_not_fit_the_small_device(board_transformer):
-    """Every stage a loop still needs about 26.7k LUTs (Yosys, measured), 4.7x the XC6SLX9's: reported with the numbers."""
+    """Every stage a loop still needs about 7.7k LUTs (Yosys, measured, without the board wrapper) and 13 DSP blocks, more than
+    the XC6SLX9's 5,720 LUTs: reported with the numbers."""
     path, _ = board_transformer
     mod = _load(ROOT / "examples/ml/train_tiny_transformer.py", "_train_tiny_transformer3")
     fm = ml.from_onnx(path.with_suffix(".onnx"), calib_x=mod.one_hot(mod.make_data(8, 1)[0]), weight_format="float16")

@@ -13,14 +13,16 @@ several layers (a residual connection) and a layer may take several tensors (``A
 Every tensor is a flat vector in row-major order; ``ModelGraph.shapes[t]`` is its shape.
 
 Layers: :class:`Dense` (with bias; on a (rows, features) tensor it is applied to every row), :class:`Conv2D`
-(:func:`Conv1D` is a Conv2D of height 1), :func:`ConvTranspose2D` (a :class:`ZeroStuff` and a Conv2D), :class:`Upsample`,
+(:func:`Conv1D` is a Conv2D of height 1; ``groups``, ``dilation``), :func:`ConvTranspose2D` (a :class:`ZeroStuff` and a Conv2D), :class:`Upsample`,
 :class:`LSTM` and :class:`GRU` (one layer over a flat sequence), :class:`MaxPool`, :class:`AvgPool`, :class:`Flatten`, :class:`ReLU`,
 :class:`Identity` and a last :class:`Argmax`; for transformers :class:`Add` and :class:`Mul` (of two activations,
 or of an activation and a constant), :class:`MatMul` (of two activations), :class:`Transpose`, :class:`Reshape`,
 :class:`Concat`, :class:`Slice` (a Split is several Slices) and :class:`Gather` (a token-embedding table indexed by
 the integer model input); on vectors also :class:`Activation` (sigmoid, tanh, GELU, SiLU, ...: one lookup-table
 layer), :class:`LayerNorm`, :class:`RMSNorm` (on every row of a sequence) and :class:`Softmax` (over any axis, with a
-mask: attention scores). :func:`attention` builds scaled dot-product attention from them.
+mask: attention scores). :func:`attention` builds scaled dot-product attention from them. Two composites,
+:class:`GroupNorm` and :class:`Bidirectional` (a recurrent layer in both time directions), are replaced by the layers
+they are made of when the :class:`ModelGraph` is built (:class:`Flip` reverses an axis, for the backward direction).
 BatchNorm is not a layer: :func:`fold_batchnorm` folds it into the Dense/Conv2D before it at import.
 """
 
@@ -276,6 +278,61 @@ class RMSNorm(Layer):
         return f"RMSNorm({len(self.weight)})"
 
 
+@dataclass
+class GroupNorm(Layer):
+    """``y = weight * (x - mean) / sqrt(var + eps) + bias`` per group: the channels (the first axis of the tensor)
+    are split into ``groups`` runs of consecutive channels and every group is normalized over all its channels and
+    positions; ``weight`` and ``bias`` are per channel. A composite: :class:`ModelGraph` expands it into a
+    :class:`LayerNorm` over every group (a group is one row) and, where they are not 1 / 0, a per-channel
+    :class:`Mul` and :class:`Add`. ``groups`` = channels is an instance norm, ``groups`` = 1 a norm over the whole tensor."""
+
+    groups: int
+    weight: np.ndarray | None = None
+    bias: np.ndarray | None = None
+    eps: float = 1e-5
+
+    def __post_init__(self):
+        self.groups = int(self.groups)
+        if self.groups < 1:
+            raise UnsupportedLayer("GroupNorm needs at least one group")
+        self.weight, self.bias = (None if v is None else np.asarray(v, dtype=np.float64).reshape(-1)
+                                  for v in (self.weight, self.bias))
+
+    def out_shape(self, shape):
+        c = shape[0]
+        if c % self.groups or any(v is not None and v.shape != (c,) for v in (self.weight, self.bias)):
+            raise UnsupportedLayer(f"{self.describe()}: needs {c} channels divisible by the groups, with one scale and "
+                                   f"offset per channel (the tensor is {'x'.join(map(str, shape))})")
+        return tuple(shape)
+
+    def forward(self, x):
+        shape = self.in_shapes[0]
+        c = shape[0]
+        y = x.reshape(len(x), self.groups, -1)
+        y = ((y - y.mean(axis=-1, keepdims=True)) / np.sqrt(y.var(axis=-1, keepdims=True) + self.eps)).reshape(len(x), c, -1)
+        if self.weight is not None:
+            y = y * self.weight[None, :, None]
+        if self.bias is not None:
+            y = y + self.bias[None, :, None]
+        return y.reshape(len(x), -1)
+
+    def expand(self, put, src):
+        """The layers of this one, appended with ``put(layer, *tensors)`` (it returns the new tensor number)."""
+        shape = self.in_shapes[0]
+        n = int(np.prod(shape)) // self.groups
+        t = put(LayerNorm(np.ones(n), np.zeros(n), self.eps), put(Reshape((self.groups, n)), src))
+        t = put(Reshape(shape), t)
+        per_channel = (shape[0],) + (1,) * (len(shape) - 1)
+        if self.weight is not None and np.any(self.weight != 1):
+            t = put(Mul(self.weight.reshape(per_channel)), t)
+        if self.bias is not None and np.any(self.bias != 0):
+            t = put(Add(self.bias.reshape(per_channel)), t)
+        return t
+
+    def describe(self):
+        return f"GroupNorm({self.groups} groups)"
+
+
 def fold_batchnorm(layers, mean, var, gamma, beta, eps):
     """Fold an inference-mode BatchNorm into the Dense/Conv2D that is the last of ``layers`` (no hardware).
 
@@ -304,19 +361,35 @@ def _pair(v, name):
     return v
 
 
-def _windows(x, shape, kh, kw, sh, sw):
-    """Sliding windows of a batch of flat feature maps: shape (N, C, OH, OW, kh, kw)."""
+def _windows(x, shape, kh, kw, sh, sw, dh=1, dw=1):
+    """Sliding windows of a batch of flat feature maps: shape (N, C, OH, OW, kh, kw). With a dilation (dh, dw) the
+    ``kh`` x ``kw`` taps are spread: a window spans ``(kh - 1) * dh + 1`` rows and ``(kw - 1) * dw + 1`` columns."""
     c, h, w = shape
     maps = x.reshape(-1, c, h, w)
-    win = np.lib.stride_tricks.sliding_window_view(maps, (kh, kw), axis=(2, 3))
-    return win[:, :, ::sh, ::sw]
+    win = np.lib.stride_tricks.sliding_window_view(maps, ((kh - 1) * dh + 1, (kw - 1) * dw + 1), axis=(2, 3))
+    return win[:, :, ::sh, ::sw, ::dh, ::dw]
+
+
+def conv_sums(win, weight, groups):
+    """The sums of a convolution: windows (N, C, OH, OW, kh, kw) and a weight (O, C // groups, kh, kw) -> (N, O, OH, OW).
+    Output channel ``o`` reads the ``C // groups`` input channels of group ``o // (O // groups)``. Works on floats and
+    on integers (the quantized layer)."""
+    if groups == 1:
+        return np.einsum("ncrsyx,ocyx->nors", win, weight)
+    n, c, oh, ow, kh, kw = win.shape
+    o = weight.shape[0]
+    y = np.einsum("ngcrsyx,gocyx->ngors", win.reshape(n, groups, c // groups, oh, ow, kh, kw),
+                  weight.reshape(groups, o // groups, c // groups, kh, kw))
+    return y.reshape(n, o, oh, ow)
 
 
 @dataclass
 class Conv2D(Layer):
-    """``y[o] = bias[o] + sum_{i,dy,dx} weight[o,i,dy,dx] * x[i, sy*r+dy-py, sx*c+dx-px]``, zero padding.
+    """``y[o] = bias[o] + sum_{i,dy,dx} weight[o,i,dy,dx] * x[g*C/G + i, sy*r+ey*dy-py, sx*c+ex*dx-px]``, zero padding,
+    ``g = o // (out_channels / groups)`` the group of output ``o``, ``(ey, ex)`` the dilation (the taps are spread).
 
-    ``weight`` is (out_channels, in_channels, kh, kw), like PyTorch/ONNX.
+    ``weight`` is (out_channels, in_channels / groups, kh, kw), like PyTorch/ONNX. ``groups`` > 1 is a grouped
+    convolution; ``groups`` = in_channels a depthwise one.
     """
 
     weight: np.ndarray
@@ -324,6 +397,8 @@ class Conv2D(Layer):
     stride: tuple = (1, 1)
     padding: tuple = (0, 0)
     in_shape: tuple | None = field(default=None, repr=False)
+    groups: int = 1
+    dilation: tuple = (1, 1)
 
     def __post_init__(self):
         self.weight = np.asarray(self.weight, dtype=np.float64)
@@ -333,21 +408,30 @@ class Conv2D(Layer):
         if self.bias.shape != (self.weight.shape[0],):
             raise UnsupportedLayer(f"Conv2D bias shape {self.bias.shape} does not match {self.weight.shape[0]} channels")
         self.stride, self.padding = _pair(self.stride, "stride"), _pair(self.padding, "padding")
-        if min(self.stride) < 1 or min(self.padding) < 0:
-            raise UnsupportedLayer("Conv2D needs stride >= 1 and padding >= 0")
+        self.dilation = _pair(self.dilation, "dilation")
+        if min(self.stride) < 1 or min(self.padding) < 0 or min(self.dilation) < 1:
+            raise UnsupportedLayer("Conv2D needs stride >= 1, dilation >= 1 and padding >= 0")
+        self.groups = int(self.groups)
+        if self.groups < 1 or self.weight.shape[0] % self.groups:
+            raise UnsupportedLayer(f"Conv2D with {self.weight.shape[0]} output channels cannot have {self.groups} groups")
 
     @property
     def kernel(self) -> tuple:
         return self.weight.shape[2:]
 
+    @property
+    def extent(self) -> tuple:
+        """Rows and columns a window spans: the taps spread by the dilation."""
+        return tuple((k - 1) * d + 1 for k, d in zip(self.kernel, self.dilation))
+
     def out_shape(self, shape):
         c, h, w = shape
-        if c != self.weight.shape[1]:
-            raise UnsupportedLayer(f"{self.describe()} expects {self.weight.shape[1]} input channels, got {c}")
-        (kh, kw), (sh, sw), (ph, pw) = self.kernel, self.stride, self.padding
+        if c != self.weight.shape[1] * self.groups:
+            raise UnsupportedLayer(f"{self.describe()} expects {self.weight.shape[1] * self.groups} input channels, got {c}")
+        (kh, kw), (sh, sw), (ph, pw) = self.extent, self.stride, self.padding
         oh, ow = (h + 2 * ph - kh) // sh + 1, (w + 2 * pw - kw) // sw + 1
         if oh < 1 or ow < 1:
-            raise UnsupportedLayer(f"{self.describe()}: the {kh}x{kw} kernel does not fit a {h}x{w} input")
+            raise UnsupportedLayer(f"{self.describe()}: the {kh}x{kw} kernel window does not fit a {h}x{w} input")
         return self.weight.shape[0], oh, ow
 
     def forward(self, x):
@@ -355,22 +439,25 @@ class Conv2D(Layer):
         (ph, pw) = self.padding
         maps = x.reshape(-1, c, h, w)
         maps = np.pad(maps, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
-        win = _windows(maps.reshape(len(maps), -1), (c, h + 2 * ph, w + 2 * pw), *self.kernel, *self.stride)
-        y = np.einsum("ncrsyx,ocyx->nors", win, self.weight) + self.bias[None, :, None, None]
+        win = _windows(maps.reshape(len(maps), -1), (c, h + 2 * ph, w + 2 * pw), *self.kernel, *self.stride, *self.dilation)
+        y = conv_sums(win, self.weight, self.groups) + self.bias[None, :, None, None]
         return y.reshape(len(y), -1)
 
     def describe(self):
         o, i, kh, kw = self.weight.shape
-        return f"Conv2D({i} -> {o}, {kh}x{kw}" + (f", stride {self.stride}" if self.stride != (1, 1) else "") + \
-            (f", padding {self.padding}" if self.padding != (0, 0) else "") + ")"
+        return f"Conv2D({i * self.groups} -> {o}, {kh}x{kw}" + (f", stride {self.stride}" if self.stride != (1, 1) else "") + \
+            (f", padding {self.padding}" if self.padding != (0, 0) else "") + \
+            (f", dilation {self.dilation}" if self.dilation != (1, 1) else "") + \
+            (f", {self.groups} groups" if self.groups != 1 else "") + ")"
 
 
-def Conv1D(weight, bias=None, stride=1, padding=0) -> Conv2D:
-    """A 1-D convolution is a Conv2D on a (channels, 1, length) map; ``weight`` is (out, in, k)."""
+def Conv1D(weight, bias=None, stride=1, padding=0, groups=1, dilation=1) -> Conv2D:
+    """A 1-D convolution is a Conv2D on a (channels, 1, length) map; ``weight`` is (out, in / groups, k)."""
     weight = np.asarray(weight, dtype=np.float64)
     if weight.ndim != 3:
         raise UnsupportedLayer(f"Conv1D weight must be 3-D (out, in, k), got shape {weight.shape}")
-    return Conv2D(weight[:, :, None, :], bias, (1, int(stride)), (0, int(padding)))
+    return Conv2D(weight[:, :, None, :], bias, (1, int(stride)), (0, int(padding)), groups=groups,
+                  dilation=(1, int(dilation)))
 
 
 @dataclass
@@ -504,6 +591,24 @@ class Slice(_Reindex):
 
     def describe(self):
         return f"Slice(axis {self.axis}, {self.start}:{self.stop})"
+
+
+@dataclass
+class Flip(_Reindex):
+    """``np.flip(x, axis)`` of a tensor without batch axis (the time reversal of a bidirectional recurrent layer)."""
+    axis: int = 0
+
+    def out_shape(self, shape):
+        if not -len(shape) <= self.axis < len(shape):
+            raise UnsupportedLayer(f"Flip axis {self.axis} does not fit a tensor of shape {tuple(shape)}")
+        return tuple(shape)
+
+    def index(self):
+        shape = self.in_shapes[0]
+        return np.flip(np.arange(int(np.prod(shape))).reshape(shape), self.axis).reshape(-1)
+
+    def describe(self):
+        return f"Flip(axis {self.axis})"
 
 
 @dataclass
@@ -733,6 +838,54 @@ class GRU(_Recurrent):
         return (1.0 - z) * np.tanh(npre) + z * h
 
 
+@dataclass
+class Bidirectional(Layer):
+    """A bidirectional recurrent layer: ``forward_layer`` reads the sequence in time order, ``backward_layer`` (the
+    same kind and sizes, its own weights) reads it reversed; the outputs are concatenated per step (``sequence``: a
+    (steps, 2 * hidden) tensor) or are the two last states (``2 * hidden`` values: the forward one after the last step,
+    the backward one after the first step). A composite: :class:`ModelGraph` expands it into the two :class:`LSTM` /
+    :class:`GRU` layers, a :class:`Flip` of the time axis before the backward one (and after it when it returns a
+    sequence) and a :class:`Concat`."""
+
+    forward_layer: _Recurrent
+    backward_layer: _Recurrent
+
+    def __post_init__(self):
+        f, b = self.forward_layer, self.backward_layer
+        if type(f) is not type(b) or (f.steps, f.features, f.hidden) != (b.steps, b.features, b.hidden):
+            raise UnsupportedLayer(f"Bidirectional needs two layers of one kind and size, got {f.describe()} and {b.describe()}")
+        self.sequence = f.sequence
+
+    steps = property(lambda self: self.forward_layer.steps)
+    features = property(lambda self: self.forward_layer.features)
+    hidden = property(lambda self: self.forward_layer.hidden)
+    in_features = property(lambda self: self.forward_layer.in_features)
+
+    @property
+    def sequence(self) -> bool:
+        return self.forward_layer.sequence
+
+    @sequence.setter
+    def sequence(self, value):                    # the front ends decide it after the layer is built
+        self.forward_layer.sequence = self.backward_layer.sequence = bool(value)
+
+    def out_shape(self, shape):
+        return (self.steps, 2 * self.hidden) if self.sequence else (2 * self.hidden,)
+
+    def expand(self, put, src):
+        """The layers of this one, appended with ``put(layer, *tensors)`` (it returns the new tensor number)."""
+        steps, hidden = self.steps, self.hidden
+        ahead = put(self.forward_layer, src)
+        behind = put(self.backward_layer, put(Flip(0), put(Reshape((steps, self.features)), src)))
+        if not self.sequence:
+            return put(Concat(-1), ahead, behind)
+        ahead, behind = put(Reshape((steps, hidden)), ahead), put(Reshape((steps, hidden)), behind)
+        return put(Concat(-1), ahead, put(Flip(0), behind))
+
+    def describe(self):
+        return f"Bidirectional({self.forward_layer.describe()})"
+
+
 # -- resampling of feature maps ----------------------------------------------------------------
 TAP_BITS = 16                     # fractional bits of the weights of one tap (they sum to 1 << TAP_BITS)
 
@@ -893,8 +1046,10 @@ def ConvTranspose1D(weight, bias=None, stride=1, padding=0, output_padding=0) ->
 
 
 SUPPORTED = (Dense, ReLU, Activation, Identity, Argmax, Conv2D, MaxPool, AvgPool, Flatten, Softmax, LayerNorm, RMSNorm, LSTM,
-             GRU, Upsample, ZeroStuff, Reshape, Transpose, Slice, Concat, Add, Mul, MatMul, Gather)
-GRAPH_OPS = (Reshape, Transpose, Slice, Concat, Add, Mul, MatMul, Gather)      # the layers beyond a plain chain
+             GRU, Upsample, ZeroStuff, Reshape, Transpose, Slice, Flip, Concat, Add, Mul, MatMul, Gather, GroupNorm,
+             Bidirectional)
+GRAPH_OPS = (Reshape, Transpose, Slice, Flip, Concat, Add, Mul, MatMul, Gather)      # the layers beyond a plain chain
+COMPOSITES = (GroupNorm, Bidirectional)         # layers ModelGraph replaces by the layers they are made of
 ALIASES = (Flatten, Reshape)                                                  # change the shape, not the values
 
 
@@ -928,6 +1083,30 @@ def attention(put, q, k, v, q_shape, scale=None, mask=None):
     kt = put(Transpose([*range(rank - 2), rank - 1, rank - 2]), k)
     scores = put(MatMul(alpha=float(1 / math.sqrt(q_shape[-1]) if scale is None else scale)), q, kt)
     return put(MatMul(), put(Softmax(-1, mask), scores), v)
+
+
+def fold_bias_after_reshape(layers, c, shape) -> bool:
+    """Fold the constant ``c`` (broadcast to ``shape``, the output of the last layer, with its batch axis) into the bias of
+    the ``Dense`` before a final ``Reshape`` that only splits its features (a ``DenseGeneral`` / Keras ``EinsumDense``: the
+    converters write the bias as a separate ``Add``). True when ``c`` is one value per feature, so nothing is left to add."""
+    if len(layers) < 2 or not isinstance(layers[-1], Reshape) or not isinstance(layers[-2], Dense):
+        return False
+    dense = layers[-2]
+    cols = np.broadcast_to(np.asarray(c, dtype=np.float64), shape).reshape(-1, dense.weight.shape[0])
+    if not np.all(cols == cols[0]):
+        return False
+    dense.bias = dense.bias + cols[0]
+    return True
+
+
+def split_heads(put, t, steps, heads, d):
+    """(steps, heads * d) -> (heads, steps, d) as graph layers (a single head stays as it is)."""
+    return t if heads == 1 else put(Transpose((1, 0, 2)), put(Reshape((steps, heads, d)), t))
+
+
+def merge_heads(put, t, steps, heads, d):
+    """(heads, steps, d) -> (steps, heads * d): the inverse of :func:`split_heads`."""
+    return t if heads == 1 else put(Reshape((steps, heads * d)), put(Transpose((1, 0, 2)), t))
 
 
 def _fuse_attention(layers):
@@ -989,6 +1168,24 @@ class ModelGraph:
     def __post_init__(self):
         self.layers = _fuse_attention(self._without_identities(self.layers))
         self.validate()
+        if any(isinstance(l, COMPOSITES) for l in self.layers):
+            self.layers = self._expanded(self.layers)       # their shapes are known now
+            self.validate()
+
+    @staticmethod
+    def _expanded(layers):
+        """The layers with every composite (:data:`COMPOSITES`) replaced by the layers it is made of."""
+        out, tensor = [], {0: 0}
+
+        def put(layer, *tensors):
+            layer.src = None if tensors == (len(out),) else tensors
+            out.append(layer)
+            return len(out)
+
+        for k, layer in enumerate(layers):
+            srcs = tuple(tensor[t] for t in (layer.src if layer.src is not None else (k,)))
+            tensor[k + 1] = layer.expand(put, *srcs) if isinstance(layer, COMPOSITES) else put(layer, *srcs)
+        return out
 
     @staticmethod
     def _without_identities(layers):
@@ -1051,11 +1248,13 @@ class ModelGraph:
                 else:
                     raise UnsupportedLayer(
                         f"layer {i} ({layer.describe()}) expects {layer.in_features} inputs but receives {width}")
-            elif isinstance(layer, (LSTM, GRU)):
+            elif isinstance(layer, (LSTM, GRU, Bidirectional)):
                 if int(np.prod(shape)) != layer.in_features:
                     raise UnsupportedLayer(f"layer {i} ({layer.describe()}) expects {layer.in_features} inputs "
                                            f"({layer.steps} steps of {layer.features}) but receives {int(np.prod(shape))}")
-                shape = (layer.out_features,)
+                shape = layer.out_shape(shape) if isinstance(layer, Bidirectional) else (layer.out_features,)
+            elif isinstance(layer, GroupNorm):
+                shape = layer.out_shape(shape)
             elif isinstance(layer, (Conv2D, MaxPool, AvgPool, Upsample, ZeroStuff)):
                 if len(shape) != 3:
                     raise UnsupportedLayer(f"layer {i} ({layer.describe()}) needs an image input (channels, height, "
@@ -1076,7 +1275,7 @@ class ModelGraph:
         for t, n in enumerate(self.uses[:-1]):
             if n == 0:
                 raise UnsupportedLayer(f"tensor {t} is never used: every layer must contribute to the output")
-        if not any(isinstance(l, (Dense, LSTM, GRU)) for l in self.layers):
+        if not any(isinstance(l, (Dense, LSTM, GRU, Bidirectional)) for l in self.layers):
             raise UnsupportedLayer("the model has no Dense/Linear layer")
         self.out_features = int(np.prod(shape))
         embeds = [isinstance(self.layers[i], Gather) for i in users]
@@ -1125,17 +1324,17 @@ class ModelGraph:
             w = first.weight / std
             layers[0] = Dense(w, first.bias - w @ mean)
             layers[0].src = first.src
-        elif isinstance(first, Conv2D):
+        elif isinstance(first, Conv2D) and first.groups == 1:
             cin = first.weight.shape[1]
             mean = np.broadcast_to(np.asarray(mean, dtype=np.float64).reshape(-1), (cin,))
             std = np.broadcast_to(np.asarray(std, dtype=np.float64).reshape(-1), (cin,))
             if max(first.padding) and np.any(mean != 0):
                 raise UnsupportedLayer("a nonzero input mean cannot be folded into a padded convolution")
             w = first.weight / std[None, :, None, None]
-            layers[0] = Conv2D(w, first.bias - np.einsum("oiyx,i->o", w, mean), first.stride, first.padding)
+            layers[0] = Conv2D(w, first.bias - np.einsum("oiyx,i->o", w, mean), first.stride, first.padding, dilation=first.dilation)
             layers[0].src = first.src
         else:
-            raise UnsupportedLayer("input normalization can only be folded into a leading Dense or Conv2D layer")
+            raise UnsupportedLayer("input normalization can only be folded into a leading Dense or ungrouped Conv2D layer")
         return ModelGraph(layers, self.in_features, self.source, self.notes + ["input normalization folded into layer 0"],
                           self.in_shape, self.class_names)
 

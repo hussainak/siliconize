@@ -4,16 +4,18 @@
 
 Supported operators: ``Gemm``, ``MatMul`` (by a constant matrix, or of two activations; + ``Add`` of a constant bias),
 ``Add`` / ``Sub`` / ``Mul`` (of two activations, or of an activation and a constant), ``Conv`` (1-D and 2-D, symmetric
-padding, ``group = 1``, no dilation), ``MaxPool``, ``AveragePool`` (no padding, no ``ceil_mode``), ``Relu``,
+padding, ``group``, ``dilations``), ``MaxPool``, ``AveragePool`` (no padding, no ``ceil_mode``), ``Relu``,
 ``Flatten``, ``Reshape`` (to a vector, a leading one to an image, any other keeping the batch axis first),
 ``Transpose``, ``Concat``, ``Slice``, ``Split`` (the batch axis stays first and untouched), ``Gather`` (a constant
 embedding table indexed by the integer model input), the lookup-table nonlinearities ``Sigmoid``, ``Tanh``, ``Gelu``
 (both forms), ``HardSigmoid``, ``HardSwish``, ``LeakyRelu``, ``Elu``, ``Clip`` (ReLU6) and ``Exp``
-(:class:`Activation`), ``Identity``, ``Dropout``, ``Squeeze`` / ``Unsqueeze``, ``LSTM`` and ``GRU`` (forward, batch 1,
+(:class:`Activation`), ``Identity``, ``Dropout``, ``Squeeze`` / ``Unsqueeze``, ``LSTM`` and ``GRU`` (forward or ``direction="bidirectional"``, batch 1,
 default activations, no initial state or peepholes; GRU with ``linear_before_reset=1``; output ``Y`` = every step or
 ``Y_h`` = the last), ``ConvTranspose`` (1-D and 2-D, symmetric ``pads``, no dilation or groups), ``Resize`` (nearest, linear), a leading ``Sub`` / ``Div`` by constants (input standardization, folded
 into the first layer), ``BatchNormalization`` (inference mode, folded into the ``Gemm`` / ``MatMul`` / ``Conv`` before it),
-``LayerNormalization`` and ``RMSNormalization`` over the last axis (of every row of a sequence), ``Softmax`` over any
+``LayerNormalization`` and ``RMSNormalization`` over the last axis (of every row of a sequence), ``GroupNormalization`` and
+``InstanceNormalization`` (PyTorch exports a ``GroupNorm`` as a ``Reshape``, ``InstanceNormalization``, ``Reshape``, ``Mul``, ``Add``
+chain: that works as it is), ``Softmax`` over any
 axis (attention scores) and the opset-23 ``Attention`` operator, a last ``ArgMax``. Tensors are tracked without their
 size-1 axes (the batch axis of 1 that exporters move around attention), and constant computations (shape arithmetic
 around a reshape or a scale) are folded first (:func:`_fold_constants`). In a QDQ graph (``onnxruntime.quantization``, ``quantize_static`` with ``QuantFormat.QDQ``) a
@@ -27,10 +29,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from .graph import (GRU, LSTM, Activation, Add, Argmax, AvgPool, Concat, Conv1D, Conv2D, ConvTranspose1D, ConvTranspose2D,
-                    Dense, Gather, Identity, LayerNorm, MatMul, MaxPool, ModelGraph, Mul, ReLU, Reshape, RMSNorm, Slice,
-                    Softmax, Transpose, UnsupportedLayer, Upsample, attention, fold_batchnorm, mask_from_additive,
-                    squeezed, squeezed_axis, squeezed_perm)
+from .graph import (GRU, LSTM, Activation, Add, Argmax, AvgPool, Bidirectional, Concat, Conv1D, Conv2D, ConvTranspose1D,
+                    ConvTranspose2D, Dense, Gather, GroupNorm, Identity, LayerNorm, MatMul, MaxPool, ModelGraph, Mul, ReLU,
+                    Reshape, RMSNorm, Slice, Softmax, Transpose, UnsupportedLayer, Upsample, attention, fold_batchnorm,
+                    mask_from_additive, merge_heads, split_heads, squeezed, squeezed_axis, squeezed_perm)
 
 
 def _attrs(node):
@@ -174,9 +176,7 @@ def _attention(node, a, ins, shapes, consts, version, put) -> int:
     tq, tk = qs[-2] if len(qs) == 4 else qs[1], ks[-2] if len(qs) == 4 else ks[1]
     if len(qs) == 3:                                   # (1, T, heads * d) -> (heads, T, d)
         def split(t, shape):
-            if heads == 1:
-                return t
-            return put(Transpose((1, 0, 2)), put(Reshape((shape[1], heads, shape[2] // heads)), t))
+            return split_heads(put, t, shape[1], heads, shape[2] // heads)
         q, k, v = split(q, qs), split(k, ks), split(v, vs)
     excluded = np.triu(np.ones((tq, tk), dtype=bool), 1) if a.get("is_causal", 0) else np.zeros((tq, tk), dtype=bool)
     if len(ins) > 3:
@@ -194,7 +194,7 @@ def _attention(node, a, ins, shapes, consts, version, put) -> int:
     out = attention(put, q, k, v, (*scores[:-2], tq, d) if heads > 1 else (tq, d), a.get("scale"),
                     np.broadcast_to(excluded, scores).reshape(squeezed(scores)))
     if len(qs) == 3 and heads > 1:                     # (heads, T, d) -> (1, T, heads * d)
-        out = put(Reshape((tq, heads * (shapes[ins[2]][2] // heads))), put(Transpose((1, 0, 2)), out))
+        out = merge_heads(put, out, tq, heads, shapes[ins[2]][2] // heads)
     return out
 
 
@@ -206,29 +206,32 @@ def _recurrent(node, a, consts, steps, used):
     op = node.op_type
     ins = list(node.input) + [""] * 8
     n_gates = len(_GATE_ORDER[op])
-    if _text(a.get("direction", b"forward")) != "forward" or any(ins[3 + k] for k in (1, 2, 3, 4)) or \
+    direction = _text(a.get("direction", b"forward"))
+    if direction not in ("forward", "bidirectional") or any(ins[3 + k] for k in (1, 2, 3, 4)) or \
             "activations" in a or a.get("clip") is not None or a.get("input_forget", 0):
-        raise UnsupportedLayer(f"{op} {node.name!r}: only a forward layer with the default activations, no initial "
-                               "state, sequence_lens, peepholes or clip is supported")
+        raise UnsupportedLayer(f"{op} {node.name!r}: only a forward or bidirectional layer with the default activations, "
+                               "no initial state, sequence_lens, peepholes or clip is supported")
+    n_dir = 2 if direction == "bidirectional" else 1
     if op == "GRU" and not a.get("linear_before_reset", 0):
         raise UnsupportedLayer(f"GRU {node.name!r}: only linear_before_reset=1 (PyTorch, Keras 3) is supported")
     w, r = consts.get(ins[1]), consts.get(ins[2])
-    if w is None or r is None or w.shape[0] != 1:
-        raise UnsupportedLayer(f"{op} {node.name!r}: W and R must be constants of one direction")
+    if w is None or r is None or w.shape[0] != n_dir:
+        raise UnsupportedLayer(f"{op} {node.name!r}: W and R must be constants of {n_dir} direction(s)")
     hid = int(a["hidden_size"])
-    b = consts.get(ins[3]) if ins[3] else np.zeros((1, 2 * n_gates * hid))
+    b = consts.get(ins[3]) if ins[3] else np.zeros((n_dir, 2 * n_gates * hid))
 
     def gates(m):                       # (n_gates * hid, ...) blocks in the canonical order
         return np.concatenate([m[k * hid:(k + 1) * hid] for k in _GATE_ORDER[op]])
 
-    wb, rb = b[0, :n_gates * hid], b[0, n_gates * hid:]
     outs = list(node.output) + ["", "", ""]
     seq, last = outs[0] in used, outs[1] in used
     if outs[2] in used or seq == last:
         raise UnsupportedLayer(f"{op} {node.name!r}: use either the output sequence Y or the last state Y_h (not the "
                                "cell state, not both)")
     cls = LSTM if op == "LSTM" else GRU
-    return cls(gates(w[0]), gates(r[0]), gates(wb), gates(rb), steps=steps, sequence=seq), [outs[0] if seq else outs[1]]
+    cells = [cls(gates(w[d]), gates(r[d]), gates(b[d, :n_gates * hid]), gates(b[d, n_gates * hid:]), steps=steps, sequence=seq)
+             for d in range(n_dir)]               # direction 0 forward, 1 backward
+    return (Bidirectional(*cells) if n_dir == 2 else cells[0]), [outs[0] if seq else outs[1]]
 
 
 def _resize(node, a, consts):
@@ -364,7 +367,10 @@ def graph_from_onnx(model, input_shape=None) -> ModelGraph:
             push(layer[0], acts[0])
             pending_dense = None
             for name in layer[1]:
-                version[name] = len(layers)
+                if isinstance(layer[0], Bidirectional):          # (steps, 2, 1, hidden) / (2, 1, hidden): 2 * hidden per step
+                    drop_unit_axes(name)
+                else:
+                    version[name] = len(layers)
             continue
         if op in ("Dropout", "Identity", "QuantizeLinear", "DequantizeLinear", "Squeeze", "Unsqueeze"):
             version[out] = version[acts[0]]        # activations: fake quantization is dropped (see the docstring)
@@ -428,10 +434,11 @@ def graph_from_onnx(model, input_shape=None) -> ModelGraph:
                                        "(out, in, kh, kw)")
             n = w.ndim - 2
             strides = tuple(a.get("strides", [1] * n))
-            if any(d != 1 for d in a.get("dilations", [1] * n)) or a.get("group", 1) != 1:
-                raise UnsupportedLayer(f"Conv {node.name!r}: dilation and groups are not supported")
-            pads = _padding(node, a, w.shape[2:], strides)
-            push(Conv2D(w, b, strides, pads) if n == 2 else Conv1D(w, b, strides[0], pads[0]), x)
+            dilation = tuple(a.get("dilations", [1] * n))
+            pads = _padding(node, a, [(k - 1) * d + 1 for k, d in zip(w.shape[2:], dilation)], strides)
+            groups = int(a.get("group", 1))
+            push(Conv2D(w, b, strides, pads, groups=groups, dilation=dilation) if n == 2 else
+                 Conv1D(w, b, strides[0], pads[0], groups, dilation[0]), x)
             pending_dense = None
         elif op == "ConvTranspose":
             w = consts.get(ins[1]) if len(ins) > 1 else None
@@ -578,6 +585,21 @@ def graph_from_onnx(model, input_shape=None) -> ModelGraph:
                                        "and a single output")
             eps = a.get("epsilon", 1e-5)
             push(LayerNorm(scale, bias, eps) if op == "LayerNormalization" else RMSNorm(scale, eps), x)
+            pending_dense = None
+        elif op in ("GroupNormalization", "InstanceNormalization"):
+            scale, bias = (consts.get(ins[k]) if len(ins) > k else None for k in (1, 2))
+            if scale is None or bias is None or len(node.output) > 1 and any(node.output[1:]):
+                raise UnsupportedLayer(f"{op} {node.name!r}: needs a constant scale and bias and a single output")
+            if op == "InstanceNormalization":                              # one group per channel
+                groups = scale.size
+            else:
+                groups = int(a["num_groups"])
+                if scale.size == groups and groups != (shapes[x][1] if x in shapes else groups):
+                    scale, bias = (np.repeat(v, shapes[x][1] // groups) for v in (scale, bias))   # opset 18: per group
+                elif scale.size == groups and x not in shapes:
+                    raise UnsupportedLayer(f"{op} {node.name!r}: the shape of its input is unknown, so a scale per group "
+                                           "cannot be told from one per channel")
+            push(GroupNorm(groups, scale, bias, a.get("epsilon", 1e-5)), x)
             pending_dense = None
         elif op == "Softmax":
             axis = axis_of(node, x, a.get("axis", -1))

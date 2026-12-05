@@ -16,7 +16,6 @@ import pytest
 
 from benchmarks import harness
 from siliconize import floats
-from siliconize.board_design import board_defaults
 from siliconize.tools import find_verilator
 
 np = pytest.importorskip("numpy")
@@ -130,7 +129,7 @@ def test_iris_accuracy_report(fmt):
 def test_iris_rtl_is_bit_exact_with_python(fmt, tmp_path):
     pipe, _, (xt, *_) = _iris()
     path = ml.from_sklearn(pipe, xt, weight_format=fmt).write(tmp_path / "net.py", "net")
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=6, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=6, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary
@@ -160,7 +159,7 @@ def test_small_cnn_python_module_equals_the_numpy_reference(fmt, tmp_path):
 def test_small_cnn_float16_rtl_is_bit_exact_with_python(tmp_path):
     g, x = _small_cnn()
     path = ml.from_graph(g, x, weight_format="float16").write(tmp_path / "net.py", "net")
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=4, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=4, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary
@@ -290,7 +289,7 @@ def test_folded_cnn_python_module_equals_the_numpy_reference(fmt, tmp_path, monk
 def test_folded_iris_rtl_is_bit_exact_with_python(fmt, tmp_path):
     pipe, _, (xt, *_) = _iris()
     path = ml.from_sklearn(pipe, xt, weight_format=fmt).write(tmp_path / "net.py", "net", device=SMALL)
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=6, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=6, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary
@@ -304,7 +303,7 @@ def test_folded_conv_float16_rtl_is_bit_exact_with_python(tmp_path, monkeypatch)
     fm = ml.from_graph(g, x, weight_format="float16")
     path = fm.write(tmp_path / "net.py", "net", device=_device_for_all_loops(monkeypatch, fm))
     assert path.read_text().count("= _fconv(") == 3 and path.read_text().count("= _fpool(") == 2
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=3, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=3, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary

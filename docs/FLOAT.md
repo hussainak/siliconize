@@ -162,7 +162,7 @@ test matrix at RTL level) but were not synthesized for this table.
 ## Floats in loops: shared units
 
 In a `while`-loop design (an FSM with hardware loops) every float operation used to become its own copy of the soft-float
-logic, cut into phases for the clock: a Float32 adder is about 670 LUTs (table above), so a loop body with a few of them
+logic, cut into phases for the clock: a Float32 adder is about 550 LUTs (table above), so a loop body with a few of them
 was mostly adders. Since M14.8 the float operations of one kind and format in such a design run on **one shared unit**,
 the way multipliers do ([REFERENCE.md, scheduling](REFERENCE.md#floating-point)).
 
@@ -234,8 +234,8 @@ the bare design with the generic per-family synthesis (no wrapper; the board flo
 LUT4 counts are lower: 3,673 for the Newton design). For the Spartan-6 board (Mojo V3) the compile report's estimate
 for the whole board design (`fit`, wrapper included) of the Newton square root goes from 4,631 to 3,788 of 5,720 LUTs (66%).
 The shared-unit Newton design passes the full board flow on the Mojo V3, iCEBreaker and ULX3S: lint, RTL simulation,
-board (UART) simulation and the Yosys netlist simulation of the family's cell models against the Python vectors (ISE and the real board were
-not run).
+board (UART) simulation and the Yosys netlist simulation of the family's cell models against the Python vectors (this measurement table is Yosys-only;
+`float_newton` itself passes on the Mojo V3, see [HW_RESULTS.md](HW_RESULTS.md)).
 
 **Not changed by M14.8** (the add of M14.16 changes every float design's Verilog): combinational (non-loop) float designs, integer designs and loop designs without float operations
 compile to byte-identical Verilog (compared before and after on float_axpy, the Newton and `products` loops without a clock,

@@ -94,3 +94,42 @@ def two_dots(xs: Array[SInt[8], 16], ws: Array[SInt[8], 16], n: UInt[4], m: UInt
     for j in range(m):
         acc2 += xs[15 - j] * ws[j] + (acc >> 4)
     return acc, acc2
+
+
+def ram_stride(xs: Array[UInt[8], 16], n: UInt[5]) -> UInt[32]:
+    """Write three words ahead of the word read (a[i + 3] = f(a[i])): iteration k's store is read by iteration k + 3,
+    so the next iteration need not wait for it."""
+    buf = [0] * 64
+    buf[0] = 1
+    total = 0
+    for i in range(n):
+        v = buf[i]
+        buf[i + 3] = UInt[8](v + xs[i % 16] + 1)
+        total += v * xs[(i + 5) % 16]
+    return total
+
+
+def ram_two_areas(xs: Array[UInt[6], 16], n: UInt[5], k: UInt[6]) -> UInt[32]:
+    """Read the lower half of a list and write the upper half, at addresses that depend on data (the compiler
+    knows only their ranges, which do not overlap): the iterations are independent."""
+    h = [0] * 64
+    for j in range(n):
+        h[j] = xs[j % 16]
+    total = 0
+    for i in range(n):
+        v = h[xs[i % 16] & 31]
+        h[32 + (xs[(i + 1) % 16] & 31)] = UInt[8](v + xs[i % 16])
+        total += (v + 3) * xs[(i + 5) % 16] * xs[(i + 7) % 16]
+    return total + h[k]
+
+
+def ram_alias(xs: Array[UInt[6], 16], n: UInt[5]) -> UInt[32]:
+    """A histogram-like read-modify-write at data-dependent addresses (every sample may fall into one bin): the
+    next iteration must see this one's store, so it keeps its order."""
+    h = [0] * 64
+    total = 0
+    for i in range(n):
+        v = h[xs[i % 16]]
+        h[xs[i % 16]] = UInt[8](v + 1)
+        total += v * xs[(i + 5) % 16]
+    return total

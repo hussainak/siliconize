@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from . import __version__, srcmap, timing
 from .ir import M2_OPS, Graph, Node
 from .types import ceil_div
-from .verilog import VerilogEmitter, decl
+from .verilog import Namer, VerilogEmitter, decl
 
 DEFAULT_MARGIN = 0.10      # fraction of the period kept free for model error and routing variance (docs/TIMING.md)
 _IDENT = re.compile(r"(?<![\w'$])([A-Za-z_][A-Za-z0-9_]*)")
@@ -213,10 +213,11 @@ class _Collector(VerilogEmitter):
                         + self.note(name, n))
                 sig = _Sig(name, n.width, n.type.signed, [line],
                            timing.op_delay(n, self.fam, fanout=self._fan.get(n.id, 1)), src=n.src)
+                lut_net = timing.family(self.fam).lut_to_carry > 0     # (else a mux operand costs nothing extra)
                 fresh = timing.op_delay(n, self.fam, chained=False, fanout=self._fan.get(n.id, 1))
                 if fresh != sig.delay:
                     sig.fresh = fresh
-                    sig.chain = [self.names[a.id] for a in n.args if not a.is_const and timing.is_carry_source(a)]
+                    sig.chain = [self.names[a.id] for a in n.args if not a.is_const and (timing.is_carry_source(a) or (lut_net and timing.is_lut_source(a)))]
                 if n.op == "mul":
                     sig.merge = [self.names[timing.through_wiring(a).id] for a in n.args
                                  if timing.through_wiring(a).op in ("add", "sub")]
@@ -297,11 +298,11 @@ def _arrivals(sigs, stage, input_delay):
 
 
 def pipeline(graph: Graph, clock_mhz: float | str = 50.0, family: str = "spartan6", source: str = "",
-             margin: float = DEFAULT_MARGIN, input_delay: float | None = None, retime: bool = True,
+             margin: float | None = None, input_delay: float | None = None, retime: bool = True,
              max_latency: int | None = None) -> Plan:
     """Schedule `graph` into pipeline stages for `clock_mhz` on `family`.
 
-    `margin` is the fraction of the period kept free; `input_delay` (ns) is how late the input
+    `margin` is the fraction of the period kept free (default: the family's); `input_delay` (ns) is how late the input
     ports arrive after the clock edge (default: the family's `input_delay`, which covers the
     board wrapper's input FIFO read). `max_latency` caps the number of stages (then the clock may
     not be met; `Plan.meets` says so)."""
@@ -310,7 +311,7 @@ def pipeline(graph: Graph, clock_mhz: float | str = 50.0, family: str = "spartan
     if input_delay is None:
         input_delay = fam.input_delay
     period = 1000.0 / clock_mhz
-    budget = period * (1.0 - margin) - fam.reg_overhead
+    budget = period * (1.0 - fam.safety(margin)) - fam.reg_overhead
     notes: list[str] = []
     if getattr(graph, "stages", None):
         cp = timing.critical_path(graph, fam)
@@ -432,12 +433,15 @@ def pipe_module(plan: Plan, module: str | None = None) -> tuple[list[str], str, 
     combinational behind the registers).  The scheduler instantiates it as a shared float unit."""
     g, em, stage = plan.graph, plan._emitter, plan._stage
     module = module or f"{g.name}_pipe"
-    cache = plan.__dict__.setdefault("_pipe", {})      # (the emitter's namer moves on with every call)
+    cache = plan.__dict__.setdefault("_pipe", {})
     if module in cache:
         return cache[module]
     sigs, consumers, outs = plan._sigs, plan._consumers, plan._outs
     L = plan.latency
-    namer = em.namer
+    # A plan is shared by every design that uses the same float unit (scheduling._float_pipeline is cached), so each
+    # module takes its names from the emitter's names as they were after the datapath was emitted, not from a namer that
+    # moved on with the modules of earlier designs (`advance_1`): the output must not depend on what was compiled before.
+    namer = Namer(plan.__dict__.setdefault("_names", set(em.namer.used)))
     # copies[name][k] = the signal's name in stage k
     copies: dict[str, dict[int, str]] = {}
     for s in sigs:

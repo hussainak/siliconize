@@ -67,10 +67,14 @@ def test_refusals_name_the_real_reason_before_compiling_and_carry_the_rules(prop
     assert any("input()" in x for x in r["rules"]) and any("numbers" in x for x in r["rules"])
 
 
-def test_a_function_without_parameters_is_refused_with_the_rules(prop):
-    r, _ = prop("def five() -> int:\n    return 5\n", "five")
-    assert not r["ok"] and r["reason"].startswith("a hardware function needs inputs") and r["line"] == 1
-    assert any("It takes parameters" in x for x in r["rules"])
+def test_a_function_without_parameters_is_hardware(prop):
+    r, path = prop("def five() -> int:\n    return 5\n", "five")
+    assert r["ok"] and r["complete"] and r["params"] == [] and r["return"]["type"] == "UInt[3]"
+    assert any("or none" in x for x in RULES)                     # (the rules a refusal carries say so)
+    text = "def five():\n    return 5\n"
+    r, path = prop(text, "five")
+    assert r["ok"] and r["complete"] and r["signature"] == "def five() -> UInt[3]:" and r["decorator"] is True
+    assert "@siliconize.hardware\ndef five() -> UInt[3]:" in annotated(r, text, path)
 
 
 def test_every_refusal_has_rules_also_the_compilers_own(prop):

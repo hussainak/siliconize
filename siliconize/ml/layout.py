@@ -129,7 +129,7 @@ LOOP_COST = {
     "ecp5": (2700, 2300),
     "spartan6": (1700, 900),
     "xilinx7": (1700, 900),
-    "max10": (1700, 900),              # (as spartan6: not measured)
+    "max10": (4000, 900),              # norm: Quartus Fitter, 4-input LUTs, docs/ML.md "The fit judge" (softmax: as spartan6, not measured)
 }
 
 
@@ -290,17 +290,18 @@ def _repeat_discount(layers, family: str) -> dict:
     return costs
 
 
-def _place(dev: dict, name: str, stages: list, logic: dict, in_ram: dict, need: dict) -> Layout:
+def _place(dev: dict, name: str, stages: list, logic: dict, in_ram: dict, need: dict, min_ram: int = 0) -> Layout:
     """THE placement rule, the same for int8 and float models: every stage starts in logic; while the model does not fit
     the device's LUTs, the stages that save the most LUTs move to the loop form with their weights in block RAM, as far as
     the block RAM lasts. `logic` / `in_ram` / `need` map id(stage) to its LUTs unrolled, as a loop, and the block RAM bits
-    of its weights."""
+    of its weights. `min_ram`: at least this many stages go to the loop form, as far as there are any that save LUTs
+    (the next layout to try when the real fit estimate says the formula's choice does not fit, `fitloop.py`)."""
     luts = sum(logic.values())
     ram, ram_used = set(), 0
     capacity = device_ram_bits(name)
     for s in sorted(stages, key=lambda s: logic[id(s)] - in_ram[id(s)], reverse=True):
         saving = logic[id(s)] - in_ram[id(s)]
-        if luts <= dev["luts"] or saving <= 0:
+        if (luts <= dev["luts"] and len(ram) >= min_ram) or saving <= 0:
             break
         if ram_used + need[id(s)] <= capacity:
             ram.add(id(s))
@@ -309,7 +310,7 @@ def _place(dev: dict, name: str, stages: list, logic: dict, in_ram: dict, need: 
     return Layout(name, frozenset(ram), luts, ram_used, luts <= dev["luts"])
 
 
-def choose_layout(q, device: str | None = None) -> Layout:
+def choose_layout(q, device: str | None = None, min_ram: int = 0) -> Layout:
     """Decide for every stage that has a loop form (Dense, MatMul, LayerNorm / RMSNorm, Softmax, lookup tables, Add, Mul
     and rescale) of the quantized model `q` (see the module docstring). A float model (`floatmodel.FloatModel`, M14.9)
     follows the same rule over its Dense, Conv and pooling layers (`float_costs`)."""
@@ -327,38 +328,45 @@ def choose_layout(q, device: str | None = None) -> Layout:
     in_ram = _repeat_discount(layers, family) | {id(s): recurrent_ram_luts(s, family) for s in recurrent}
     need = {id(s): ram_bits(s, dev, getattr(q, "weight_bits", 8)) for s in layers} | {
         id(s): recurrent_ram_bits(s, dev) for s in recurrent}
-    return _place(dev, name, layers + recurrent, logic, in_ram, need)
+    return _place(dev, name, layers + recurrent, logic, in_ram, need, min_ram)
+
+
+def float_terms(fm) -> list:
+    """[(layer, unrolled, loop)] for every placed stage of a float model: the stage's cost in logic and as a loop, each as
+    `{term of FLOAT_COST: how many}` (the LUTs are the sum of count x `FLOAT_COST[format][term]`), so that the same terms
+    price a layout (`float_costs`) and are the columns of the refit of the constants (scripts/fit_float_cost.py). Unrolled,
+    a layer is one float multiplier and adder per weight use (a pooling window: a comparator or adder per element; a
+    LayerNorm, RMSNorm or Softmax one unit of every kind per use). As a loop (`folded._fconv`, `_fpool`, `_fnorm`,
+    `_fsoftmax`, ...) it is one multiply-add, comparison or row element per iteration whatever the layer's size: one shared
+    unit per operation kind (a LayerNorm, RMSNorm or Softmax: its "norm" / "softmax" term, units included). A later loop of
+    the same kind costs `REPEAT_SHARE` of the first (the scheduler shares the units). The memory is not a term: the weights
+    are a ROM in block RAM (`float_costs` counts the RAM, `need`) and the tensors a loop writes are RAMs."""
+    from .floatmodel import loop_units
+    from .graph import LayerNorm, RMSNorm, Softmax
+
+    terms, seen = [], set()
+    for layer, uses in fm.stage_uses():
+        norm = isinstance(layer, (LayerNorm, RMSNorm, Softmax))
+        units = ("softmax" if isinstance(layer, Softmax) else "norm",) if norm else loop_units(layer)
+        share = REPEAT_SHARE if type(layer) in seen else 1
+        loop = {k: share for k in units}
+        terms.append((layer, {k: n for k, n in uses.items() if n}, loop))
+        seen.add(type(layer))
+    return terms
 
 
 def float_costs(fm, dev: dict) -> tuple:
-    """(stages, logic, in_ram, need) of a float model for :func:`_place`: its Dense, Conv, pooling, LayerNorm, RMSNorm and Softmax layers (ReLU, Add and
-    the class are comparators and adders that stay logic: not placed). Unrolled, a layer is one float multiplier and
-    adder per weight use (a pooling window: a comparator or adder per element); as a loop (`folded._fconv`, `_fpool`) it is
-    one multiply-add or one comparison with its counters, whatever the layer's size (a LayerNorm, RMSNorm or Softmax:
-    `folded._fnorm`, `_fsoftmax`, one shared unit per operation kind, fitted as `FLOAT_COST` "norm" / "softmax"), and the weights are a ROM of whole RAM
-    blocks of `weight_bits` words. A later loop of the same kind costs `REPEAT_SHARE` of the first (the scheduler shares
-    the multiplier)."""
-    from .floatmodel import FLOAT_COST, loop_units
-    from .graph import AvgPool, Conv2D, Dense, LayerNorm, MaxPool, RMSNorm, Softmax
+    """(stages, logic, in_ram, need) of a float model for :func:`_place`: its Dense, Conv, pooling, LayerNorm, RMSNorm and
+    Softmax layers (ReLU, Add and the class are comparators and adders that stay logic: not placed), priced by
+    `float_terms` with `FLOAT_COST`. The weights of a loop are a ROM of whole RAM blocks of `weight_bits` words."""
+    from .floatmodel import FLOAT_COST
+    from .graph import Conv2D, Dense
 
     cost, block = FLOAT_COST[fm.weight_format], dev["ram_block_bits"]
-    stages, logic, in_ram, need, seen = [], {}, {}, {}, set()
-    from_input = {id(l) for i, l in enumerate(fm.layers) if 0 in fm.float_graph.sources(i)}      # read the input ports
-    for layer, uses in fm.stage_uses():
+    price = lambda t: round(sum(n * cost[k] for k, n in t.items()))      # noqa: E731
+    stages, logic, in_ram, need = [], {}, {}, {}
+    for layer, unrolled, loop in float_terms(fm):
         stages.append(layer)
-        if isinstance(layer, (Dense, Conv2D)):
-            logic[id(layer)] = uses["mul"] * cost["mul"] + uses["add"] * cost["add"]
-            need[id(layer)] = -(-layer.weight.size * fm.weight_bits // block) * block
-        elif isinstance(layer, (MaxPool, AvgPool)):
-            logic[id(layer)] = uses["cmp"] * cost["cmp"] + uses["add"] * cost["add"] + uses["mul"] * cost["mul"]
-            need[id(layer)] = 0
-        else:                                   # LayerNorm, RMSNorm, Softmax (M14.15)
-            logic[id(layer)] = sum(n * cost[kind] for kind, n in uses.items())
-            need[id(layer)] = 0
-        loop = (cost["softmax" if isinstance(layer, Softmax) else "norm"] if isinstance(layer, (LayerNorm, RMSNorm, Softmax))
-                else cost["loop"] + sum(cost[kind] for kind in loop_units(layer)))
-        in_ram[id(layer)] = round(loop * REPEAT_SHARE) if type(layer) in seen else loop
-        if id(layer) in from_input:             # the ports are read through a multiplexer and registered (`tensor_luts`)
-            in_ram[id(layer)] += cost["input"] * fm.in_features
-        seen.add(type(layer))
+        logic[id(layer)], in_ram[id(layer)] = price(unrolled), price(loop)
+        need[id(layer)] = -(-layer.weight.size * fm.weight_bits // block) * block if isinstance(layer, (Dense, Conv2D)) else 0
     return stages, logic, in_ram, need

@@ -1010,9 +1010,7 @@ def datapath_plans(sg: StreamGraph, clock_mhz: float, family: str, source: str =
     """(front Plan or None, Plan of the yield datapath) for the clock.  A multi-cycle design takes the recurrence
     graph's plan (its latency is the initiation interval) behind the front pipeline, when that makes the interval
     shorter than pipelining the whole merged datapath."""
-    from .pipeline import DEFAULT_MARGIN, pipeline
-
-    margin = DEFAULT_MARGIN if margin is None else margin
+    from .pipeline import pipeline
 
     def plan(g):
         return pipeline(g, clock_mhz, family, source, margin=margin)

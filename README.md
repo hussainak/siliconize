@@ -145,7 +145,7 @@ without hardware:
 
 ```console
 $ python -m siliconize.host build/iris_board.json --port sim --source iris_fpga.py    # a real board: --port <port>
-board holds `iris` (design hash f28bd315122b019b, protocol 4, 4/7 bytes, FIFO 8, status: ok, 0 CRC error(s) so far): matches the layout
+board holds `iris` (design hash f28bd315122b019b, protocol 5, 4/7 bytes, FIFO 8, status: ok, 0 CRC error(s) so far): matches the layout
 PASS: 1512/1512 results from the FPGA matched Python (297 calls/s, 8 in flight, 0 link retries)
 ```
 
@@ -179,10 +179,10 @@ call is refused if the board holds a different design than the source.
 | scikit-learn MLP, linear model or scaler pipeline | `ml.from_sklearn(estimator, calib_x)` | [scikit-learn](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md#scikit-learn-linear-models-mlps-pipelines) |
 | Decision tree, random forest, gradient boosting (scikit-learn, XGBoost, LightGBM) | `ml.from_trees(model, calib_x)` | [Trees](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md#decision-trees-and-ensembles-scikit-learn-xgboost-lightgbm) |
 
-Supported layers: dense, convolution (1-D and 2-D) and transposed convolution, upsampling, max and average
-pooling, LSTM and GRU, lookup-table activations (GELU, sigmoid, tanh, SiLU, HardSwish, LeakyReLU, ELU, ReLU6, exp),
-Softmax, LayerNorm, RMSNorm and BatchNorm (folded), residual connections, Add / Mul / MatMul of activations,
-Transpose / Reshape / Concat / Split / Slice, token embeddings and attention (PyTorch, ONNX), plus tree ensembles.
+Supported layers: dense, convolution (1-D and 2-D; depthwise, grouped and dilated) and transposed convolution, upsampling, max and average
+pooling, LSTM and GRU (also bidirectional), lookup-table activations (GELU, sigmoid, tanh, SiLU, HardSwish, LeakyReLU, ELU, ReLU6, exp),
+Softmax, LayerNorm, RMSNorm, GroupNorm and InstanceNorm, BatchNorm (folded), residual connections, Add / Mul / MatMul of activations,
+Transpose / Reshape / Concat / Split / Slice, token embeddings and attention (PyTorch, ONNX, Keras, TFLite, JAX), plus tree ensembles.
 Weights can be `int8` or `int4`. A layer outside this list is refused with an error that names it; nothing is
 approximated silently. The tiny transformer example (embedding, attention,
 LayerNorm, GELU MLP) runs on a Spartan-6 XC6SLX9 board in 4,900 of its 5,720 LUTs, with every result matching Python. The full guide, with quantization, resource use and troubleshooting, is
@@ -274,7 +274,7 @@ Two numbers from 0 to 255 (q quits): 200 100
 At the first call of a hardware function, every hardware function of the program goes into one design, which is
 checked against your Python, built, and loaded into the FPGA's RAM (never its flash). From then on each call goes over
 USB to the board and the result comes back. The build is cached, so an unchanged program starts in a second next time.
-`--port sim` runs the same flow on a simulated board. Without a board the functions run as plain Python, with a
+`--port sim` runs the same flow on a simulated board. The "vendor netlist simulation" step in the log appears only for boards built with ISE; for other boards it is not run and the line is left out. Without a board the functions run as plain Python, with a
 one-line notice; if the hardware ever disagreed with Python, the program would stop with the mismatch.
 
 In VS Code, [Siliconize Studio](#see-the-hardware-in-vs-code) does all of this from the editor: **Enable for FPGA**
@@ -283,7 +283,28 @@ adds the types and the decorator to a plain function, and **Run on FPGA** runs t
 ![VS Code: the calculator program with its two hardware functions, and the terminal of Run on FPGA showing the build, the load and the answers computed by the board](https://raw.githubusercontent.com/hussainak/siliconize/main/docs/images/run_program_terminal.png)
 
 `@siliconize.hardware(board=..., port=...)` also works in a program started with plain `python`; `add.python(...)`
-is always the original function, and `add.call_many([...])` batches calls on the link.
+is always the original function, and `add.call_many([...])` batches calls on the link (next section).
+
+### Many calls: use `call_many`
+
+A call is one round trip over USB, so a Python loop of single calls waits for the board once per call. For many calls,
+hand the whole list to `call_many`: the calls go out back to back, many in flight at once, and the results come back
+in order. It works for every hardware function of a `siliconize run` program, and gives the same results.
+
+```python
+results = [add(a, b) for a, b in pairs]      # one round trip per call: slow
+results = add.call_many(pairs)               # the same results, batched and pipelined on the link
+squares = square.call_many(range(100))       # a function of one argument takes plain values
+```
+
+`scripts/call_rate.py` measures both ways on a board that holds a design. On the simulated board
+(`--port sim`) the numbers only show that it works; the real figures come from the board.
+
+A loop design (a `while` loop) takes one call at a time. When the link could feed it more calls than one copy
+finishes, the compiler builds several copies (lanes) and chooses their number itself: the calls per second the link
+carries against the cycles one call takes at the board's clock, as many copies as the device has room for. Most loop
+designs finish far faster than the link can feed them and keep one. `--no-auto-lanes` (or `SILICONIZE_AUTO_LANES=0`)
+asks for one copy, and `@siliconize.schedule(lanes=N)` or `--lanes N` for exactly N.
 
 ### Hello world on the pins: blinky
 
@@ -351,7 +372,7 @@ step in front, the only one that is not exact, and it is measured: the float mod
 
 ### Verified on hardware
 
-The project's hardware regression ran on a Mojo V3 board (Spartan-6): 58 of 58 designs, including more than a dozen
+The project's hardware regression ran on a Mojo V3 board (Spartan-6): 76 of 77 designs (the 77th, `ml_groupnorm`, is refused by the fit check: it does not fit the XC6SLX9), including more than a dozen
 model designs (an LSTM, convolutions, lookup-table activations, Softmax, LayerNorm, `int4` weights), were built, loaded and checked against the Python golden vectors over USB
 ([results](https://github.com/hussainak/siliconize/blob/main/docs/HW_RESULTS.md)). The other boards are
 generated and pass the board-level simulation, but have **not** been run on hardware by the project. Results
@@ -384,8 +405,8 @@ To work on siliconize itself, see
 
 ```console
 $ python -m siliconize --list-boards
-arty_a7_35   Digilent Arty A7-35T - xc7a35ticsg324-1L, 100 MHz, 115200 baud via FTDI FT2232HQ; flows: vivado (untested); not run on real hardware yet
-basys3       Digilent Basys 3 - xc7a35tcpg236-1, 100 MHz, 115200 baud via FTDI FT2232HQ; flows: vivado (untested); not run on real hardware yet
+arty_a7_35   Digilent Arty A7-35T - xc7a35ticsg324-1L, 100 MHz, 115200 baud via FTDI FT2232HQ; flows: vivado; not run on real hardware yet
+basys3       Digilent Basys 3 - xc7a35tcpg236-1, 100 MHz, 115200 baud via FTDI FT2232HQ; flows: vivado; not run on real hardware yet
 icebreaker   1BitSquared iCEBreaker - iCE40UP5K-SG48, 12 MHz, 115200 baud via FTDI FT2232H (channel B); flows: icestorm, radiant (untested); not run on real hardware yet
 ...
 ```
@@ -402,7 +423,7 @@ can instantiate anywhere; synthesized netlists are simulated for 18 device famil
 | Step | Read |
 |---|---|
 | 1. A model on an FPGA | [Model import guide](https://github.com/hussainak/siliconize/blob/main/docs/MODEL_IMPORT.md), [quantization and results](https://github.com/hussainak/siliconize/blob/main/docs/ML.md) |
-| 2. Python functions | [Getting started](https://github.com/hussainak/siliconize/blob/main/docs/GETTING_STARTED.md), [what becomes hardware](https://github.com/hussainak/siliconize/blob/main/docs/WHAT_BECOMES_HARDWARE.md), [language reference](https://github.com/hussainak/siliconize/blob/main/docs/REFERENCE.md) |
+| 2. Python functions | [Getting started](https://github.com/hussainak/siliconize/blob/main/docs/GETTING_STARTED.md), [what becomes hardware](https://github.com/hussainak/siliconize/blob/main/docs/WHAT_BECOMES_HARDWARE.md), [language reference](https://github.com/hussainak/siliconize/blob/main/docs/REFERENCE.md), [floating point](https://github.com/hussainak/siliconize/blob/main/docs/FLOAT.md) |
 | 3. Streams, pins, protocols | [Reference: streams](https://github.com/hussainak/siliconize/blob/main/docs/REFERENCE.md#streams), [cycle-level designs and pins](https://github.com/hussainak/siliconize/blob/main/docs/REFERENCE.md#cycle-level-designs-and-pins) |
 | 4. Verification and timing | [How it works](https://github.com/hussainak/siliconize/blob/main/docs/HOW_IT_WORKS.md), [timing](https://github.com/hussainak/siliconize/blob/main/docs/TIMING.md), [portability](https://github.com/hussainak/siliconize/blob/main/docs/PORTABILITY.md) |
 | 5. Boards | [Boards and build flows](https://github.com/hussainak/siliconize/blob/main/docs/BOARDS.md), [hardware results](https://github.com/hussainak/siliconize/blob/main/docs/HW_RESULTS.md) |
@@ -411,7 +432,7 @@ can instantiate anywhere; synthesized netlists are simulated for 18 device famil
 
 ## Status and license
 
-Version 0.2.0, early software; see the [changelog](https://github.com/hussainak/siliconize/blob/main/CHANGELOG.md). Read the
+Early software; see the [changelog](https://github.com/hussainak/siliconize/blob/main/CHANGELOG.md). Read the
 [DISCLAIMER](https://github.com/hussainak/siliconize/blob/main/DISCLAIMER.md) before loading anything onto
 hardware: there is no warranty, and a wrong bitstream or pin assignment can damage a board.
 

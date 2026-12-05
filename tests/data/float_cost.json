@@ -1,0 +1,857 @@
+[
+ {
+  "model": "block",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "rom_kbit": 11.921875,
+  "loops": 17,
+  "yosys_luts": 8071,
+  "yosys_ffs": 5062,
+  "dsp": 11
+ },
+ {
+  "model": "block_d16",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "rom_kbit": 33.796875,
+  "loops": 17,
+  "yosys_luts": 9482,
+  "yosys_ffs": 5416,
+  "dsp": 11
+ },
+ {
+  "model": "block_example",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "error": "CompileError: 486050853753882811946569946433649006084096] may be out of range for a sequence of 32 element(s) (valid: -32..31); Python would raise IndexError. Clamp or guard the index, e.g. `xs[i] if i < 32 else 0`",
+  "rom_kbit": 45.046875
+ },
+ {
+  "model": "block_p2",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "rom_kbit": 36.796875,
+  "loops": 17,
+  "yosys_luts": 9558,
+  "yosys_ffs": 6715,
+  "dsp": 11
+ },
+ {
+  "model": "block_small",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 9416,
+  "yosys_ffs": 7411,
+  "dsp": 11,
+  "rom_kbit": 3.671875
+ },
+ {
+  "model": "block_tiny",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 7148,
+  "yosys_ffs": 5130,
+  "dsp": 11,
+  "rom_kbit": 1.0
+ },
+ {
+  "model": "block_wide",
+  "format": "bfloat16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "error": "CompileError: 486050853753882811946569946433649006084096] may be out of range for a sequence of 32 element(s) (valid: -32..31); Python would raise IndexError. Clamp or guard the index, e.g. `xs[i] if i < 32 else 0`",
+  "rom_kbit": 42.046875
+ },
+ {
+  "model": "digits_cnn",
+  "format": "bfloat16",
+  "terms": {
+   "add": 2,
+   "cmp": 1,
+   "mul": 2
+  },
+  "loops": 3,
+  "yosys_luts": 2438,
+  "yosys_ffs": 3255,
+  "dsp": 1,
+  "rom_kbit": 4.84375
+ },
+ {
+  "model": "folded_cnn",
+  "format": "bfloat16",
+  "terms": {
+   "add": 3.6,
+   "cmp": 1,
+   "mul": 3.6
+  },
+  "loops": 5,
+  "yosys_luts": 2054,
+  "yosys_ffs": 3136,
+  "dsp": 1,
+  "rom_kbit": 0.734375
+ },
+ {
+  "model": "hw_float16",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6
+  },
+  "loops": 2,
+  "yosys_luts": 1080,
+  "yosys_ffs": 807,
+  "dsp": 1,
+  "rom_kbit": 1.046875
+ },
+ {
+  "model": "hw_float16_norm",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 3699,
+  "yosys_ffs": 2379,
+  "dsp": 7,
+  "rom_kbit": 1.296875
+ },
+ {
+  "model": "iris",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6
+  },
+  "loops": 2,
+  "yosys_luts": 1100,
+  "yosys_ffs": 821,
+  "dsp": 1,
+  "rom_kbit": 1.046875
+ },
+ {
+  "model": "norm_conv",
+  "format": "bfloat16",
+  "terms": {
+   "add": 2,
+   "mul": 2,
+   "norm": 1
+  },
+  "loops": 3,
+  "yosys_luts": 2485,
+  "yosys_ffs": 1811,
+  "dsp": 2,
+  "rom_kbit": 1.921875
+ },
+ {
+  "model": "norm_mask",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "softmax": 1
+  },
+  "loops": 3,
+  "yosys_luts": 2621,
+  "yosys_ffs": 1842,
+  "dsp": 6,
+  "rom_kbit": 1.453125
+ },
+ {
+  "model": "norm_mlp",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 3958,
+  "yosys_ffs": 2606,
+  "dsp": 7,
+  "rom_kbit": 1.828125
+ },
+ {
+  "model": "norm_period",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "softmax": 1
+  },
+  "loops": 3,
+  "yosys_luts": 2593,
+  "yosys_ffs": 1872,
+  "dsp": 6,
+  "rom_kbit": 1.15625
+ },
+ {
+  "model": "norm_rows",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 3680,
+  "yosys_ffs": 2381,
+  "dsp": 9,
+  "rom_kbit": 0.84375
+ },
+ {
+  "model": "norm_tiny",
+  "format": "bfloat16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 3557,
+  "yosys_ffs": 2254,
+  "dsp": 7,
+  "rom_kbit": 0.671875
+ },
+ {
+  "model": "small_cnn",
+  "format": "bfloat16",
+  "terms": {
+   "add": 2,
+   "cmp": 1,
+   "mul": 2
+  },
+  "loops": 3,
+  "yosys_luts": 1374,
+  "yosys_ffs": 1332,
+  "dsp": 1,
+  "rom_kbit": 0.734375
+ },
+ {
+  "model": "block",
+  "format": "float16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "rom_kbit": 11.921875,
+  "loops": 17,
+  "yosys_luts": 8434,
+  "yosys_ffs": 5431,
+  "dsp": 13
+ },
+ {
+  "model": "block_d16",
+  "format": "float16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "rom_kbit": 33.796875,
+  "loops": 17,
+  "yosys_luts": 10297,
+  "yosys_ffs": 5786,
+  "dsp": 13
+ },
+ {
+  "model": "block_example",
+  "format": "float16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "error": "CompileError: 486050853753882811946569946433649006084096] may be out of range for a sequence of 32 element(s) (valid: -32..31); Python would raise IndexError. Clamp or guard the index, e.g. `xs[i] if i < 32 else 0`",
+  "rom_kbit": 45.046875
+ },
+ {
+  "model": "block_p2",
+  "format": "float16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "rom_kbit": 36.796875,
+  "loops": 17,
+  "yosys_luts": 10436,
+  "yosys_ffs": 7086,
+  "dsp": 13
+ },
+ {
+  "model": "block_small",
+  "format": "float16",
+  "loops": 17,
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "yosys_luts": 9722,
+  "yosys_ffs": 7766,
+  "dsp": 13,
+  "rom_kbit": 3.671875
+ },
+ {
+  "model": "block_tiny",
+  "format": "float16",
+  "loops": 17,
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "yosys_luts": 7334,
+  "yosys_ffs": 5443,
+  "dsp": 13,
+  "rom_kbit": 1.0
+ },
+ {
+  "model": "block_wide",
+  "format": "float16",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "error": "CompileError: 486050853753882811946569946433649006084096] may be out of range for a sequence of 32 element(s) (valid: -32..31); Python would raise IndexError. Clamp or guard the index, e.g. `xs[i] if i < 32 else 0`",
+  "rom_kbit": 42.046875
+ },
+ {
+  "model": "digits_cnn",
+  "format": "float16",
+  "terms": {
+   "add": 2,
+   "cmp": 1,
+   "mul": 2
+  },
+  "loops": 3,
+  "yosys_luts": 2615,
+  "yosys_ffs": 3281,
+  "dsp": 1,
+  "rom_kbit": 4.84375
+ },
+ {
+  "model": "folded_cnn",
+  "format": "float16",
+  "loops": 5,
+  "terms": {
+   "add": 3.6,
+   "cmp": 1,
+   "mul": 3.6
+  },
+  "yosys_luts": 2233,
+  "yosys_ffs": 3172,
+  "dsp": 1,
+  "rom_kbit": 0.734375
+ },
+ {
+  "model": "hw_float16",
+  "format": "float16",
+  "loops": 2,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6
+  },
+  "yosys_luts": 1240,
+  "yosys_ffs": 839,
+  "dsp": 1,
+  "rom_kbit": 1.046875
+ },
+ {
+  "model": "hw_float16_norm",
+  "format": "float16",
+  "loops": 4,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "yosys_luts": 4402,
+  "yosys_ffs": 2692,
+  "dsp": 6,
+  "rom_kbit": 1.296875
+ },
+ {
+  "model": "iris",
+  "format": "float16",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6
+  },
+  "loops": 2,
+  "yosys_luts": 1261,
+  "yosys_ffs": 854,
+  "dsp": 1,
+  "rom_kbit": 1.046875
+ },
+ {
+  "model": "norm_conv",
+  "format": "float16",
+  "loops": 3,
+  "terms": {
+   "add": 2,
+   "mul": 2,
+   "norm": 1
+  },
+  "yosys_luts": 2970,
+  "yosys_ffs": 1974,
+  "dsp": 2,
+  "rom_kbit": 1.921875
+ },
+ {
+  "model": "norm_mask",
+  "format": "float16",
+  "loops": 3,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "softmax": 1
+  },
+  "yosys_luts": 3073,
+  "yosys_ffs": 2005,
+  "dsp": 10,
+  "rom_kbit": 1.453125
+ },
+ {
+  "model": "norm_mlp",
+  "format": "float16",
+  "loops": 4,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "yosys_luts": 4712,
+  "yosys_ffs": 2907,
+  "dsp": 6,
+  "rom_kbit": 1.828125
+ },
+ {
+  "model": "norm_period",
+  "format": "float16",
+  "loops": 3,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "softmax": 1
+  },
+  "yosys_luts": 2991,
+  "yosys_ffs": 2026,
+  "dsp": 10,
+  "rom_kbit": 1.15625
+ },
+ {
+  "model": "norm_rows",
+  "format": "float16",
+  "loops": 4,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "yosys_luts": 4330,
+  "yosys_ffs": 2658,
+  "dsp": 8,
+  "rom_kbit": 0.84375
+ },
+ {
+  "model": "norm_tiny",
+  "format": "float16",
+  "loops": 4,
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "yosys_luts": 4221,
+  "yosys_ffs": 2558,
+  "dsp": 6,
+  "rom_kbit": 0.671875
+ },
+ {
+  "model": "small_cnn",
+  "format": "float16",
+  "loops": 3,
+  "terms": {
+   "add": 2,
+   "cmp": 1,
+   "mul": 2
+  },
+  "yosys_luts": 1543,
+  "yosys_ffs": 1364,
+  "dsp": 1,
+  "rom_kbit": 0.734375
+ },
+ {
+  "model": "block",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 19226,
+  "yosys_ffs": 11164,
+  "dsp": 7,
+  "rom_kbit": 23.84375
+ },
+ {
+  "model": "block_d16",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 18154,
+  "yosys_ffs": 11478,
+  "dsp": 7,
+  "rom_kbit": 67.59375
+ },
+ {
+  "model": "block_example",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "error": "CompileError: 486050853753882811946569946433649006084096] may be out of range for a sequence of 32 element(s) (valid: -32..31); Python would raise IndexError. Clamp or guard the index, e.g. `xs[i] if i < 32 else 0`",
+  "rom_kbit": 90.09375
+ },
+ {
+  "model": "block_p2",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 18756,
+  "yosys_ffs": 14058,
+  "dsp": 7,
+  "rom_kbit": 73.59375
+ },
+ {
+  "model": "block_small",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 17398,
+  "yosys_ffs": 10552,
+  "dsp": 7,
+  "rom_kbit": 7.34375
+ },
+ {
+  "model": "block_tiny",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "yosys_luts": 17476,
+  "yosys_ffs": 11721,
+  "dsp": 7,
+  "rom_kbit": 2.0
+ },
+ {
+  "model": "block_wide",
+  "format": "float32",
+  "terms": {
+   "add": 9.999999999999998,
+   "div": 1,
+   "exp": 1,
+   "mul": 7.799999999999999,
+   "norm": 1.6,
+   "softmax": 1
+  },
+  "loops": 17,
+  "error": "CompileError: 486050853753882811946569946433649006084096] may be out of range for a sequence of 32 element(s) (valid: -32..31); Python would raise IndexError. Clamp or guard the index, e.g. `xs[i] if i < 32 else 0`",
+  "rom_kbit": 84.09375
+ },
+ {
+  "model": "digits_cnn",
+  "format": "float32",
+  "terms": {
+   "add": 2,
+   "cmp": 1,
+   "mul": 2
+  },
+  "loops": 3,
+  "yosys_luts": 4514,
+  "yosys_ffs": 6608,
+  "dsp": 4,
+  "rom_kbit": 9.6875
+ },
+ {
+  "model": "folded_cnn",
+  "format": "float32",
+  "terms": {
+   "add": 3.6,
+   "cmp": 1,
+   "mul": 3.6
+  },
+  "loops": 5,
+  "yosys_luts": 4366,
+  "yosys_ffs": 6200,
+  "dsp": 4,
+  "rom_kbit": 1.46875
+ },
+ {
+  "model": "hw_float16",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6
+  },
+  "loops": 2,
+  "yosys_luts": 2676,
+  "yosys_ffs": 1600,
+  "dsp": 4,
+  "rom_kbit": 2.09375
+ },
+ {
+  "model": "hw_float16_norm",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 9757,
+  "yosys_ffs": 5512,
+  "dsp": 7,
+  "rom_kbit": 2.59375
+ },
+ {
+  "model": "iris",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6
+  },
+  "loops": 2,
+  "yosys_luts": 2716,
+  "yosys_ffs": 1605,
+  "dsp": 4,
+  "rom_kbit": 2.09375
+ },
+ {
+  "model": "norm_conv",
+  "format": "float32",
+  "terms": {
+   "add": 2,
+   "mul": 2,
+   "norm": 1
+  },
+  "loops": 3,
+  "yosys_luts": 7033,
+  "yosys_ffs": 4137,
+  "dsp": 8,
+  "rom_kbit": 3.84375
+ },
+ {
+  "model": "norm_mask",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "softmax": 1
+  },
+  "loops": 3,
+  "yosys_luts": 5928,
+  "yosys_ffs": 3603,
+  "dsp": 7,
+  "rom_kbit": 2.90625
+ },
+ {
+  "model": "norm_mlp",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 10659,
+  "yosys_ffs": 6221,
+  "dsp": 7,
+  "rom_kbit": 3.65625
+ },
+ {
+  "model": "norm_period",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "softmax": 1
+  },
+  "loops": 3,
+  "yosys_luts": 5599,
+  "yosys_ffs": 3328,
+  "dsp": 7,
+  "rom_kbit": 2.3125
+ },
+ {
+  "model": "norm_rows",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 10224,
+  "yosys_ffs": 6105,
+  "dsp": 13,
+  "rom_kbit": 1.6875
+ },
+ {
+  "model": "norm_tiny",
+  "format": "float32",
+  "terms": {
+   "add": 1.6,
+   "mul": 1.6,
+   "norm": 1,
+   "softmax": 1
+  },
+  "loops": 4,
+  "yosys_luts": 9554,
+  "yosys_ffs": 5505,
+  "dsp": 7,
+  "rom_kbit": 1.34375
+ },
+ {
+  "model": "small_cnn",
+  "format": "float32",
+  "terms": {
+   "add": 2,
+   "cmp": 1,
+   "mul": 2
+  },
+  "loops": 3,
+  "yosys_luts": 3094,
+  "yosys_ffs": 2504,
+  "dsp": 4,
+  "rom_kbit": 1.46875
+ }
+]

@@ -36,7 +36,7 @@ line of Python cost?" without leaving the editor.
 
 **Scope.** v1 (v0.1 to v0.3, section 6) covers single-file designs, the open-source flows and
 the board runner. Later: multi-file projects with several tops, pin/constraint editing, partial
-re-compilation while typing (v1 compiles on save or on demand), a web version (vscode.dev cannot
+re-compilation while typing (v1 compiles on demand only), a web version (vscode.dev cannot
 run the Python service).
 
 ## 2. Features
@@ -86,13 +86,14 @@ Above every function the compiler can take (module-level functions with annotate
 parameters, `@siliconize.schedule` and `@siliconize.share` functions, generated ML modules):
 
 ```
-Compile | Simulate | View hardware | Run on FPGA   -   42 LUT | 1 DSP | 3 cycles | 50 MHz met
+Compile | Simulate | View hardware | View Verilog | Prepare for FPGA   -   42 LUT | 1 DSP | 3 cycles | 50 MHz met
 ```
 
 * *Compile* runs the front end and writes the build directory.
 * *Simulate* compiles and runs the generated testbench against the Python vectors.
 * *View hardware* opens (or reveals) the hardware view for this function.
-* *Run on FPGA* builds, loads and tries the design on the selected board (section 2h).
+* *View Verilog* opens the generated Verilog beside the source.
+* *Prepare for FPGA* builds and verifies the design and opens the hardware view; it loads nothing. (Studio 0.3.0. *Run on FPGA* is no longer a per-function lens: it runs a whole program with `siliconize run`, from the title bar or a lens at the top of the file. Section 2h below describes the original one-click design.)
 * The summary appears after the first successful compile and goes grey (stale) when the file is
   edited. Its figures: LUTs (the fit estimate), DSP blocks, latency in cycles (range for loops),
   and whether the timing estimate meets the clock (the board's clock, or 50 MHz by default).
@@ -185,7 +186,7 @@ yields its own error text in the panel, not a partial result.
 
 ### 2h. Run on FPGA
 
-The fourth CodeLens action. One click takes a function from source to a running board.
+(Design as first planned. In Studio 0.3.0, *Run on FPGA* runs a whole program through `siliconize run`; the per-function lens is *Prepare for FPGA*.) The fourth CodeLens action. One click takes a function from source to a running board.
 
 **User story.** "I wrote `dot`. I press *Run on FPGA*. The extension builds the bitstream for my
 board, loads it, and asks whether to paste a calling snippet. I type `a = [1,2,3]`,
@@ -465,7 +466,7 @@ comments back. No sidecar `.map.json` is written yet; serving the list as JSON i
 job. Yosys keeps the Verilog position of each cell in its `src` attribute, so Verilog position to
 Python line closes the loop for the netlist with no change to the synthesis tools.
 
-**5.3 JSON export of IR, schedule and fit. Missing.** `--dump-ir` prints text
+**5.3 JSON export of IR, schedule and fit. Done (service methods `ir_graph`, `schedule`, `fit` in siliconize/serve.py).** Original analysis: `--dump-ir` prints text
 (`Graph.dump`, `ScheduledGraph.describe`/`dump`); the board layout is JSON already
 (`*_board.json`), but there is no machine-readable IR, schedule or resource report, and
 `fit.Fit` only has `summary()`. Add `to_dict()` for `Graph` (nodes with op, args, range, width,
@@ -473,22 +474,22 @@ refs), `ScheduledGraph` (blocks, units, node cycles, latency bounds, phase regis
 pipeline plan (stage per node) and `Fit`, and a `--json` switch that prints one document.
 Reuse existing data; no new analysis. **Size: medium, about 1 week.**
 
-**5.4 Yosys JSON netlist step. Missing.** `tools.synthesize` runs
+**5.4 Yosys JSON netlist step. Done (service method `netlist_json`).** Original analysis: `tools.synthesize` runs
 `read_verilog; synth_<target>; stat`, and `vendors/yosys_netlist.synthesize_netlist` writes a
 Verilog netlist for simulation; neither writes JSON. Add `write_json` to the same scripts (one
 command) for the families already supported, keeping the `src` attributes. **Size: small,
 2 to 3 days.**
 
-**5.5 Placement. Partly present.** nextpnr is already driven by `vendors/flows.py` for iCE40,
+**5.5 Placement. Done (service method `placement`).** Original analysis: nextpnr is already driven by `vendors/flows.py` for iCE40,
 ECP5 and Gowin (`nextpnr-ice40`, `nextpnr-ecp5`, `nextpnr-himbaechel`); there `--json` is the
 *input* netlist. For the view we need the placed design (nextpnr `--write`, which adds cell
 placement attributes) and the device geometry from the chip database. For families that only a
 vendor tool builds (for example Spartan-6 and Artix-7) there is no open placer in the current flows, so the grid uses a packed estimate
-from the `fit.py` coefficients; only Spartan-6 is calibrated, other families would be marked
+from the `fit.py` coefficients; Spartan-6, ECP5 and MAX 10 (against Quartus) are calibrated, other families would be marked
 "not calibrated". **Size: medium for the nextpnr readers (about 1 week for three families),
 small for the estimate (2 to 3 days).**
 
-**5.6 Per-line delay and critical path. Partly present.** `scheduling._delay` and `_path` and
+**5.6 Per-line delay and critical path. Done (`delayNs` per node and `critical` in the service results).** Original analysis: `scheduling._delay` and `_path` and
 `timing.py` give per-node delays and path delays from a family model, and pipelining already
 reports timing warnings. Export the per-node delay and the longest path (node ids); needs 5.3.
 **Size: small, 2 to 3 days.**
@@ -499,7 +500,7 @@ generated testbench (`testbench.py`) does not dump. Add a testbench option that 
 the vendor-netlist simulation (`yosys_netlist._simulate`) needs the same switch, and Verilator
 needs `--trace`. **Size: small to medium, 3 to 5 days.**
 
-**5.8 `siliconize serve`, structured diagnostics, caching. Missing.** The CLI prints text and
+**5.8 `siliconize serve`, structured diagnostics, caching. Done (siliconize/serve.py; designs are cached by `inputHash`).** Original analysis: The CLI prints text and
 returns an exit code; `cli.main()` is one long function that writes files and prints. Refactor
 its body into callable steps (compile, write files, simulate, synthesize, fit) that return
 objects, and call them from both `main()` and the service. The content-hash cache is new
@@ -513,7 +514,7 @@ never guesses a port); the ML importer's accuracy report as data (`siliconize.ml
 `QuantizedModel`; the accuracy table is printed by scripts, not returned). **Size: small,
 3 to 4 days in total.**
 
-**5.10 `siliconize doctor`. New, missing.** A command that finds each tool the package can use
+**5.10 `siliconize doctor`. Done (siliconize/doctor.py; the extras `sim`, `synth`, `place`, `boards`, `all` are in `pyproject.toml`).** Original analysis: A command that finds each tool the package can use
 (`tools.find_verilator`, `find_iverilog`, `find_yosys`, the nextpnr and pack tools used by
 `vendors/flows.py`, the loaders, vendor tools), reports version and path, maps tools to
 features, and prints text or `--json`. The lookup functions already exist per tool; the new part

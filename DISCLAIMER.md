@@ -62,10 +62,12 @@ project.
 | pyserial | serial link to boards | BSD-3-Clause |
 | NumPy, scikit-learn | optional inputs and examples | BSD-3-Clause |
 | PyTorch, TensorFlow/Keras/TFLite, JAX, ONNX, ONNX Runtime, safetensors, XGBoost, LightGBM | optional model importers | BSD-style, Apache-2.0, MIT (per project) |
-| pytest, pytest-xdist, pycryptodome | tests | MIT, MIT, BSD-2-Clause |
+| pytest, pytest-xdist, pytest-split, pytest-testmon, pycryptodome | tests | MIT, MIT, MIT, MIT, BSD-2-Clause |
 | Xilinx ISE, AMD Vivado, Intel Quartus, Lattice Radiant and Diamond, Gowin EDA, Microchip Libero | optional vendor flows | proprietary, under the vendor's licence agreement |
+| AMD Vivado simulation models (`data/verilog/src/unisims`, `glbl.v`) | `--netlist vivado` compiles them with Icarus Verilog at run time; siliconize copies none of them | AMD's licence for the Vivado installation (the free Basic-tier licence covers the Artix-7 35T used here) |
+| Intel Quartus simulation models (`eda/sim_lib`) | `--netlist quartus` compiles them with Icarus Verilog at run time; siliconize copies none of them, and adds two pass-through stand-ins for encrypted I/O buffer models | Intel's licence for the Quartus installation |
 | Docker images containing vendor tools (the ISE flow can use a community image) | running ISE without a native install | the image's and the vendor's terms; you are responsible for having the right to use them |
-| openFPGALoader, iceprog | loading bitstreams (not called by siliconize) | Apache-2.0, ISC |
+| openFPGALoader | loading bitstreams into volatile memory (called by siliconize for boards that use it) | Apache-2.0 |
 
 Generated files may be used under the terms you choose, but the vendor tools' licences may limit what you
 can do with their reports and bitstreams.

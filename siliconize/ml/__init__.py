@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from .graph import (ACTIVATION_OPS, GRU, LSTM, Activation, Add, Argmax, AvgPool, Concat, Conv1D, Conv2D, ConvTranspose1D,
-                    ConvTranspose2D, Dense, Flatten, Gather, Identity, Layer, LayerNorm, MatMul, MaxPool, ModelGraph, Mul,
-                    ReLU, Reshape, RMSNorm, Slice, Softmax, Transpose, UnsupportedLayer, Upsample, ZeroStuff)
+from .graph import (ACTIVATION_OPS, GRU, LSTM, Activation, Add, Argmax, AvgPool, Bidirectional, Concat, Conv1D, Conv2D,
+                    ConvTranspose1D, ConvTranspose2D, Dense, Flatten, Flip, Gather, GroupNorm, Identity, Layer, LayerNorm,
+                    MatMul, MaxPool, ModelGraph, Mul, ReLU, Reshape, RMSNorm, Slice, Softmax, Transpose, UnsupportedLayer,
+                    Upsample, ZeroStuff)
 from .floatmodel import FloatModel, ModelDoesNotFit, build_float_model
 from .quantize import QDense, QGather, QLut, QRecurrent, QReLU, QuantizedModel, quantize, quantize_multiplier, requantize
 from .report import agreement_report, evaluate
@@ -32,7 +33,7 @@ from .trees import QuantizedTrees, TreeEnsemble, UnsupportedModel, from_trees
 __all__ = [
     "ACTIVATION_OPS", "Activation", "Add", "Argmax", "AvgPool", "Concat", "Conv1D", "Conv2D", "Dense", "Flatten", "Gather",
     "Identity", "Layer", "LayerNorm", "MatMul", "MaxPool", "ModelGraph", "Mul", "ReLU", "Reshape", "RMSNorm", "Slice",
-    "Softmax", "Transpose", "UnsupportedLayer", "QDense", "QLut", "QReLU", "QuantizedModel", "quantize", "quantize_multiplier",
+    "Bidirectional", "Flip", "GroupNorm", "Softmax", "Transpose", "UnsupportedLayer", "QDense", "QLut", "QReLU", "QuantizedModel", "quantize", "quantize_multiplier",
     "GRU", "LSTM", "Upsample", "ZeroStuff", "ConvTranspose1D", "ConvTranspose2D", "QGather", "QRecurrent",
     "requantize", "from_graph", "from_torch", "from_keras", "from_jax", "from_onnx", "from_sklearn", "from_tflite",
     "evaluate", "FloatModel", "ModelDoesNotFit",

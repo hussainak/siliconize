@@ -24,16 +24,20 @@ def _pad(x, c, h, w, ph, pw):
     return out
 
 
-def _rotate(x, size):
-    """Every plane of `size` elements moves one place (the first element goes to the end): wiring only."""
+def _rotate(x, size, by):
+    """Every plane of `size` elements moves `by` places (the first elements go to the end): wiring only."""
     out = []
     for i in range(len(x)):
-        out.append(x[i - i % size + (i % size + 1) % size])
+        out.append(x[i - i % size + (i % size + by) % size])
     return out
 
 
-def _conv(x, weights, biases, mults, shift, cin, cout, h, w, kh, kw, sh, sw, lo, hi):
+def _conv(x, weights, biases, mults, shift, cin, cout, h, w, kh, kw, sh, sw, lo, hi, groups, dh, dw, ph, pw):
     """Conv2D of a (cin, h, w) map into (cout, oh, ow); a Dense layer is the 1x1 case on (n, 1, 1).
+    Output channel `ch` reads the `cin // groups` channels of its group `ch // (cout // groups)`. The `kh` x `kw` taps
+    are `dh` rows and `dw` columns apart (dilation), so a window spans `(kh - 1) * dh + 1` rows and `(kw - 1) * dw + 1`
+    columns. The map is zero padded by `ph` rows and `pw` columns on each side without storing the zeros: the taps
+    that fall outside the map read 0 (the caller makes sure the window is larger than twice the padding).
 
     One loop iteration per (output channel, input position), the window always at the same places of
     the rotating map; positions that are not the top-left corner of a window are computed and dropped.
@@ -41,21 +45,34 @@ def _conv(x, weights, biases, mults, shift, cin, cout, h, w, kh, kw, sh, sw, lo,
     y = clamp((acc * M + (1 << (shift - 1))) >> shift, lo, hi).
     """
     hw = h * w
-    out = [0] * (cout * ((h - kh) // sh + 1) * ((w - kw) // sw + 1))
+    cg = cin // groups
+    eh = (kh - 1) * dh + 1
+    ew = (kw - 1) * dw + 1
+    out = [0] * (cout * ((h + 2 * ph - eh) // sh + 1) * ((w + 2 * pw - ew) // sw + 1))
+    if ph > 0 or pw > 0:            # the window's first position is (-ph, -pw): turn the map back (wiring)
+        x = _rotate(x, hw, hw - (ph * w + pw) % hw)
     r = 0
     c = 0
     ch = 0
     for t in range(cout * h * w):
         acc = biases[ch]
-        for ci in range(cin):
+        g = ch // (cout // groups)
+        for ci in range(cg):
             for i in range(kh):
                 for j in range(kw):
-                    acc += weights[ch][(ci * kh + i) * kw + j] * x[ci * hw + i * w + j]
+                    v = 0
+                    for k in range(groups):
+                        if g == k:
+                            v = x[(k * cg + ci) * hw + (i * dh * w + j * dw) % hw]
+                    if ph > 0 or pw > 0:
+                        if r + i * dh < ph or r + i * dh >= h + ph or c + j * dw < pw or c + j * dw >= w + pw:
+                            v = 0
+                    acc += weights[ch][(ci * kh + i) * kw + j] * v
         if shift > 0:
             acc = min(max((acc * mults[ch] + (1 << (shift - 1))) >> shift, lo), hi)
-        if r % sh == 0 and c % sw == 0 and r <= h - kh and c <= w - kw:
+        if r % sh == 0 and c % sw == 0 and r <= h + 2 * ph - eh and c <= w + 2 * pw - ew:
             out = out[1:] + [acc]
-        x = _rotate(x, hw)
+        x = _rotate(x, hw, 1)
         c += 1
         if c == w:
             c = 0
@@ -92,7 +109,7 @@ def _pool(x, c, h, w, kh, kw, sh, sw, is_max):
             for i in range(c * ohw):
                 shifted.append(pooled[i // ohw] if i % ohw == ohw - 1 else out[i + 1])
             out = shifted
-        x = _rotate(x, hw)
+        x = _rotate(x, hw, 1)
         col += 1
         if col == w:
             col = 0
@@ -144,6 +161,41 @@ def _dense_rom(x, weights, biases, mults, shift, rows, n_in, n_out, lo, hi, acc_
         j = 0 if wrap else max(min(j + (1 if last else 0), n_out - 1), 0)
         if last:
             acc = biases[j]
+    return out
+
+
+def _dense_rom_rt(x, weights, biases, mults, shifts, rows, n_in, n_out, lo, hi, acc_bits, requant):
+    """`_dense_rom` with every number of the network in a table loaded at run time (`RUNTIME_TABLES` of the module,
+    siliconize/memory.py): `weights` (row-major), `biases` (int32), and for a hidden layer `mults` (M0) and `shifts` (n - 1),
+    so one bitstream serves every network of this shape. Nothing about the values is known at compile time, so
+    the accumulator holds the widest sum any int8 input and weight and any int32 bias can make (`acc_bits`), and the
+    requantization shifts by the table's amount: round half up of acc * M0 / 2**n is ((acc * M0 >> (n - 1)) + 1) >> 1.
+    A table is read inside the loop only: the bias is added at the first term of an output (`i == 0`) instead of
+    being the accumulator's start."""
+    out = [0] * (rows * n_out)
+    acc = 0
+    i = 0
+    j = 0
+    k = 0
+    o = 0
+    w = 0
+    for t in range(max(rows * n_out * n_in + 1, 1025)):
+        if t == rows * n_out * n_in:       # the exit check comes first: the loop leaves with every result stored
+            break
+        first = biases[max(min(j, n_out - 1), 0)] if i == 0 else acc
+        acc = SInt[acc_bits](first + (weights[w] if w < n_out * n_in else 0) * x[max(min(k, rows * n_in - 1), 0)])
+        last = i >= n_in - 1
+        if last:
+            y = acc
+            if requant:
+                y = (((acc * mults[max(min(j, n_out - 1), 0)]) >> shifts[max(min(j, n_out - 1), 0)]) + 1) >> 1
+            out[max(min(o, rows * n_out - 1), 0)] = min(max(y, lo), hi)
+            o = max(min(o + 1, rows * n_out - 1), 0)
+        i = 0 if last else max(min(i + 1, n_in - 1), 0)
+        wrap = last and j >= n_out - 1
+        k = max(min(k + 1, rows * n_in - 1), 0) if (not last or wrap) else max(min(k - (n_in - 1), rows * n_in - 1), 0)
+        w = 0 if w >= n_out * n_in - 1 else max(min(w + 1, n_out * n_in - 1), 0)
+        j = 0 if wrap else max(min(j + (1 if last else 0), n_out - 1), 0)
     return out
 
 

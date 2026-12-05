@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__, boards, steps
+from . import __version__, boards, formal, steps
 from .board_design import delay_model_label
 from .frontend import CompileError
 from .tools import SYNTH_TARGETS
@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
                                        "each feature needs) and `siliconize serve` (the editor service, JSON-RPC on "
                                        "stdio; docs/SERVICE_PROTOCOL.md)")
     p.add_argument("source", type=Path, nargs="?", help="Python file containing the function")
-    p.add_argument("--top", help="function to compile (default: the only public function in the file)")
+    p.add_argument("--top", help="function to compile (default: the only public function with a fully annotated signature)")
     p.add_argument("-o", "--out", type=Path, default=Path("build"), help="output directory (default: build/)")
     p.add_argument("--sim", action="store_true", help="run the generated testbench (with --board, also the board-level one)")
     p.add_argument("--simulator", choices=["auto", "iverilog", "verilator"], default="auto")
@@ -34,9 +34,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "directory (with --board, the board-level run to <board top>.vcd); view them in GTKWave "
                         "or Surfer. The design Verilog is unchanged (only a copy of the testbench dumps).")
     p.add_argument("--lint", action="store_true", help="lint the generated Verilog with verilator -Wall")
-    p.add_argument("--netlist", choices=["ise"] + [f"yosys-{f}" for f in NETLIST_FAMILIES],
-                   help="synthesize with the vendor tool (ise: Xilinx XST) or Yosys for one family, and simulate "
+    p.add_argument("--netlist", choices=[*steps.VENDORS] + [f"yosys-{f}" for f in NETLIST_FAMILIES],
+                   help="synthesize with the vendor tool (ise: Xilinx XST, quartus: Intel Quartus, vivado: AMD Vivado) or Yosys for one "
+                        "family, and simulate "
                         "ITS netlist with the family's cell models against the Python vectors")
+    p.add_argument("--prove", action="store_true",
+                   help="prove with the Yosys SAT solver that the generated Verilog equals the IR for EVERY input "
+                        "(combinational and pipelined designs; a timeout is reported as not proved)")
     p.add_argument("--portability", action="store_true",
                    help="check the design against the portable Verilog subset and parse it with every front end")
     p.add_argument("--synth", choices=sorted(SYNTH_TARGETS), help="synthesize with Yosys for an FPGA family")
@@ -44,8 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also generate a board top level, constraints and build scripts (see --list-boards), "
                         "and check the design with the open-source tools: lint, RTL and board simulation and the "
                         "Yosys netlist simulation for the board's FPGA family (--quick skips the last; an "
-                        "explicit action switch below runs just that action; the optional Xilinx ISE flow "
-                        "is --netlist ise / --timing ise / --build)")
+                        "explicit action switch below runs just that action; the optional vendor flows "
+                        "are --netlist ise|quartus|vivado / --timing ise|quartus|vivado / --build)")
     p.add_argument("--bundle", action="store_true",
                    help="with --board: build ALL the @siliconize.hardware functions of the file as one board design "
                         "(one core each, a function select in the call frame; siliconize/bundle.py)")
@@ -58,9 +62,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--build", action="store_true",
                    help="with --board: run the board's tested build flow(s) to a bitstream and report Fmax/resources")
     p.add_argument("--leds", action="store_true", help="with --board: show the low bits of each result on the LEDs")
-    p.add_argument("--timing", choices=["ise"],
+    p.add_argument("--timing", choices=[*steps.VENDORS],
                    help="place and route with the vendor tool and report whether the clock "
-                        "(--clock, default 50 MHz) is met, with the worst slack")
+                        "is met (the --clock, else the function's @schedule(clock=), else the board's clock; "
+                        "50 MHz with no board), with the worst slack")
     p.add_argument("--strict", action="store_true", help="treat warnings (e.g. possible overflow) as errors")
     p.add_argument("--dump-ir", action="store_true", help="print the optimized dataflow graph")
     g = p.add_argument_group("advanced overrides (never required: inferred from the program and the board)")
@@ -69,6 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
                                    "to meet it")
     g.add_argument("--lanes", type=int, metavar="N",
                    help="N copies of a multi-cycle design working on consecutive inputs (results stay in order)")
+    g.add_argument("--no-auto-lanes", dest="auto_lanes", action="store_false",
+                   help="with --board and no --lanes, the compiler picks the lane count of a loop design (as many "
+                        "copies as the link can feed and the device holds); this switch means one lane")
     g.add_argument("--max-multipliers", type=int, metavar="N",
                    help="time-multiplex at most N multipliers (default: the board device's DSP blocks)")
     g.add_argument("--max-dividers", type=int, metavar="N", help="time-multiplex at most N dividers")
@@ -133,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         c = steps.compile_design(args.source, args.top, clock_mhz=clock_mhz, lanes=args.lanes,
                                  multipliers=args.max_multipliers, dividers=args.max_dividers,
                                  example_args=example_args, margin=args.example_margin, examples=args.examples,
-                                 board=args.board)
+                                 board=args.board, auto_lanes=args.auto_lanes)
     except CompileError as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -150,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
+    if args.prove and c.kind != "dataflow":
+        print(f"proof: unsupported: {formal.unsupported_reason(graph)}")
     if c.kind == "cycle":
         return _main_cycle(args, c, out)
     if c.kind == "stream":
@@ -211,7 +221,15 @@ def _main_dataflow(args, c, out, clock_mhz) -> int:
         if not board.hardware_tested:
             print(f"  note: siliconize has not been run on a real {board.title} yet (pins from {board.sources[0]})")
 
-    return _run_tools(args, out, design, tb, graph.module, graph, board_files, board, clock_mhz)
+    code = _run_tools(args, out, design, tb, graph.module, graph, board_files, board, clock_mhz)
+    if args.prove:
+        proof = steps.run_proof(c, built, gen)
+        print(f"proof (Yosys SAT, IR = generated Verilog): {proof.summary}")
+        for cycle, values in proof.counterexample.items():
+            print(f"  cycle {cycle}: " + ", ".join(f"{k}={v}" for k, v in values.items()))
+        code = code or (0 if proof.status in ("proved", "unsupported") else 1)
+    print("  " + steps.verification_line(gen, proof if args.prove else None))
+    return code
 
 
 def _signature(graph) -> tuple[str, str]:
@@ -258,7 +276,7 @@ def _main_bundle(args, parser) -> int:
             print(f"error: {args.source} has {len(names)} @siliconize.hardware function(s); a bundle needs at least two",
                   file=sys.stderr)
             return 1
-        design = bundle.design_of([bundle.compile_member(args.source, n, args.board) for n in names], args.board)
+        design = bundle.design_of([bundle.compile_member(args.source, n, args.board, auto_lanes=args.auto_lanes) for n in names], args.board)
         out = args.out
         out.mkdir(parents=True, exist_ok=True)
         gen, board, files = design.write(out, args.vectors, args.seed, toolchains=args.toolchain, leds=args.leds)
@@ -268,8 +286,10 @@ def _main_bundle(args, parser) -> int:
     print(f"siliconize: bundled {args.source}: " + "; ".join(
         f"{m.name}({steps.signature(m.graph)[0]}) -> {steps.signature(m.graph)[1]}" for m in design.members))
     print(f"  {str(out / gen.design):<34} design ({len(names)} cores and `bundle`, function select in the call frame)")
-    print(f"  {str(out / gen.tb):<34} self-checking testbench ({len(gen.inputs)} golden vectors of all functions, interleaved)")
-    _list_board_files(out, board, files, False, args.leds)
+    streams = design.graph.is_stream
+    print(f"  {str(out / gen.tb):<34} self-checking testbench ({len(gen.inputs)} golden "
+          f"{'streams (a call of a function of numbers is a stream of one element)' if streams else 'vectors'} of all functions, interleaved)")
+    _list_board_files(out, board, files, streams, args.leds)
     if not board.hardware_tested:
         print(f"  note: siliconize has not been run on a real {board.title} yet (pins from {board.sources[0]})")
     return _run_tools(args, out, gen.design, gen.tb, design.graph.module, design.graph, files, board, None)
@@ -294,16 +314,20 @@ def _report_fit(args, out, design, top, board_files, board) -> bool:
     when it does not fit, so that the vendor build is not started on a design the device cannot hold."""
     r = steps.check_fit(out, design, board_files, board)
     if r.status == "skipped":
+        if r.device:
+            print(f"fit: not estimated for {r.device}: a cycle-level (pin) design has no bridge frames to size")
         return True
     if r.status == "unavailable":
-        print(f"fit: no estimate for {r.device} (needs yosys)")
+        print(f"fit: no estimate for {r.device} (needs Yosys, or the vendor tool for MAX 10)")
         return True
     f = r.fit
     print(f"fit: {f.summary()}")
     if r.refused:
-        print(f"error: {top} does not fit {r.device}: about {f.luts} LUTs needed, {f.limit} available (the vendor map "
-              "would overmap it). Share more, shrink the design or choose a bigger device.", file=sys.stderr)
+        print(f"error: {top} {f.message()}. The Verilog is written; the vendor map would overmap it. Share more, "
+              "shrink the design or choose a bigger device.", file=sys.stderr)
         return False
+    if f.enforced and f.crowded:
+        print(f"warning: {top} {f.message()}")
     return True
 
 
@@ -335,9 +359,9 @@ def _run_tools(args, out, design, tb, top, graph, board_files, board, clock_mhz)
     if args.sim and board_files:
         r = steps.run_board_simulation(out, design, board_files, board, args.simulator, args.vcd)
         ok &= _report_simulation("board simulation", r, f", UART at {board.baud} baud")
-    if args.netlist == "ise":
+    if args.netlist in steps.VENDORS:
         r = steps.run_netlist(out, design, top, tb, args.netlist)
-        print(f"vendor netlist simulation (Xilinx XST + UNISIM models): {r.summary}")
+        print(f"vendor netlist simulation ({steps.vendor_module(args.netlist).NETLIST_LABEL}): {r.summary}")
         ok &= r.ok
     elif args.netlist:
         family = args.netlist.removeprefix("yosys-")
@@ -374,8 +398,6 @@ def _run_tools(args, out, design, tb, top, graph, board_files, board, clock_mhz)
 
 def _vendor_timing(args, out, design, graph, board_files, board, clock_mhz) -> bool:
     """--timing VENDOR: the vendor's place and route and timing verdict (see steps.vendor_timing)."""
-    from .vendors import ise
-
     vt = steps.vendor_timing(out, design, graph, board_files, board, args.timing, clock_mhz)
     if vt.kind == "skipped":
         print(f"vendor timing: skipped: {vt.reason}")
@@ -386,7 +408,7 @@ def _vendor_timing(args, out, design, graph, board_files, board, clock_mhz) -> b
         print("vendor timing: not applicable to cycle-level designs (timing comes from the build's own report: "
               "use --board with --build)")
     else:
-        print(f"vendor timing (Xilinx ISE place & route + trce, {ise.PART}, design in a register harness):")
+        print(f"vendor timing ({steps.vendor_module(args.timing).TIMING_LABEL}):")
         print(_indented(vt.result.summary))
     return vt.ok
 

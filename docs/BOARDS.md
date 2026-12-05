@@ -21,14 +21,15 @@ FSM). The *flows* differ:
 | `icebreaker` | iCE40UP5K-SG48 | 12 MHz | FT2232H, 115200 | `icestorm` ✅, `radiant` ⚠️ | bitstream built in the test suite; no hardware run |
 | `ulx3s_12f/25f/45f/85f` | ECP5 LFE5U-xxF-6BG381C | 25 MHz | FT231X, 115200 | `trellis` ✅, `diamond` ⚠️ | 85F bitstream built in the test suite; no hardware run |
 | `tangnano9k` | GW1NR-LV9QN88PC6/I5 | 27 MHz | BL702, 115200 | `apicula` ✅, `gowin` ⚠️ | bitstream built in the test suite; no hardware run |
-| `arty_a7_35` | Artix-7 XC7A35T-1L CSG324 | 100 MHz | FT2232HQ, 115200 | `vivado` ⚠️ | generated only |
-| `basys3` | Artix-7 XC7A35T-1 CPG236 | 100 MHz | FT2232HQ, 115200 | `vivado` ⚠️ | generated only |
-| `max1000` | MAX 10 10M08SAU169C8G | 12 MHz | FT2232H, 115200 | `quartus` ⚠️ | generated only; UART pins from LiteX only |
+| `arty_a7_35` | Artix-7 XC7A35T-1L CSG324 | 100 MHz | FT2232HQ, 115200 | `vivado` ✅ | built and verified in Vivado 2026.1 (netlist simulation, timing, bitstream), not run on a board; pins from the vendor XDC |
+| `basys3` | Artix-7 XC7A35T-1 CPG236 | 100 MHz | FT2232HQ, 115200 | `vivado` ✅ | built in Vivado 2026.1 (add; the Arty A7 carries the full verification), not run on a board; pins from the vendor XDC |
+| `max1000` | MAX 10 10M08SAU169C8G | 12 MHz | FT2232H, 115200 | `quartus` ✅ | built and verified in Quartus Prime Lite 25.1 (netlist simulation, timing, `.sof`), not run on a board; UART pins from LiteX only |
 | (none) | Microchip PolarFire etc. | | | `libero` ⚠️ | generator only, no board registered |
 
 ✅ = siliconize runs the generated script end to end to a bitstream (`tests/test_boards.py`;
 Yosys + nextpnr + the packer from the `yowasp-*` / `apycula` Python packages) and checks that
-nextpnr's timing meets the board clock. ISE runs in Docker.
+nextpnr's timing meets the board clock. ISE runs in Docker. Quartus runs natively (`QUARTUS_ROOTDIR`, below): the build
+reports TimeQuest's Fmax and verdict and the Fitter's resources, and `--netlist quartus` simulates Quartus' own netlist.
 ⚠️ = **UNTESTED**: the vendor tool was not available. The files say so in their first line and
 the CLI prints it. The only check is syntax level: every Tcl file (build script, XDC, SDC, QSF,
 PDC) is evaluated by `tclsh` in a safe interpreter with all vendor commands stubbed out, which
@@ -61,6 +62,63 @@ the vendor's or the board project's own constraint file. Known doubts are in `no
 in the board catalog (`loader=`): the Mojo V3's own, and openFPGALoader for the others (see "Running the hardware regression on your board"). To use another programmer
 (`iceprog`, the vendor's tool), load the bitstream yourself, then run `python -m siliconize.host <name>_board.json
 --port /dev/ttyUSB1` (the host checks the board's design identity before any call, see below).
+
+## Intel Quartus (MAX1000, MAX 10)
+
+`--board max1000 --build` runs the generated `build_quartus.tcl` with `quartus_sh -t` (everything Quartus writes goes to
+`build/quartus/`) and reports the Fitter's logic elements, 9-bit multipliers and M9K blocks and TimeQuest's Fmax and verdict
+at the board clock; the bitstream is `build/quartus/siliconize_top.sof` (and `.pof` for the flash). Quartus is found
+through the environment variable `QUARTUS_ROOTDIR` (the `quartus` folder of the install, e.g.
+`/opt/intelFPGA_lite/25.1/quartus`), else `quartus_sh` on `PATH`; `siliconize doctor` shows what it found. Quartus Prime
+Lite (free) covers the MAX 10 10M08.
+
+* **Fit check.** Every `--board max1000` compile judges whether the design fits the 8,064 logic elements before the build starts:
+  with Quartus installed by running its Analysis & Synthesis (and the Fitter, where the synthesis is up to 20% over the device)
+  on the board design with the board's constraints; without Quartus by a Yosys count calibrated against it. The ML layout
+  loop uses the same judge. docs/ML.md, "The fit judge", has the method and the measurements.
+
+* `--netlist quartus` has Quartus synthesize the design (Analysis & Synthesis), write the functional Verilog netlist with
+  `quartus_eda` and simulates it with Icarus Verilog against the Python vectors, using Intel's own simulation models
+  (`eda/sim_lib/fiftyfivenm_atoms.v`, `altera_primitives.v`). One thing is replaced: the I/O buffer atoms wrap an
+  encrypted (IEEE 1735) model no open simulator can read, so their two inner modules are pass-throughs (a pad buffer is a wire
+  in a functional simulation). The netlist is post-synthesis, not post-fit: the fit would have to place every port of a wide
+  design on the device's pins. The check was seen to fail when a LUT of the netlist is altered.
+* `--timing quartus` places and routes the design in the same register harness as `--timing ise` (on the 10M08) and reports
+  TimeQuest's worst slack and Fmax.
+* Tested with Quartus Prime Lite 25.1 (add, gcd, a pipelined multiplier, a small MLP; `tests/test_quartus.py`). Not run on a board.
+
+## AMD Vivado (Arty A7, Basys 3: Artix-7)
+
+`--board arty_a7_35 --build` (or `basys3`) runs the generated `build_vivado.tcl` with `vivado -mode batch` (everything Vivado
+writes goes to `build/vivado/`: `report_timing_summary` and `report_utilization` reports and the bitstream
+`build/vivado/siliconize_top.bit`) and reports Fmax and Vivado's verdict at the board clock, with the slice LUTs, slice
+registers, DSP48E1 blocks and block RAM tiles it used. Vivado is found through the environment variable `XILINX_VIVADO` (the
+install folder, which Vivado's `settings64.sh` sets), else `vivado` on `PATH`; `siliconize doctor` shows what it found. Vivado
+needs a licence file (the free Basic tier covers the Artix-7 35T) and, on a recent Linux, `libncurses.so.5` and `libtinfo.so.5`
+(CONTRIBUTING.md).
+
+* `--netlist vivado` has Vivado synthesize the design (out of context, so the ports stay as written), writes the
+  post-synthesis netlist with `write_verilog -mode funcsim` and simulates it with Icarus Verilog against the Python vectors,
+  using AMD's UNISIM models and `glbl.v` from the install (`data/verilog/src`, compiled at run time, none copied). The check
+  was seen to fail when one LUT's `INIT` of the netlist is changed (`tests/test_vivado.py`).
+* `--timing vivado` places and routes the design in the same register harness as `--timing ise` (on the XC7A35T-1L) and reports
+  the worst setup slack and Fmax from Vivado's timing summary.
+* Tested with Vivado 2026.1 (add, gcd, a pipelined multiplier, a small MLP; `tests/test_vivado.py`): netlist simulation matches
+  Python for all four, the harness meets 50 MHz for all four (Fmax 440, 208, 429 and 56 MHz), and the Arty A7 board design of
+  add (327 LUTs / 246 FFs / 1 block RAM, 155 MHz at the 100 MHz clock), gcd (332 / 258, 160 MHz) and the multiplier meet 100 MHz;
+  add also builds for the Basys 3 (323 / 245, 153 MHz).
+* The ML designs of the hardware regression, built for the Arty A7 with `scripts/hw_regress.py --board arty_a7_35` (build and
+  timing only, no board): `ml_conv_grouped` meets 100 MHz (102 MHz; 5080 LUTs, 5512 FFs, 2 DSP48E1, 4 block RAM tiles) and
+  `ml_conv_dilated` too (108 MHz; 4360 / 4024 / 2 / 2). With the calibrated `xilinx7` model (docs/TIMING.md, section 2b):
+  `ml_conv_grouped` 102.0 MHz, `ml_conv_dilated` 121.4 MHz and `ml_bilstm` 101.1 MHz (6837 LUTs, 5284 FFs, 40 DSP48E1, 6
+  block RAM tiles) meet 100 MHz; `ml_groupnorm` (14272 LUTs of 20800, 18760 FFs, 22 DSP48E1, 3 block RAM tiles) fits but
+  reaches 93.1 MHz: open finding below.
+* Memory: Vivado with its default threads needs more than 8 GB for the largest of these (`ml_groupnorm`: killed by an 8 GB
+  limit in 3 of 4 runs, built in the fourth); the 4 designs of the hardware regression were built one at a time.
+* **Open finding:** `ml_groupnorm` misses 100 MHz (93.1 MHz): the first cycle of a shared multi-cycle multiplier (state register,
+  10-way operand multiplexer, then a DSP whose input is not registered) is estimated at 7.7 ns and takes 11.2 ns; no margin
+  shortens it (docs/TIMING.md, section 2b; WORKPLAN M16.15). The `xilinx7` model itself is calibrated against Vivado, with a
+  margin computed from the measured designs. Only Artix-7 is installed here, so no other 7 series or UltraScale device was tried. Not run on a board.
 
 ## Running on a Mojo V3 (Spartan-6 XC6SLX9)
 
@@ -119,7 +177,7 @@ wrapper, its testbench, the simulated board and the host.
 | host → FPGA | `1ttttttt` + IN_BYTES + CRC16 | call with 7-bit tag `t`; arguments little-endian, first parameter in the lowest bits |
 | FPGA → host | `1ttttttt` + OUT_BYTES + CRC16 | its result (always in call order) |
 | host → FPGA | `0x49` (`I`) | IDENTIFY |
-| FPGA → host | `I` `siliconize` ver status crc_errors hash[8] in[2] out[2] log2(depth) n name[n] nf {len name hash[8]}×nf CRC16 | identity record (`nf`: the functions of a bundle, 0 for a single function) |
+| FPGA → host | `I` `silicz` ver status crc_errors hash[8] in[2] out[2] log2(depth) n name[n] nf {len name hash[8]}×nf CRC16 | identity record (`nf`: the functions of a bundle, 0 for a single function) |
 | host → FPGA | `0x50` (`P`) | PING |
 | FPGA → host | `P` | answer to PING |
 | host → FPGA | other `0x00`–`0x7f` | reserved: ignored, sets status bit 1 |
@@ -146,9 +204,18 @@ wrapper, its testbench, the simulated board and the host.
   bundle (all cores, the frame layout and the list of functions); the identity record lists each function's name and
   the design hash it has when compiled alone for the board, so a host can tell that the board holds a bundle containing
   a given function (`protocol.holds`). `Board.check_identity` names the bundle when the board holds one instead of the
-  expected design. At most 16 functions with distinct ASCII names; dataflow functions only: stream designs (their
-  frames carry end markers and their results do not pair with calls) and designs on pins are refused by name with the
-  reason. `siliconize FILE --bundle --board B` builds the bundle of the file's hardware functions with the same checks
+  expected design. At most 16 functions with distinct ASCII names; designs on pins are refused by name with the
+  reason (they own the pins). **Streams in a bundle** (generators over `Stream[T]`): their frames carry an end
+  flag and their results do not pair with calls, so a bundle with a stream is a *stream design* on the link (the
+  wrapper's stream mode, unchanged; frame format and protocol version unchanged): every frame is one transfer, `fn`
+  selects the function, an element of a stream has its function's arguments in `pay`, and the end frame goes to the
+  function whose stream is open (its `fn` is ignored). The bundle runs one stream at a time: the next stream starts
+  when the last end marker has come out, or at once if it is for the same function. A function of numbers in such a
+  bundle is a stream of one element: the host sends the call frame and an end frame, the bundle returns the result and
+  then makes the end marker itself (so a call costs a round trip each, no pipelining of calls; a bundle of numbers
+  only is unchanged and pipelines). The bundle also tells the wrapper when a function of numbers has a call inside
+  (`busy`), because the wrapper's barrier waits for silence only as long as a stream core's latency, and a loop core
+  may run for thousands of cycles. `siliconize FILE --bundle --board B` builds the bundle of the file's hardware functions with the same checks
   as one function (lint, RTL and board simulation with the calls of all functions interleaved, the netlist
   simulation); `python -m siliconize run` builds and loads it by itself.
 * **Barrier.** The wrapper answers IDENTIFY and PING only after every earlier call has been
@@ -160,7 +227,7 @@ wrapper, its testbench, the simulated board and the host.
   outstanding, the host sends PING (up to 3 per stall); the one-byte answer releases the
   packet and is skipped. Because PING is a barrier, an answer to it while results are still
   missing proves they were lost (immediate `LinkTimeout` instead of waiting). IDENTIFY uses the
-  same flush; the identity record itself is at most 57 bytes. No FIFO slot is needed, so the
+  same flush; the identity record of a single function is at most 59 bytes (24 fixed, the name of at most 32, the function count, the CRC-16; a bundle adds name length, name and 8-byte hash per function). No FIFO slot is needed, so the
   full `fifo_depth` window is used. Protocol-1 bitstreams keep the earlier workaround (an extra
   flush call, window `fifo_depth - 1`). `tests/test_device.py::test_host_survives_usb_without_zero_length_packets`
   reproduces the withholding on the simulated board.
@@ -302,14 +369,14 @@ with the board pinout / schematic before wiring anything to them.
 loader) and runs the layout's exchanges over the USB serial port at the board's baud rate (a PASS needs exactly the
 Python model's answers and nothing else); `scripts/hw_regress.py uart_echo i2c_probe` does build, timing and board
 check. Measured (ISE, 50 MHz, whole board design): `uart_echo` 109 LUT / 71 FF, minimum period 6.0 ns;
-`i2c_probe` 278 LUT / 162 FF, 7.8 ns.
+`i2c_probe` 285 LUT / 165 FF (latest figures: [HW_RESULTS.md](HW_RESULTS.md)).
 
 **Concurrent processes** (siliconize/procs.py): a design made of several processes and channels has the same pins and
 the same board files as a single process (its top level `<fn>` has the design's pins; every process that reads a
 design pin has its own synchroniser, channel signals have none). `examples/concurrent.py`: `concurrent_echo` (UART
 receiver -> FIFO -> UART transmitter, the same exchanges as `uart_echo`) and `concurrent_probe` (UART -> I2C master
 -> UART, the answers of `i2c_probe`); `scripts/hw_regress.py concurrent_echo concurrent_probe`. Measured (ISE, 50 MHz,
-whole board design, built but not yet run on the board): `concurrent_echo` 173 LUT / 109 FF, 5.3 ns; `concurrent_probe`
+whole board design; both pass on the Mojo V3, 10/10 exchanges, see [HW_RESULTS.md](HW_RESULTS.md)): `concurrent_echo` 173 LUT / 109 FF, 5.3 ns; `concurrent_probe`
 353 LUT / 222 FF, 7.8 ns.
 
 ## Running the hardware regression on your board
@@ -317,8 +384,8 @@ whole board design, built but not yet run on the board): `concurrent_echo` 173 L
 `scripts/hw_regress.py` builds every reference design for a board, loads it and checks it against the Python
 golden vectors. It is one path for every board: what differs (the build flow, the loader) comes from the board
 catalog and `siliconize/vendors/flows.py`, so it works with any board that has a *tested* build flow
-(`python -m siliconize --list-boards`: `icestorm`, `trellis`, `apicula`, `ise`; boards with only
-untested flows, such as the Artix-7 boards, cannot be built by the script yet).
+(`python -m siliconize --list-boards`: `icestorm`, `trellis`, `apicula`, `ise`, `vivado`, `quartus`; boards with only
+untested flows cannot be built by the script).
 
 On iCE40, a very long combinational carry chain (about 400 cells) makes YoWASP Yosys' abc9 pass die with "call stack
 exhausted"; the flow, and `build_icestorm.sh` itself, then repeat the synthesis without abc9. Nothing to configure.
@@ -415,7 +482,7 @@ external memory"); `siliconize <model.py> --board ulx3s_85f` then makes a board 
   `sdram_cas_n`, `sdram_we_n`, `sdram_a[..]`, `sdram_ba[..]`, `sdram_dqm[..]`, `sdram_dq[..]` inout, roles `mem_out` / `mem_io`)
   and every constraint flow writes them with the board's I/O standard. The wrapper file also contains the weight memory and the
   controller (one file: every flow takes design + wrapper). Designs without SDRAM have byte-identical wrappers (checked with
-  `scripts/snapshot_verilog.py`) and the link protocol number is unchanged (4).
+  `scripts/snapshot_verilog.py`) and the link protocol number is unchanged (5).
 * **The memory-write command is an ordinary link frame.** The frame of a stream design is the element (8 bits) and the end flag;
   a design with memory has two more bits (so its frame is one bit wider, 2 payload bytes for an 8-bit element): LOAD (bit
   `layout["memory"]["load_bit"]`) and COMMIT. A LOAD frame carries one byte of the weight image for the memory instead of a stream
@@ -437,6 +504,33 @@ external memory"); `siliconize <model.py> --board ulx3s_85f` then makes a board 
 
 Not done: any silicon (no SDRAM board here: **untested on hardware**), the vendor netlist simulations (ISE, Yosys) and the
 bitstream builds of a memory design, an ODDR for the chip's clock, a wider load frame, controllers for HyperRAM and DDR3.
+
+## Weights loaded at run time (table-write frames)
+
+A design with *run-time tables* (docs/REFERENCE.md, "Tables loaded at run time"; the weights of a `runtime_weights=True` model,
+docs/ML.md) keeps those lists in block RAMs that the host writes over the link, so one bitstream serves every network of one
+shape. It is the same link: the frames, tags, CRC-16, PING barrier and retries are unchanged, **the protocol stays 5**, and a design
+without tables has byte-identical wrapper, frames and identity.
+
+* **The write command is an ordinary link frame.** A design with tables has one more flag bit after its arguments
+  (`layout["tables"]["ld_bit"]`; its frame is padded to hold a write too: `in_bytes` is the larger of the arguments and one write,
+  plus the flag). A frame with the flag set is not a call: its low bits are `data` (the word, `data_bits`), `addr`
+  (`addr_bits`) and `mem` (`mem_bits`, the table's number in `layout["tables"]["list"]`), little-endian from bit 0 like the arguments.
+  The wrapper takes it from its input register the cycle it is whole and writes the design's table port (`tw_valid`, `tw_mem`,
+  `tw_addr`, `tw_data`); it is not a call (no tag is used, no result is sent), so it counts nothing against the host's credit
+  and is neither answered nor counted by the design. A call frame behind it in the FIFO sees the new words.
+* **Host.** `siliconize.host.Board.load_tables({name: words})` (`QuantizedModel.load_weights(board)` for models) validates
+  every table first (known name, the whole depth, each word within the table's type: nothing is sent otherwise), then sends
+  the words in chunks of the credit window, each chunk ended by a PING whose answer says it was consumed, and compares the
+  board's CRC error counter before and after (IDENTIFY, a barrier): a damaged frame is dropped by the board, so the counter
+  moves and the whole load is repeated (a write is idempotent). Write only while no call is in flight (a PING first is a
+  barrier). The words the design holds at power-up are the ones of its Python module; `<name>_tables.json` beside the layout holds them
+  (`python -m siliconize.host <name>_board.json --port P` writes them first, then checks the golden vectors; `--tables FILE`
+  writes another network's words and `--vectors FILE` checks another network's golden vectors: the same bitstream, another network).
+* **Cost.** One frame per word (`in_bytes + 3` bytes on the link, no answer): the `6 -> 8 -> 3` model is 99 words; at the Mojo's
+  measured ~1 900 frames/s a 1 000-word network loads in about half a second. Verified: `tests/test_runtime_weights.py` (the real
+  wrapper in Verilator through `--port sim`, two networks on one design, a damaged table frame); on the Mojo: hw_regress
+  `ml_runtime_weights` passes (1512/1512 results for the first network, 256/256 for the second; docs/HW_RESULTS.md).
 
 ## How to add a board
 

@@ -200,12 +200,22 @@ def test_functions_the_compiler_refuses_run_as_python_and_the_rest_go_to_the_boa
     mod = load(tmp_path, "import siliconize\nfrom siliconize import Stream, UInt\n\n\n@siliconize.hardware\n"
                "def s(xs: Stream[UInt[8]]) -> Stream[UInt[8]]:\n    for x in xs:\n        yield x\n\n\n@siliconize.hardware\n"
                "def five() -> UInt[4]:\n    return 5\n\n\n@siliconize.hardware\ndef fine(a: UInt[4]) -> UInt[5]:\n"
-               "    return a + 1\n", "mixed")
-    assert mod.five() == 5 and mod.fine(3) == 4 and mod.s([1, 2]) == [1, 2]
+               "    return a + 1\n\n\n@siliconize.hardware\ndef weird(a: UInt[4]) -> UInt[4]:\n    return int(str(a))\n", "mixed")
+    assert mod.five() == 5 and mod.fine(3) == 4 and mod.s([1, 2]) == [1, 2] and mod.weird(7) == 7
     err = capfd.readouterr().err
-    assert "s: running as plain Python (s: a stream design" in err
-    assert "five: running as plain Python (five: a hardware function needs inputs" in err
-    assert mod.s.device is None and mod.five.device is None and mod.fine.device is not None
+    assert "weird: running as plain Python" in err and "s: running as plain Python" not in err
+    assert mod.weird.device is None
+    # a stream and functions of numbers (one with no parameters) share one board design, in the link's stream mode
+    assert mod.s.device is not None and mod.five.device is not None and mod.fine.device is not None
+    assert mod.s.device.link.bundle.names == ["s", "five", "fine"] and mod.s.device.link.bundle.graph.is_stream
+
+
+@needs_sim
+def test_one_stream_function_is_the_ordinary_stream_design(tmp_path, session):
+    one = load(tmp_path, "import siliconize\nfrom siliconize import Stream, UInt\n\n\n@siliconize.hardware\n"
+               "def s(xs: Stream[UInt[8]]) -> Stream[UInt[8]]:\n    for x in xs:\n        yield x + 1\n", "onestream")
+    assert one.s([1, 2, 254]) == [2, 3, 255] and type(one.s.device).__name__ == "FpgaDevice"
+    assert one.s.device.layout["stream"] and "functions" not in one.s.device.layout
 
 
 @needs_sim

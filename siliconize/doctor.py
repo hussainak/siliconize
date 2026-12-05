@@ -3,7 +3,7 @@
 """`siliconize doctor`: which tools the package can use are installed, and what each feature needs.
 
 The lookups are the ones the flows use (siliconize.tools, siliconize.boards.openfpgaloader,
-siliconize.vendors.ise); this module only adds the table that maps tools to features, versions and install hints.
+siliconize.vendors.ise, siliconize.vendors.quartus, siliconize.vendors.vivado); this module only adds the table that maps tools to features, versions and install hints.
 `siliconize doctor --json` prints :func:`report`, which is also the `doctor` method of the editor service."""
 
 from __future__ import annotations
@@ -52,6 +52,18 @@ def _ise():
     return "Xilinx ISE (native or Docker image)" if ise.timing_available() is None else None
 
 
+def _vivado():
+    from .vendors import vivado
+
+    return vivado.vivado()
+
+
+def _quartus():
+    from .vendors import quartus
+
+    return quartus.quartus_sh()
+
+
 def _iverilog():
     found = find_iverilog()
     return found[0][0] if found else None
@@ -91,8 +103,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool("openfpgaloader", "openFPGALoader (load a bitstream)", _openfpgaloader, package="openfpgaloader",
          extra="boards"),
     Tool("ise", "Xilinx ISE 14.7", _ise, kind="vendor", how=_VENDOR_HOW),
-    Tool("vivado", "AMD Vivado", _first("vivado"), kind="vendor", how=_VENDOR_HOW),
-    Tool("quartus", "Intel Quartus", _first("quartus_sh"), kind="vendor", how=_VENDOR_HOW),
+    Tool("vivado", "AMD Vivado", _vivado, kind="vendor", how=_VENDOR_HOW),
+    Tool("quartus", "Intel Quartus Prime", _quartus, kind="vendor", how=_VENDOR_HOW),
     Tool("radiant", "Lattice Radiant", _first("radiantc"), kind="vendor", how=_VENDOR_HOW),
     Tool("diamond", "Lattice Diamond", _first("pnmainc"), kind="vendor", how=_VENDOR_HOW),
     Tool("gowin", "Gowin EDA", _first("gw_sh"), kind="vendor", how=_VENDOR_HOW),
@@ -159,6 +171,10 @@ def _version(tool: Tool, path: str) -> str | None:
         except importlib.metadata.PackageNotFoundError:
             pass
     if tool.kind == "vendor" or not Path(path).exists():
+        if tool.name in ("quartus", "vivado"):
+            from .vendors import quartus, vivado
+
+            return {"quartus": quartus, "vivado": vivado}[tool.name].version()
         return "14.7" if tool.name == "ise" else None
     try:
         proc = subprocess.run([path, *tool.version_args], capture_output=True, text=True, timeout=15)

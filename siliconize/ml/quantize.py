@@ -58,7 +58,7 @@ import numpy as np
 
 from ..types import type_for_range
 from .graph import (ALIASES, GRU, LSTM, TAP_BITS, Activation, Add, Argmax, AvgPool, Concat, Conv2D, Dense, Gather, MatMul, MaxPool, ModelGraph, Mul, ReLU,
-                    LayerNorm, RMSNorm, Softmax, UnsupportedLayer, Upsample, ZeroStuff, _Binary, _Reindex, _sigmoid, _windows)
+                    LayerNorm, RMSNorm, Softmax, UnsupportedLayer, Upsample, ZeroStuff, _Binary, _Reindex, _sigmoid, _windows, conv_sums)
 
 INT8_MIN, INT8_MAX = -128, 127
 WEIGHT_MAX = 127            # symmetric: -128 is never used for weights
@@ -187,6 +187,8 @@ class QConv:
     out_ranges: list[tuple[int, int]] = field(default_factory=list)
     src: tuple = (0,)
     out: int = 1
+    groups: int = 1
+    dilation: tuple = (1, 1)
 
     @property
     def out_features(self) -> int:
@@ -196,9 +198,9 @@ class QConv:
         c, h, w = self.in_shape
         (ph, pw), (kh, kw) = self.padding, self.kernel
         maps = np.pad(q.reshape(-1, c, h, w), ((0, 0), (0, 0), (ph, ph), (pw, pw)))
-        win = _windows(maps.reshape(len(maps), -1), (c, h + 2 * ph, w + 2 * pw), kh, kw, *self.stride)
-        wt = np.asarray(self.weight, dtype=np.int64).reshape(len(self.weight), c, kh, kw)
-        acc = np.einsum("ncrsyx,ocyx->nors", win, wt) + np.asarray(self.bias, dtype=np.int64)[None, :, None, None]
+        win = _windows(maps.reshape(len(maps), -1), (c, h + 2 * ph, w + 2 * pw), kh, kw, *self.stride, *self.dilation)
+        wt = np.asarray(self.weight, dtype=np.int64).reshape(len(self.weight), c // self.groups, kh, kw)
+        acc = conv_sums(win, wt, self.groups) + np.asarray(self.bias, dtype=np.int64)[None, :, None, None]
         m = np.asarray([r[0] for r in self.requant], dtype=np.int64)[None, :, None, None]
         n = np.asarray([r[1] for r in self.requant], dtype=np.int64)[None, :, None, None]
         y = (acc * m + (np.int64(1) << (n - 1))) >> n
@@ -652,21 +654,53 @@ class QuantizedModel:
         from . import streamed
         from .codegen import generate_source
 
-        if streamed.streams_weights(self, board):
+        if streamed.streams_weights(self, board) and not kwargs.get("runtime_weights"):
             return streamed.generate_source(self, top_name, title=kwargs.get("title"))
 
         return generate_source(self, top_name, outputs=outputs, **kwargs)
 
+    def runtime_tables(self) -> dict[str, list[int]]:
+        """The words of the run-time tables of a ``runtime_weights=True`` module (name -> words): this network's weights,
+        biases and requantization numbers. Two models of one shape (the same layer sizes and ReLUs) have the same names
+        and depths, so either one's words fit a bitstream built from the other's module."""
+        from .codegen import runtime_tables
+
+        return runtime_tables(self)
+
+    def load_weights(self, target):
+        """Write this network's weights into a board that holds a ``runtime_weights=True`` design (any network of the same
+        shape): `target` is a :class:`siliconize.host.Board` or a ``siliconize.device`` handle on a board (``dev.board``).
+        Refuses a network of another shape or with values the bitstream cannot hold (before changing anything on the board)."""
+        board = getattr(target, "board", target)
+        words = self.runtime_tables()
+        have = [t["name"] for t in (board.lay.get("tables") or {"list": []})["list"]]
+        if sorted(have) != sorted(words):
+            raise ValueError(f"this network has tables {sorted(words)} but the board's design has {sorted(have)}: "
+                             "another shape (or not a runtime_weights design)")
+        board.load_tables(words)
+
     def write(self, path, top_name: str | None = None, outputs: str = "both", **kwargs):
+        """Write the module. With a `board` the layout is chosen for its FPGA (`device` defaults to it) and checked
+        with the fit estimate of that board (fitloop.py): while the design does not fit, more stages move to loops."""
         from pathlib import Path
+
+        from . import fitloop, layout, streamed
 
         path = Path(path)
         top = top_name or path.stem.replace("-", "_")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_siliconize_source(top, outputs=outputs, **kwargs))
-        from . import streamed
+        board = kwargs.get("board")
+        if board is not None and kwargs.get("device") is None:
+            kwargs["device"] = layout.board_device(board)
 
-        if streamed.streams_weights(self, kwargs.get("board")):     # the weights go to the board's memory: its image
+        def write_with(min_ram):
+            path.write_text(self.to_siliconize_source(top, outputs=outputs, min_ram=min_ram, **kwargs))
+
+        if board is None or kwargs.get("runtime_weights") or streamed.streams_weights(self, board):
+            write_with(0)
+        else:
+            fitloop.write_fitted(self, path, top, board, kwargs["device"], write_with)
+        if streamed.streams_weights(self, board) and not kwargs.get("runtime_weights"):     # the weights go to the board's memory: its image
             path.with_name(f"{path.stem}_weights.bin").write_bytes(bytes(streamed.image_bytes(self)))
         return path
 
@@ -927,7 +961,7 @@ def quantize(graph: ModelGraph, calib_x, multiplier_bits: int = 15, per_channel:
                 if isinstance(layer, Conv2D):
                     stage = QConv(qw, qb, relu, scale, w_scale, requant, out_scale, (lo, hi), layer.in_shape,
                                   layer.out_shape(layer.in_shape), layer.kernel, layer.stride, layer.padding, ranges,
-                                  acc_ranges, out_ranges)
+                                  acc_ranges, out_ranges, groups=layer.groups, dilation=layer.dilation)
                 else:
                     stage = QDense(qw, qb, relu, scale, w_scale, requant, out_scale, (lo, hi), ranges, acc_ranges,
                                    out_ranges, layer.rows)

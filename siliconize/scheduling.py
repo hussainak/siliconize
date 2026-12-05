@@ -91,9 +91,10 @@ from . import memory, srcmap, timing
 from .ir import M2_OPS, Graph, Node, div_range, evaluate, merge_src, mod_range
 from .sequential import SeqGraph, Transition, ready_function
 from .types import ceil_div, signed_width, type_for_range
-from .verilog import _SYMBOL, RESERVED_PORTS, Namer, VerilogEmitter, decl, is_mac_sum
+from .verilog import _SYMBOL, RESERVED_PORTS, Namer, VerilogEmitter, decl, is_mac_sum, literal
 
-# Devices with a known budget for `fit=`: DSP blocks (the multiplier limit), 6-input LUTs (the siliconize.fit
+# Devices with a known budget for `fit=`: DSP blocks (the multiplier limit; for ECP5 the MULT18X18D count that
+# nextpnr reports for the die, which is also the data sheet's "18x18 multipliers": 28 / 28 / 72 / 156), 6-input LUTs (the siliconize.fit
 # check of the whole design; 4-input LUTs for iCE40 and ECP5) and block RAM (`ram_blocks` of `ram_block_bits`
 # usable bits each, as 8-bit words: siliconize.ml.layout puts the weights of large models there).
 DEVICES = {
@@ -105,16 +106,18 @@ DEVICES = {
                 "ram_blocks": 50, "ram_block_bits": 32768},          # RAMB36E1: 4096 x 9
     "ice40up5k": {"family": "ice40", "dsp": 8, "luts": 5280,         # iCEBreaker (the 1 Mbit SPRAM is not inferred)
                   "ram_blocks": 30, "ram_block_bits": 4096},         # SB_RAM40_4K: 512 x 8
-    "lfe5u-25f": {"family": "ecp5", "dsp": 56, "luts": 24288,        # ULX3S-25F, ECP5-EVN ...
+    "lfe5u-25f": {"family": "ecp5", "dsp": 28, "luts": 24288,        # ULX3S-25F, ECP5-EVN ...
                   "ram_blocks": 56, "ram_block_bits": 16384},        # DP16KD: 2048 x 9
     # ULX3S 12F / 45F / 85F and the MAX1000 (Intel MAX 10, M9K: 1024 x 8 usable): resources from the vendors' family
     # data sheets, so that the board catalog needs no RAM figure of its own (ml.layout.board_ram_bits)
     "lfe5u-12f": {"family": "ecp5", "dsp": 28, "luts": 12144, "ram_blocks": 32, "ram_block_bits": 16384},
-    "lfe5u-45f": {"family": "ecp5", "dsp": 80, "luts": 43848, "ram_blocks": 108, "ram_block_bits": 16384},
+    "lfe5u-45f": {"family": "ecp5", "dsp": 72, "luts": 43848, "ram_blocks": 108, "ram_block_bits": 16384},
     "lfe5u-85f": {"family": "ecp5", "dsp": 156, "luts": 83640, "ram_blocks": 208, "ram_block_bits": 16384},
     "10m08": {"family": "max10", "dsp": 24, "luts": 8064, "ram_blocks": 42, "ram_block_bits": 8192},
 }
 
+MAX_TRACE_TRIPS = 1 << 16   # loops with more iterations get no RAM address analysis (_address_traces)
+NEVER = 1 << 30             # an iteration distance that does not occur
 SELECT_CHAIN = 128      # the longest `?:` chain, or `||` chain of state tests, written as one expression (_select, _in_states)
 
 
@@ -141,6 +144,10 @@ class Options:
     dividers: int | None = None       # at most this many divider units
     lanes: int = 1                    # FSM copies for throughput
     fit: str | None = None            # device: derive the multiplier budget from its DSP blocks
+    modulo: bool = True               # software-pipeline loops; False only from board_design.fit_pipelining (not a user option)
+    link: float | None = None         # bytes per second the board's link carries each way (None: no link known)
+    crowding: float = 1.0             # >1: the device is crowded, nets are slower; the phase budget shrinks by this factor (board_design.fit_crowding)
+    auto_lanes: bool = True           # no lanes given: choose the count from the design and the link (:func:`auto_lanes`)
 
     @property
     def active(self) -> bool:
@@ -203,8 +210,11 @@ DECORATORS = ("schedule", "share", "hardware")
 def options_for(fn, override: dict | None = None, defaults: dict | None = None) -> Options:
     """Scheduling options: `defaults` (from the target board: its clock and device) < the function's
     ``@schedule``/``@share`` decorator < `override` (the command line)."""
-    base = Options(**{**(defaults or {}), **getattr(fn, "__siliconize_options__", {})})
-    return base.merged(**(override or {}))
+    own, override = getattr(fn, "__siliconize_options__", {}), override or {}
+    opts = Options(**{**(defaults or {}), **own}).merged(**override)
+    if "lanes" in own or override.get("lanes") is not None:      # an explicit count wins over the automatic choice
+        opts = replace(opts, auto_lanes=False)
+    return opts
 
 
 # ---------------------------------------------------------------------------
@@ -376,15 +386,8 @@ class ScheduledGraph(SeqGraph):
         limit = max_cycles if max_cycles is not None else min(self.core_max_latency, 50_000_000)
         regs: dict[int, int] = {}
         latched: dict[int, list[int]] = {}   # operands a multi-cycle unit took in an earlier phase
-        rams = {m.name: [0] * m.words for m in self.memories}
+        rams = {m.name: list(m.init) + [0] * (m.words - len(m.init)) if m.is_table else [0] * m.words for m in self.memories}
         cycles = 0
-
-        def ram_address(n, addrs):
-            m = n.attrs["mem"]
-            bank = addrs[1] if m.banks == 2 else 0
-            if n.op == "memwr" and n.attrs["invert"]:
-                bank = 1 - bank
-            return ((bank << m.aw) | (addrs[0] & ((1 << m.aw) - 1))) & (m.words - 1)
 
         def phase(block, p, wires, pend=None, own=latched):
             """Evaluate phase p into `wires`. Its RAM and register writes go to `pend` (applied by commit() at the
@@ -631,7 +634,7 @@ class ScheduledGraph(SeqGraph):
                 break
         for m in self.memories:
             ports = self.mem_ports[m]
-            lines.append(f"  RAM {m.name}: {m.depth} x {m.type}" + (", double-buffered" if m.banks == 2 else ", updated in place")
+            lines.append(f"  RAM {m.name}: {m.depth} x {m.type}" + (", double-buffered" if m.banks == 2 else ", updated in place" if not m.is_table else ", loaded at run time")
                          + f"; {len(ports['rd'])} read(s) and {len(ports['wr'])} write(s) per pass, one port each")
         if self.phase_regs:
             regs = list({phys(r).id: phys(r) for r in self.phase_regs}.values())
@@ -691,7 +694,61 @@ class DspShortage(ValueError):
     """The device has too few DSP blocks left for one multiplier of the design (after the float units')."""
 
 
+def _has_tables(graph) -> bool:
+    """Does the program read a run-time table (RUNTIME_TABLES)? (a system of concurrent processes has no nodes of its own)"""
+    return any(n.op == "tblrd" for n in getattr(graph, "nodes", ()))
+
+
 def apply(graph: Graph, opts: Options) -> Graph:
+    """Schedule `graph` with `opts` (:func:`_schedule`); with a link and a clock known and no lanes given, a multi-cycle
+    design gets the number of lanes :func:`auto_lanes` finds (the DSP blocks of the device are divided among them; the
+    LUTs are checked by siliconize.steps, which lowers the count when the copies do not fit)."""
+    if not (opts.auto_lanes and opts.link and opts.clock and opts.lanes == 1) or _has_tables(graph):
+        return _schedule(graph, opts)       # (a design with run-time tables is one core: its tables have one write port)
+    pristine = copy.deepcopy(graph)
+    g = _schedule(graph, opts)
+    n = auto_lanes(g, opts)
+    while n > 1:
+        try:
+            g = _schedule(copy.deepcopy(pristine), replace(opts, lanes=n))
+        except DspShortage:           # a multiplier of the design needs more DSP blocks than a lane's share
+            n -= 1
+            continue
+        g.lanes_auto = True       # (board_design.compile_for_board checks that the copies fit the device)
+        g.notes.append(f"lanes: {n} chosen automatically, the link feeds more calls than one lane finishes "
+                       "(--no-auto-lanes or lanes=1 for one)")
+        return g
+    return g
+
+
+AUTO_LANES_SAMPLE = 16     # random inputs whose cycle counts give the mean cycles per call (the model is slow)
+
+
+def auto_lanes(g, opts: Options) -> int:
+    """How many lanes of the scheduled design `g` the link can keep busy: the calls per second the link carries
+    (frame bytes: the payload, the tag byte and the CRC) times the cycles one call takes, over the clock.  The cycles
+    are the mean of the cycle model over a sample of random inputs (the proven bound is no estimate: gcd's is 65 538
+    cycles, its mean 22), taken only when the bound alone does not already show that one lane keeps up.  One for a design
+    that is not a multi-cycle FSM."""
+    from .boards import protocol
+    from .boards.bridge import port_fields
+    from .testbench import generate_inputs
+
+    if not hasattr(g, "core_max_latency"):
+        return 1
+    _, _, in_bits, out_bits = port_fields(g)
+    frame = (max(in_bits, out_bits) + 7) // 8 + 1 + protocol.CRC_BYTES
+    calls_per_cycle = opts.link / frame / (opts.clock * 1e6)         # what the link feeds, per clock cycle
+    if g.core_max_latency <= 1 / calls_per_cycle:       # (not a product: a while loop's proven bound can be a 2000-digit integer)
+        return 1
+    inputs, exhaustive = generate_inputs(g, AUTO_LANES_SAMPLE, 1)
+    # a small input space comes whole: thin it out evenly; else the random vectors (they follow the corner cases)
+    sample = inputs[::max(1, len(inputs) // AUTO_LANES_SAMPLE)] if exhaustive else inputs[-AUTO_LANES_SAMPLE:]
+    cycles = [g.run(*a)[1] for a in sample]
+    return max(1, math.ceil(calls_per_cycle * sum(cycles) / len(cycles)))
+
+
+def _schedule(graph: Graph, opts: Options) -> Graph:
     """Schedule `graph` with `opts`; returns it unchanged when there is nothing to do (float operations are lowered
     to integer logic first, except those that run on shared units, see float_units).  When the float units leave
     too few DSP blocks for the design's own multipliers, the float operations are lowered after all: their
@@ -716,10 +773,18 @@ def _apply(graph: Graph, opts: Options, units: frozenset) -> Graph:
         graph.clock = opts.clock
         graph.family = opts.family or "spartan6"
         return graph
+    tables = _has_tables(graph)
+    if tables and not opts.active:
+        raise ValueError("a design with run-time tables (RUNTIME_TABLES) is scheduled: give a --clock or a --board")
     if not opts.active:
         return graph
     seq = bool(getattr(graph, "stages", None))
     fam = _family(opts)
+    if tables:
+        if not seq:
+            raise ValueError("a run-time table (RUNTIME_TABLES) can only be read inside a hardware loop")
+        if opts.lanes > 1:
+            raise ValueError("a design with run-time tables has one table write port: lanes are not supported")
     if seq:
         graph = memory.apply(graph, fam)    # lists carried by a loop move into RAM where that is cheaper
     blocks = _block_roots(graph)
@@ -768,7 +833,7 @@ def _apply(graph: Graph, opts: Options, units: frozenset) -> Graph:
         # A combinational design is already fully pipelined (one input per cycle); timing-driven
         # pipelining of datapaths is the job of the pipelining pass, not of this scheduler.
         return graph
-    budget = math.inf if not opts.clock else phase_budget(opts.clock, fam)
+    budget = math.inf if not opts.clock else phase_budget(opts.clock, fam, opts.crowding)
     # The select decode depends on the width of the state register, which the schedule itself decides: schedule
     # on a copy, read the number of states, and schedule again for that width (a few rounds at most).
     bits = _state_bits(graph, opts, fam, limits, budget, counts)
@@ -950,12 +1015,11 @@ def _float_geometry(plan) -> dict:
                 what=f"{plan.latency} pipeline stage(s), one operation per cycle")
 
 
-def phase_budget(clock_mhz: float, fam) -> float:
+def phase_budget(clock_mhz: float, fam, crowding: float = 1.0) -> float:
     """ns of logic per cycle: the period minus the same safety margin the datapath pipeliner keeps
-    (siliconize.pipeline.DEFAULT_MARGIN) and the register overhead."""
-    from .pipeline import DEFAULT_MARGIN
-
-    return 1000.0 / clock_mhz * (1.0 - DEFAULT_MARGIN) - fam.reg_overhead
+    (`Family.safety`) and the register overhead; `crowding` (Options.crowding) divides the period first: in a crowded
+    device the nets are longer than the model's typical ones."""
+    return 1000.0 / clock_mhz * (1.0 - fam.safety()) / crowding - fam.reg_overhead
 
 
 def _block_roots(graph):
@@ -1121,6 +1185,7 @@ def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_b
     # divider prices them (not shared) for a one-bit state, as before float units; a float unit takes the real width.
     g.state_bits = state_bits if {"mul", "div"} & set(limits) else 1
     g.float_state_bits = state_bits
+    g.modulo = opts.modulo
     g.__dict__.update(graph.__dict__)
     g.warnings = list(getattr(graph, "warnings", []))
     if not getattr(graph, "stages", None):
@@ -1683,6 +1748,82 @@ class _Placement:
         self.long_ops: list[tuple[Node, float]] = []
 
 
+def ram_address(n: Node, addrs: list[int]) -> int:
+    """The word a RAM access touches: `addrs` = its address operand and (a double-buffered RAM) the bank."""
+    m = n.attrs["mem"]
+    bank = addrs[1] if m.banks == 2 else 0
+    if n.op == "memwr" and n.attrs["invert"]:
+        bank = 1 - bank
+    return ((bank << m.aw) | (addrs[0] & ((1 << m.aw) - 1))) & (m.words - 1)
+
+
+def _address_traces(g, b: Block, accesses: list[Node], trips: int) -> dict[int, list[int]]:
+    """The word each RAM access touches in iterations 0..trips-1 of loop `b`, for the accesses whose address is a
+    function of constants and of loop registers that themselves follow constants (a counter, a stride, a modulo;
+    anything data-dependent is left out). Found by running the iteration's address logic. An iteration that does
+    not run (a `break`) or a disabled write only removes accesses, so the trace is a superset."""
+    if trips > MAX_TRACE_TRIPS:
+        return {}
+    stage = g.stages[b.stage]
+    init = g.transitions[b.stage].init or [None] * len(stage.regs)
+    env: dict[int, int] = {}
+
+    def ev(n, memo):
+        if n.id in memo:
+            return memo[n.id]
+        if n.op == "const":
+            v = n.attrs["value"]
+        elif n.op == "reg":
+            v = env.get(n.id)
+        elif n.op in ("input", "memrd", "fop"):
+            v = None
+        else:
+            vals = [ev(a, memo) for a in n.args]
+            v = None if None in vals else vals[0] if n.op == "assume" else evaluate(n.op, vals, n.attrs)
+        memo[n.id] = v
+        return v
+
+    for r, i in zip(stage.regs, init):
+        v = ev(i, {}) if i is not None else None
+        if v is not None:
+            env[r.id] = r.type.wrap(v)
+    traces: dict[int, list[int]] = {n.id: [] for n in accesses}
+    for _ in range(trips):
+        memo: dict[int, int | None] = {}
+        for n in accesses:
+            if n.id in traces:
+                addrs = [ev(a, memo) for a in (n.args[:1] + n.args[3:] if n.op == "memwr" else n.args)]
+                if None in addrs:
+                    del traces[n.id]
+                else:
+                    traces[n.id].append(ram_address(n, addrs))
+        env = {r.id: r.type.wrap(v) for r, nx in zip(stage.regs, stage.next) if (v := ev(nx, memo)) is not None}
+    return traces
+
+
+def _disjoint(x: Node, y: Node) -> bool:
+    """The range analysis proves that RAM accesses x and y never touch the same word (a single-buffered RAM,
+    address ranges that do not overlap and need no masking)."""
+    m = x.attrs["mem"]
+    a, b = x.args[0], y.args[0]
+    return (m.banks == 1 and 0 <= min(a.lo, b.lo) and max(a.hi, b.hi) < m.words
+            and (a.hi < b.lo or b.hi < a.lo))
+
+
+def _min_distance(first: list[int] | None, later: list[int] | None) -> int:
+    """The smallest d >= 1 such that access `later` in iteration k+d touches a word `first` touched in iteration k
+    (NEVER if there is none); 1 when a trace is unknown."""
+    if first is None or later is None:
+        return 1
+    seen: dict[int, int] = {}
+    best = NEVER
+    for k, (a, w) in enumerate(zip(first, later)):
+        if w in seen:
+            best = min(best, k - seen[w])
+        seen[a] = k
+    return best
+
+
 def _modulo_schedule(g, b: Block, cone, it_cone, it_roots, sels, commit, ends, plain, place, dependencies,
                      shared, units_of, cost):
     """Software pipelining of a loop (modulo scheduling): iteration k+1 starts II cycles after iteration k, while
@@ -1696,14 +1837,16 @@ def _modulo_schedule(g, b: Block, cone, it_cone, it_roots, sels, commit, ends, p
       starts only once the previous one decided to continue: nothing runs speculatively;
     * a loop register written in phase w (its next value, gated by `stay`) is read by the next iteration no
       earlier than phase w - II + 1 (the recurrence bound; a read after w of its own iteration takes a copy);
-    * for every RAM, an iteration's accesses keep their order with the next iteration's (the addresses are not
-      analysed): a read after the previous iteration's writes, a write after its reads and writes;
+    * for every RAM, an iteration's accesses keep their order with a later iteration's that touches the same
+      word (a read after the write, a write after the read and the write), at the smallest iteration distance d
+      the address analysis cannot rule out (`_address_traces`: addresses that follow the loop counters; address
+      ranges that do not overlap; otherwise d = 1, the next iteration);
     * a multi-cycle unit is busy at most II cycles per operation.
     Values held longer than II cycles move along a chain of phase registers. Operations only used after the
     loop run after the last iteration (exit phases). The rule is general: it depends only on the dataflow graph,
     the delay model (clock) and the unit budget (device), never on the design."""
     D0, X0 = ends(plain)
-    if D0 < 1:
+    if D0 < 1 or not g.modulo:
         return None
     stage = g.stages[b.stage]
     n_next = len(stage.next)
@@ -1721,6 +1864,13 @@ def _modulo_schedule(g, b: Block, cone, it_cone, it_roots, sels, commit, ends, p
             use.setdefault(cls, {})[_slot_key(n)] = L
             longest = max(longest, L)
     ii = max([longest] + [-(-sum(v.values()) // units_of(c)) for c, v in use.items()])
+    accesses = [n for n in it_nodes if n.op in ("memrd", "memwr")]
+    traces = _address_traces(g, b, accesses, trips) if accesses else {}
+    words = {i: frozenset(t) for i, t in traces.items()}      # the words each access touches, over all iterations
+    distances: dict[tuple[int, int], int] = {}      # (x, y) -> _min_distance: the same for every candidate II
+    rams: dict[str, tuple[list[Node], list[Node]]] = {}   # per RAM: its reads and writes
+    for n in accesses:
+        rams.setdefault(n.attrs["mem"].name, ([], []))[n.op == "memwr"].append(n)
     reg_ix = {r.id: i for i, r in enumerate(stage.regs)}
     stay, sel = it_roots[0], dict(commit)
     release: dict[int, int] = {}    # earliest phase of an operation (a register read that came too early)
@@ -1766,16 +1916,18 @@ def _modulo_schedule(g, b: Block, cone, it_cone, it_roots, sels, commit, ends, p
                 need = max(need, w[i] - min(reads[i]) + 1)
             for j in src[i]:
                 need = max(need, w[j] - w[i] + 1)
-        ram: dict[str, tuple[list[int], list[int]]] = {}
-        for n in it_nodes:
-            if n.op in ("memrd", "memwr"):
-                rw = ram.setdefault(n.attrs["mem"].name, ([], []))
-                rw[n.op == "memwr"].append(s.first[n.id])
-        for rd, wr in ram.values():
-            if wr:
-                need = max(need, max(wr) - min(wr) + 1)
-                if rd:
-                    need = max(need, max(wr) - min(rd) + 1, max(rd) - min(wr))
+        for rd, wr in rams.values():
+            # RAM order between iteration k's access x and iteration k+d's access y of one word (d: the smallest
+            # such distance): a read after the write (the write's cycle ends first), a write not before the
+            # read, a write after the write
+            for x, y, gap in [(w, r, 1) for w in wr for r in rd] + [(r, w, 0) for r in rd for w in wr] + \
+                             [(w, v, 1) for w in wr for v in wr]:
+                if (x.id, y.id) not in distances:
+                    never = _disjoint(x, y) or (x.id in words and y.id in words and words[x.id].isdisjoint(words[y.id]))
+                    distances[x.id, y.id] = NEVER if never else _min_distance(traces.get(x.id), traces.get(y.id))
+                d = distances[x.id, y.id]
+                if d < NEVER:
+                    need = max(need, -(-(s.first[x.id] + gap - s.first[y.id]) // d))
         if need > ii:
             # A register read too early for the next iteration's write (list scheduling places it as soon as it
             # can, e.g. a shift `out[i] = out[i + 1]` whose source takes a late value): place it later and try the
@@ -1871,6 +2023,10 @@ class ScheduleEmitter(VerilogEmitter):
         kind = "reg " if out_reg else "wire"
         ports += [f"    output {kind} out_valid", "    input  wire out_ready"]
         ports += [f"    output {kind} {decl(t)} {nm}" for (_, _, t), nm in zip(g.outputs, self.out_names)]
+        tp = memory.table_port(g)
+        if tp:      # the tables' write port (loaded at run time, siliconize.memory.runtime_tables)
+            ports += ["    input  wire tw_valid", f"    input  wire [{tp['mem_bits'] - 1}:0] tw_mem",
+                      f"    input  wire [{tp['addr_bits'] - 1}:0] tw_addr", f"    input  wire [{tp['data_bits'] - 1}:0] tw_data"]
         return [f"module {name} ("] + [p + ("," if i < len(ports) - 1 else "") for i, p in enumerate(ports)] + [");"]
 
     def emit_core(self) -> list[str]:
@@ -2003,8 +2159,15 @@ class ScheduleEmitter(VerilogEmitter):
             out.append(f"// RAM {m.name}: {m.depth} x {m.type}" + (" (two halves, swapped by the loop)" if m.banks == 2 else ""))
             name = m.name
             i = self.namer.fresh(f"{arr}_i")
-            out += [f"integer {i};", f"initial for ({i} = 0; {i} < {m.words}; {i} = {i} + 1) {arr}[{i}] = 0;"]
+            if m.is_table:     # the words the program holds; the board writes others through the write port
+                out += ["initial begin"] + [f"    {arr}[{k}] = {literal(m.type.width, v)};" for k, v in enumerate(m.init)] + ["end"]
+            else:
+                out += [f"integer {i};", f"initial for ({i} = 0; {i} < {m.words}; {i} = {i} + 1) {arr}[{i}] = 0;"]
             body = []
+            if m.is_table:
+                tp = memory.table_port(self.g)
+                k = memory.tables(self.g).index(m)
+                body.append(f"    if (tw_valid && tw_mem == {tp['mem_bits']}'d{k}) {arr}[tw_addr[{aw - 1}:0]] <= tw_data[{m.type.width - 1}:0];")
             if ports["wr"]:
                 wr = ports["wr"]
                 we = self._wire(out, f"{name}_we", 1, False, pick(wr, self._write_enable, "1'b0", "[0:0]"))

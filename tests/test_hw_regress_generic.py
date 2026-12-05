@@ -127,7 +127,8 @@ def test_ise_report_parsing():
 def test_every_board_with_a_tested_flow_names_it():
     assert flows.tested_flow(boards.get("mojo_v3")) == "ise"
     assert flows.tested_flow(boards.get("icebreaker")) == "icestorm"
-    assert flows.tested_flow(boards.get("arty_a7_35")) is None      # vivado: generated only
+    assert flows.tested_flow(boards.get("arty_a7_35")) == "vivado"
+    assert flows.tested_flow(boards.get("tangnano9k")) == "apicula"
     assert all(flows.generic_resources(tc, {}) == dict(luts=None, ffs=None, dsps=None, brams=None)
                for tc in flows.TESTED)
 

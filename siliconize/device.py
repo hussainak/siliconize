@@ -287,8 +287,15 @@ class BundleMemberDevice(Device):
         link.open_members.add(index)
 
     def _run(self, arg_list):
+        if self.link.bundle.graph.is_stream:      # a bundle with streams is a stream design on the link: a call is a stream of one element
+            return [unpack_word(self.link.board.stream([(self.index, pack_word(a, self.member.in_fields))])[0][0],
+                                self.member.out_fields) for a in arg_list]
         calls = [(self.index, pack_word(a, self.member.in_fields)) for a in arg_list]
         return [unpack_word(r[0], self.member.out_fields) for r in self.link.board.call_many(calls)]
+
+    def _run_stream(self, elements):
+        frames = [(self.index, pack_word(e, self.member.in_fields)) for e in elements]
+        return [unpack_word(r[0], self.member.out_fields) for r in self.link.board.stream(frames)]
 
     def close(self):
         self.link.open_members.discard(self.index)

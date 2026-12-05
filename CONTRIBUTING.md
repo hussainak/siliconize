@@ -26,7 +26,7 @@ in the pull request (and add it to `NOTICE`).
 
 ```console
 $ python3 -m venv .venv && . .venv/bin/activate
-$ pip install -e '.[dev]'          # pytest, pytest-xdist, Verilator, Yosys, pyserial, NumPy, pycryptodome
+$ pip install -e '.[dev]'          # pytest, pytest-xdist, pytest-split, pytest-testmon, Verilator, Yosys, pyserial, NumPy, pycryptodome
 ```
 
 The ML importers and their tests need the optional frameworks: `pip install -e '.[ml]'`. Tests that need a
@@ -41,13 +41,25 @@ $ pytest -m slow                    # only the slow tier
 $ pytest --ff -x -m "not slow"      # fail-fast: the last failures first, stop at the first new one
 $ pytest --testmon                   # affected-only: reruns the tests whose code changed since the last run
 $ pytest -n 0 tests/test_fixed.py   # serial, to debug one file
-$ pytest -m hardware                # needs vendor tools (Xilinx ISE in Docker) or a board; deselected by default
+$ pytest -m hardware                # needs vendor tools (Xilinx ISE in Docker, Intel Quartus, AMD Vivado) or a board; deselected by default
+$ QUARTUS_ROOTDIR=/opt/intelFPGA_lite/25.1/quartus pytest -n 2 -m hardware tests/test_quartus.py   # the Quartus tests only
+$ XILINX_VIVADO=/opt/Xilinx/2026.1/Vivado pytest -n 2 -m hardware tests/test_vivado.py             # the Vivado tests only
 ```
 
 The tiers are plain markers. `slow` is applied automatically in `tests/conftest.py`: a test is `slow` if
 it was measured above 10 s in `tests/data/.test_durations`, or its name or source marks it as a netlist
 or board-level (UART) simulation. Nothing is hand-marked; `pytest` with no `-m` still runs every
 non-`hardware` test, and `-m hardware` never runs by accident (`-m "not slow"` does not select it).
+The Quartus tests (`tests/test_quartus.py`: netlist simulation, timing and the MAX1000 build of add, gcd, a multiplier and a
+small MLP) run natively; they find Quartus Prime through `QUARTUS_ROOTDIR` (the `quartus` folder of the install) or `quartus_sh`
+on `PATH` and are skipped, with the reason, without it. Each Quartus run is single-threaded: use `-n 2` or more.
+The Vivado tests (`tests/test_vivado.py`: netlist simulation (and a deliberately wrong netlist), timing and the Arty A7 / Basys 3
+builds) find Vivado through `XILINX_VIVADO` (the install folder; `source <install>/settings64.sh` sets it) or `vivado` on `PATH`
+and are skipped, with the reason, without it. Vivado needs a licence (the free Basic tier covers the Artix-7 35T: get a
+WebPACK/Basic licence file from AMD and put it in `~/.Xilinx/Xilinx.lic`, or point `XILINXD_LICENSE_FILE` at it), and on a
+recent Linux the old `libncurses.so.5` and `libtinfo.so.5` (copy or link them into Vivado's `lib/lnx64.o`, as on the
+development machine; the Ubuntu package is `libncurses5` / `libtinfo5`). Vivado is slow (a board build takes minutes) and
+memory-hungry (3 GB for a small design, more than 8 GB for the largest ML designs): run at most 2 at a time (`-n 2`), and the big ones alone.
 
 Testmon records which source lines each test executes and reruns only the tests affected by a change.
 It works with the default `-n auto`. The first run builds the database (`.testmondata`, ignored by git);

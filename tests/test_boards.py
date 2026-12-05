@@ -221,18 +221,19 @@ def test_cli_list_boards():
     assert r.returncode == 0
     for n in boards.names():
         assert n in r.stdout
-    assert "vivado (untested)" in r.stdout and "run on real hardware" in r.stdout
+    assert "gowin (untested)" in r.stdout and "vivado (untested)" not in r.stdout and "run on real hardware" in r.stdout
 
 
 def test_cli_board_files(tmp_path):
     r = _cli("examples/add.py", "-o", str(tmp_path), "--board", "arty_a7_35", "--quick")
     assert r.returncode == 0, r.stdout
-    assert "UNTESTED" in r.stdout and "build_vivado.tcl" in r.stdout and "not been run on a real" in r.stdout
+    assert "UNTESTED" not in r.stdout and "build_vivado.tcl" in r.stdout and "not been run on a real" in r.stdout
     assert (tmp_path / "arty_a7_35.xdc").exists() and (tmp_path / "add_arty_a7_35.v").exists()
     r = _cli("examples/add.py", "-o", str(tmp_path / "t"), "--board", "tangnano9k", "--toolchain", "gowin", "--quick")
     assert r.returncode == 0 and not (tmp_path / "t" / "build_apicula.sh").exists()
     assert (tmp_path / "t" / "build_gowin.tcl").exists()
-    r = _cli("examples/add.py", "-o", str(tmp_path / "u"), "--board", "basys3", "--build")
+    r = _cli("examples/add.py", "-o", str(tmp_path / "u"), "--board", "tangnano9k", "--toolchain",
+              "gowin", "--build")
     assert r.returncode == 0 and "no tested flow" in r.stdout
 
 

@@ -1,0 +1,372 @@
+{
+ "add4": {
+  "source": "def f(a: UInt[4], b: UInt[4]) -> UInt[5]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 9.191,
+  "ecp5_ns": 2.667
+ },
+ "add8": {
+  "source": "def f(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 10.859,
+  "ecp5_ns": 2.778
+ },
+ "add16": {
+  "source": "def f(a: UInt[16], b: UInt[16]) -> UInt[17]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 13.639,
+  "ecp5_ns": 3.125
+ },
+ "add24": {
+  "source": "def f(a: UInt[24], b: UInt[24]) -> UInt[25]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 16.418,
+  "ecp5_ns": 3.403
+ },
+ "add32": {
+  "source": "def f(a: UInt[32], b: UInt[32]) -> UInt[33]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 19.198,
+  "ecp5_ns": 3.707
+ },
+ "add48": {
+  "source": "def f(a: UInt[48], b: UInt[48]) -> UInt[49]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 24.759,
+  "ecp5_ns": 4.201
+ },
+ "add64": {
+  "source": "def f(a: UInt[64], b: UInt[64]) -> UInt[65]:\n    return a + b\n",
+  "top": null,
+  "ice40_ns": 30.321,
+  "ecp5_ns": 4.828
+ },
+ "sum4_8": {
+  "source": "def f(a: SInt[8], b: SInt[8], c: SInt[8], d: SInt[8]) -> SInt[10]:\n    return a + b + c + d\n",
+  "top": null,
+  "ice40_ns": 14.142,
+  "ecp5_ns": 4.946
+ },
+ "sum8_8": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[8], 8]) -> SInt[11]:\n    return sum(x)\n",
+  "top": null,
+  "ice40_ns": 22.085,
+  "ecp5_ns": 7.929
+ },
+ "sum4_16": {
+  "source": "def f(a: SInt[16], b: SInt[16], c: SInt[16], d: SInt[16]) -> SInt[18]:\n    return a + b + c + d\n",
+  "top": null,
+  "ice40_ns": 16.578,
+  "ecp5_ns": 5.352
+ },
+ "sum8_16": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[16], 8]) -> SInt[19]:\n    return sum(x)\n",
+  "top": null,
+  "ice40_ns": 26.055,
+  "ecp5_ns": 7.746
+ },
+ "lt8": {
+  "source": "def f(a: SInt[8], b: SInt[8]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "ice40_ns": 9.549,
+  "ecp5_ns": 3.782
+ },
+ "lt16": {
+  "source": "def f(a: SInt[16], b: SInt[16]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "ice40_ns": 12.329,
+  "ecp5_ns": 3.861
+ },
+ "lt32": {
+  "source": "def f(a: SInt[32], b: SInt[32]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "ice40_ns": 17.889,
+  "ecp5_ns": 4.777
+ },
+ "lt64": {
+  "source": "def f(a: SInt[64], b: SInt[64]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "ice40_ns": 29.011,
+  "ecp5_ns": 5.829
+ },
+ "eq32": {
+  "source": "def f(a: UInt[32], b: UInt[32]) -> UInt[1]:\n    return a == b\n",
+  "top": null,
+  "ice40_ns": 13.706,
+  "ecp5_ns": 3.994
+ },
+ "max16": {
+  "source": "def f(a: SInt[16], b: SInt[16]) -> SInt[16]:\n    return max(a, b)\n",
+  "top": null,
+  "ice40_ns": 20.032,
+  "ecp5_ns": 4.834
+ },
+ "mux16": {
+  "source": "def f(c: UInt[1], a: UInt[16], b: UInt[16]) -> UInt[16]:\n    return a if c else b\n",
+  "top": null,
+  "ice40_ns": 8.638,
+  "ecp5_ns": 2.293
+ },
+ "xor32": {
+  "source": "def f(a: UInt[32], b: UInt[32]) -> UInt[32]:\n    return a ^ b\n",
+  "top": null,
+  "ice40_ns": 7.447,
+  "ecp5_ns": 2.574
+ },
+ "mul8": {
+  "source": "def f(a: SInt[8], b: SInt[8]) -> SInt[16]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 7.408,
+  "ecp5_ns": 6.991
+ },
+ "mul12": {
+  "source": "def f(a: SInt[12], b: SInt[12]) -> SInt[24]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 8.056,
+  "ecp5_ns": 6.964
+ },
+ "mul16": {
+  "source": "def f(a: SInt[16], b: SInt[16]) -> SInt[32]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 8.428,
+  "ecp5_ns": 6.99
+ },
+ "mul18": {
+  "source": "def f(a: SInt[18], b: SInt[18]) -> SInt[36]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 12.819,
+  "ecp5_ns": 7.223
+ },
+ "mul24": {
+  "source": "def f(a: SInt[24], b: SInt[24]) -> SInt[48]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 16.518,
+  "ecp5_ns": 11.247
+ },
+ "mul32": {
+  "source": "def f(a: SInt[32], b: SInt[32]) -> SInt[64]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 21.533,
+  "ecp5_ns": 12.079
+ },
+ "mul40": {
+  "source": "def f(a: SInt[40], b: SInt[40]) -> SInt[80]:\n    return a * b\n",
+  "top": null,
+  "ecp5_ns": 15.2
+ },
+ "mul8u": {
+  "source": "def f(a: UInt[8], b: UInt[8]) -> UInt[16]:\n    return a * b\n",
+  "top": null,
+  "ice40_ns": 7.698,
+  "ecp5_ns": 6.843
+ },
+ "cmul8_91": {
+  "source": "def f(a: SInt[8]) -> SInt[16]:\n    return a * 91\n",
+  "top": null,
+  "ice40_ns": 13.416,
+  "ecp5_ns": 4.724
+ },
+ "cmul16_12345": {
+  "source": "def f(a: SInt[16]) -> SInt[31]:\n    return a * 12345\n",
+  "top": null,
+  "ice40_ns": 8.056,
+  "ecp5_ns": 6.933
+ },
+ "cmul24_1234567": {
+  "source": "def f(a: SInt[24]) -> SInt[46]:\n    return a * 1234567\n",
+  "top": null,
+  "ice40_ns": 15.845,
+  "ecp5_ns": 11.671
+ },
+ "cmul8_3": {
+  "source": "def f(a: SInt[8]) -> SInt[11]:\n    return a * -3\n",
+  "top": null,
+  "ice40_ns": 9.549,
+  "ecp5_ns": 2.77
+ },
+ "mac16": {
+  "source": "def f(a: SInt[16], b: SInt[16], c: SInt[32]) -> SInt[34]:\n    return a * b + c\n",
+  "top": null,
+  "ice40_ns": 7.951,
+  "ecp5_ns": 10.303
+ },
+ "div8_4": {
+  "source": "def f(a: UInt[8], b: UInt[4]) -> UInt[8]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "ice40_ns": 63.052,
+  "ecp5_ns": 23.458
+ },
+ "div8_8": {
+  "source": "def f(a: UInt[8], b: UInt[8]) -> UInt[8]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "ice40_ns": 76.805,
+  "ecp5_ns": 25.075
+ },
+ "div16_8": {
+  "source": "def f(a: UInt[16], b: UInt[8]) -> UInt[16]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "ice40_ns": 156.495,
+  "ecp5_ns": 52.056
+ },
+ "div16_16": {
+  "source": "def f(a: UInt[16], b: UInt[16]) -> UInt[16]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "ice40_ns": 210.084,
+  "ecp5_ns": 58.514
+ },
+ "div32_16": {
+  "source": "def f(a: UInt[32], b: UInt[16]) -> UInt[32]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "ice40_ns": 425.532,
+  "ecp5_ns": 120.048
+ },
+ "divs16_8": {
+  "source": "def f(a: SInt[16], b: SInt[8]) -> SInt[17]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "ice40_ns": 169.205,
+  "ecp5_ns": 60.827
+ },
+ "cdiv16_10": {
+  "source": "def f(a: UInt[16]) -> UInt[13]:\n    return a // 10\n",
+  "top": null,
+  "ice40_ns": 7.593,
+  "ecp5_ns": 6.864
+ },
+ "rom4": {
+  "source": "T = [-2000, 641, -811, 1831, 379, -1073, 1569, 117, -1334, 1307, -145, -1596, 1045, -407, -1858, 783]\ndef f(i: UInt[4]) -> SInt[12]:\n    return T[i]\n",
+  "top": null,
+  "ice40_ns": 6.904,
+  "ecp5_ns": 2.385
+ },
+ "rom6": {
+  "source": "T = [-2000, 641, -811, 1831, 379, -1073, 1569, 117, -1334, 1307, -145, -1596, 1045, -407, -1858, 783, -668, 1973, 521, -930, 1711, 260, -1192, 1449, -2, -1454, 1187, -264, -1716, 926, -526, -1978, 664, -788, 1854, 402, -1050, 1592, 140, -1312, 1330, -122, -1573, 1068, -384, -1835, 806, -646, 1996, 544, -907, 1734, 282, -1169, 1472, 21, -1431, 1210, -241, -1693, 948, -503, -1955, 687]\ndef f(i: UInt[6]) -> SInt[12]:\n    return T[i]\n",
+  "top": null,
+  "ice40_ns": 12.237,
+  "ecp5_ns": 2.942
+ },
+ "rom8": {
+  "source": "T = [-2000, 641, -811, 1831, 379, -1073, 1569, 117, -1334, 1307, -145, -1596, 1045, -407, -1858, 783, -668, 1973, 521, -930, 1711, 260, -1192, 1449, -2, -1454, 1187, -264, -1716, 926, -526, -1978, 664, -788, 1854, 402, -1050, 1592, 140, -1312, 1330, -122, -1573, 1068, -384, -1835, 806, -646, 1996, 544, -907, 1734, 282, -1169, 1472, 21, -1431, 1210, -241, -1693, 948, -503, -1955, 687, -765, 1876, 425, -1027, 1615, 163, -1289, 1353, -99, -1551, 1091, -361, -1812, 829, -623, 2019, 567, -884, 1757, 305, -1146, 1495, 43, -1408, 1233, -218, -1670, 971, -480, -1932, 709, -742, 1899, 448, -1004, 1637, 186, -1266, 1376, -76, -1528, 1114, -338, -1790, 852, -600, 2042, 590, -862, 1780, 328, -1123, 1518, 66, -1385, 1256, -196, -1647, 994, -457, -1909, 732, -719, 1922, 471, -981, 1660, 209, -1243, 1398, -53, -1505, 1137, -315, -1767, 875, -577, 2064, 613, -839, 1803, 351, -1101, 1541, 89, -1362, 1279, -173, -1624, 1017, -435, -1886, 755, -696, 1945, 493, -958, 1683, 232, -1220, 1421, -30, -1482, 1159, -292, -1744, 898, -554, 2087, 636, -816, 1825, 374, -1078, 1564, 112, -1340, 1302, -150, -1601, 1040, -412, -1863, 778, -674, 1968, 516, -935, 1706, 254, -1197, 1444, -7, -1459, 1182, -269, -1721, 920, -531, -1983, 659, -793, 1848, 397, -1055, 1587, 135, -1317, 1325, -127, -1579, 1063, -389, -1840, 801, -651, 1991, 539, -913, 1729, 277, -1174, 1467, 15, -1436, 1205, -246, -1698, 943, -508, -1960, 681, -770, 1871, 420, -1032, 1609, 158, -1294, 1348, -104, -1556, 1086, -366, -1818, 824, -628, 2014, 562, -890, 1752, 300]\ndef f(i: UInt[8]) -> SInt[12]:\n    return T[i]\n",
+  "top": null,
+  "ice40_ns": 7.99,
+  "ecp5_ns": 6.844
+ },
+ "vidx8": {
+  "source": "from siliconize import Array\ndef f(x: Array[UInt[8], 8], i: UInt[3]) -> UInt[8]:\n    return x[i]\n",
+  "top": null,
+  "ice40_ns": 12.902,
+  "ecp5_ns": 3.371
+ },
+ "shlv16": {
+  "source": "def f(a: UInt[16], s: UInt[4]) -> UInt[31]:\n    return a << s\n",
+  "top": null,
+  "ice40_ns": 13.812,
+  "ecp5_ns": 4.758
+ },
+ "prog_div_wide": {
+  "source": "file:tests/programs.py",
+  "top": "div_wide",
+  "ice40_ns": 290.698,
+  "ecp5_ns": 91.408
+ },
+ "prog_div_var": {
+  "source": "file:tests/programs.py",
+  "top": "div_var",
+  "ice40_ns": 99.206,
+  "ecp5_ns": 34.141
+ },
+ "prog_div_const": {
+  "source": "file:tests/programs.py",
+  "top": "div_const",
+  "ice40_ns": 19.677,
+  "ecp5_ns": 18.1
+ },
+ "prog_rom_big": {
+  "source": "file:tests/programs.py",
+  "top": "rom_big",
+  "ice40_ns": 11.324,
+  "ecp5_ns": 2.885
+ },
+ "prog_shift_var": {
+  "source": "file:tests/programs.py",
+  "top": "shift_var",
+  "ice40_ns": 10.73,
+  "ecp5_ns": 3.635
+ },
+ "prog_big": {
+  "source": "file:tests/programs.py",
+  "top": "big",
+  "ecp5_ns": 16.466
+ },
+ "prog_sort4": {
+  "source": "file:tests/programs.py",
+  "top": "sort4",
+  "ice40_ns": 40.984,
+  "ecp5_ns": 9.071
+ },
+ "prog_mixed": {
+  "source": "file:tests/programs.py",
+  "top": "mixed",
+  "ice40_ns": 13.799,
+  "ecp5_ns": 9.648
+ },
+ "ex_neuron": {
+  "source": "file:examples/neuron.py",
+  "top": null,
+  "ice40_ns": 29.797,
+  "ecp5_ns": 10.129
+ },
+ "ex_fixed_neuron": {
+  "source": "file:examples/fixed_neuron.py",
+  "top": null,
+  "ice40_ns": 43.346,
+  "ecp5_ns": 14.368
+ },
+ "mlp_iris": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "mlp_iris",
+  "ice40_ns": 133.869,
+  "ecp5_ns": 47.037
+ },
+ "pipe_dot8": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "dot8",
+  "ice40_ns": 7.408,
+  "ecp5_ns": 18.083
+ },
+ "pipe_div_chain": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "div_chain",
+  "ice40_ns": 171.527,
+  "ecp5_ns": 57.571
+ },
+ "pipe_poly": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "poly",
+  "ice40_ns": 22.168,
+  "ecp5_ns": 30.414
+ },
+ "pipe_mul_wide": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "mul_wide",
+  "ice40_ns": 21.533,
+  "ecp5_ns": 12.079
+ },
+ "argmax2": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[18], 2]) -> UInt[1]:\n    best = x[0]\n    k = 0\n    for i in range(1, 2):\n        if x[i] > best:\n            best = x[i]\n            k = i\n    return k\n",
+  "top": null,
+  "ice40_ns": 18.169,
+  "ecp5_ns": 5.263
+ },
+ "argmax4": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[18], 4]) -> UInt[2]:\n    best = x[0]\n    k = 0\n    for i in range(1, 4):\n        if x[i] > best:\n            best = x[i]\n            k = i\n    return k\n",
+  "top": null,
+  "ice40_ns": 55.036,
+  "ecp5_ns": 18.886
+ },
+ "argmax8": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[18], 8]) -> UInt[3]:\n    best = x[0]\n    k = 0\n    for i in range(1, 8):\n        if x[i] > best:\n            best = x[i]\n            k = i\n    return k\n",
+  "top": null,
+  "ice40_ns": 127.551,
+  "ecp5_ns": 43.011
+ }
+}

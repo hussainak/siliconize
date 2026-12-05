@@ -3,6 +3,217 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [0.10.0] - 2026-12-05
+
+### Added
+
+* **TFLite `LayerNormalization` (M16.17).** The TFLite importer reads the converter's chain (`MEAN`, `SQUARED_DIFFERENCE` or `SUB` + `MUL`,
+  `ADD` epsilon, `RSQRT`, `MUL` gamma, `ADD` beta, over the last axis) as one LayerNorm layer, so Keras models and attention
+  transformers with LayerNorms export to TFLite and import; operators of such a chain in any other combination are still refused.
+* **Float layout cost model refit (M16.19).** `FLOAT_COST` norm / softmax are fitted by `scripts/fit_float_cost.py` to Yosys
+  LUTs of every float model the repository builds in float16, bfloat16 and float32 (`tests/data/float_cost.json`; a test
+  recomputes the fit); the "loop" and "input" terms are gone. The float transformer block is estimated at 9.5k LUTs (17.5k
+  before; Yosys 7.3k to 10.4k), so the layout fit decision changes for several devices (docs/ML.md).
+* **Weights loaded at run time (M16.6).** `QuantizedModel.write(..., runtime_weights=True)` keeps a Dense model's weights, biases
+  and requantization numbers in block-RAM tables that the host writes over the link (`QuantizedModel.load_weights(board)`,
+  `Board.load_tables`), so one bitstream runs every network of one shape. A module-level `RUNTIME_TABLES` dict marks any
+  list of a program as such a table (read by index in a scheduled loop; the range analysis uses the word type). The link
+  protocol stays 5: a table-write frame is a call frame with one more flag bit, in designs with tables only (every other
+  design, wrapper and layout is byte-identical). `python -m siliconize.host` gains `--tables` and `--vectors`; hw_regress has
+  `ml_runtime_weights` (two networks, one bitstream; on the Mojo V3 1512/1512 and 256/256 results matched Python). Dense models only so far; no lanes, no streams.
+* **Studio exposes every command-line switch (M16.10).** Each `siliconize` and `siliconize run` option is a Studio setting
+  or a mapped behaviour (table in `studio/README.md`; `tests/test_docs_current.py` fails for an option with none). The
+  service `compile` gains the options `exampleArgs`, `exampleMargin` and `examples`; the `netlist` step of `verify` takes
+  `quartus` and the CLI spelling `yosys-<family>`.
+* **Attention in the Keras, TFLite and JAX importers (M16.5).** Keras `MultiHeadAttention` (self and cross attention,
+  `use_causal_mask`, any head count), the TFLite export of it (the causal mask the converter writes as `FILL` / `LOGICAL_AND` /
+  `SELECT_V2` is read as an additive mask) and JAX / Flax attention written with `jnp.einsum`: `dot_general` of two activations
+  with the heads on any axis, `DenseGeneral` kernels with several axes, `jnp.where` masks and the scale of the queries or scores.
+  All become the layers of the PyTorch attention (Q K^T, Softmax with mask, V), so the Verilog path is unchanged;
+  `jax.nn.dot_product_attention` is refused by name. The head split / merge helpers are shared with the ONNX `Attention` import.
+* **Fit judge for MAX 10 (M16.13).** The layout loop of the ML flow and the LUT-fit check of every `--board max1000` compile (also
+  the pipelining and automatic-lane decisions) now judge fit on the MAX1000, where they printed "fit: not verified" (YoWASP
+  `synth_intel` fails on initialised block RAM). With Quartus installed the judge is Quartus' own Analysis & Synthesis on the board
+  design with the board's constraints, and the Fitter where the synthesis is up to 20% over the device (the Fitter places 0.5 to
+  19.8% fewer elements; 19 designs measured). Without Quartus it is a Yosys count (`synth_ice40 -dsp`) with coefficients fitted by
+  linear programme to Quartus' synthesis count of all 72 `scripts/hw_regress.py` designs built for the MAX1000
+  (`tests/data/quartus_les.json`, `scripts/calibrate_fit_quartus.py`), conservative (1.2 times the synthesis count above 3,000
+  elements). `ml_groupnorm` (9,383 elements by the formula's layout) and `ml_bilstm` (8,373) are laid out by the loop, build with
+  Quartus and meet the clock: 7,726 and 6,785 of 8,064 elements. docs/ML.md, "The fit judge", explains why a GroupNorm loop costs about
+  4,050 MAX 10 elements, not the model's 1,700 (`layout.LOOP_COST["max10"]` norm is now 4,000). `ml_float16_norm`, `fft64_loop` and
+  `tiny_transformer` do not fit the MAX1000 (10,049, 11,277 and 12,018 elements) and are refused with these numbers.
+* **GroupNorm and InstanceNorm (M16.5).** PyTorch `nn.GroupNorm`, Keras `GroupNormalization`, ONNX `GroupNormalization` and
+  `InstanceNormalization` (and the `Reshape`, `InstanceNormalization`, `Reshape`, `Mul`, `Add` chain PyTorch exports). The model
+  graph builds a group from the LayerNorm loop (a group is one row) and a per-channel scale and offset.
+* **Bidirectional LSTM and GRU (M16.5).** PyTorch `bidirectional=True`, Keras `Bidirectional(merge_mode="concat")`, ONNX
+  `direction="bidirectional"`: two recurrent loops, the second on the time-reversed input, outputs concatenated per step or as
+  the two final states. New graph layers `GroupNorm`, `Bidirectional` (both expanded when the model graph is built) and `Flip`.
+* **Dilated convolutions (M16.5).** `Conv2D(dilation=...)` and `dilation=` / `dilation_rate` (Keras), `nn.Conv1d/2d(dilation=...)`
+  (PyTorch), `Conv` `dilations` (ONNX), `rhs_dilation` (JAX) and the TFLite dilation factors. The folded loop reads the taps
+  `dilation` apart; the output size and `SAME` padding use the window's span. Float inference refuses them by name.
+* **Grouped and depthwise convolutions (M16.5).** `Conv2D(groups=...)` in the model graph and `groups=` / `DepthwiseConv2D`
+  (Keras), `nn.Conv1d/2d(groups=...)` (PyTorch), `Conv` `group` (ONNX), `feature_group_count` (JAX) and
+  `DEPTHWISE_CONV_2D` (TFLite). The folded convolution loop reads only the input channels of its group; the Verilog of
+  ungrouped models is unchanged. Float inference (`weight_format=`) refuses them by name.
+
+* **AMD Vivado flow run with the real tool (M16.9).** The generated Arty A7 / Basys 3 flow is no longer untested. `--board
+  arty_a7_35 --build` runs `build_vivado.tcl` with Vivado (2026.1) to a bitstream and reports Fmax, the timing verdict, slice
+  LUTs / registers, DSP48E1 and block RAM tiles; `--timing vivado` places and routes a design in the register harness;
+  `--netlist vivado` simulates Vivado's `funcsim` netlist with the UNISIM models in Icarus against the Python vectors (a
+  netlist with one LUT changed is caught). Vivado is found via `XILINX_VIVADO` or `vivado` on PATH; the build keeps its files
+  in `build/vivado/`, the script is shared with the checks (`flows.vivado_project`) and Quartus and Vivado share the native-Tcl
+  runner in `flows.run_flow`. Vendor-tier tests in `tests/test_vivado.py`. Not run on a board.
+* **Artix-7 delay model calibrated against Vivado (M16.15).** `xilinx7` is fitted to the post-route periods of the 59
+  probe designs (`scripts/timing_probes.py --flow vivado`, `tests/data/vivado_probes.json`; median model / Vivado 0.87 -> 1.29,
+  31 optimistic probes -> 0), with a per-family safety margin (`Family.margin`, `timing.safe_margin`) computed from the ratio
+  of Vivado's critical path to the model's over the probes and the ML designs built for the Arty
+  (`scripts/calibrate_margin.py`, `tests/data/vivado_margin.json`): 0.32. On the Arty A7 at 100 MHz the small MLP (83.9 ->
+  105.9 MHz), `ml_conv_grouped`, `ml_conv_dilated` and `ml_bilstm` (61.5 -> 101.1 MHz) now meet timing; `ml_groupnorm` reaches
+  93.1 MHz (was 80.1): open, see docs/TIMING.md section 2b. Spartan-6, iCE40 and ECP5 output is byte-identical.
+  `scripts/calibrate_fit.py --board arty_a7_35` fits the Artix-7 LUT estimate once enough Vivado builds exist.
+* **Intel Quartus flow run with the real tool (M16.9).** The generated MAX1000 flow is no longer untested. `--board max1000
+  --build` runs `build_quartus.tcl` with Quartus Prime Lite to a `.sof` and reports Fmax, TimeQuest's verdict, logic elements,
+  multipliers and M9K blocks; `--timing quartus` places and routes a design in the register harness; `--netlist quartus`
+  simulates Quartus' functional netlist with Intel's cell models in Icarus against the Python vectors. Quartus is found via
+  `QUARTUS_ROOTDIR` or `quartus_sh` on PATH. Vendor-tier tests in `tests/test_quartus.py`. The shared netlist-simulation step
+  moved to `siliconize/vendors/netlist_sim.py` (ISE uses it too). The generated SDC now has `derive_clock_uncertainty`, the
+  build keeps its files in `build/quartus/`, and the LUT-fit check no longer crashes for a MAX 10 board (it was skipped; the
+  fit judge above replaced that). Not run on a board.
+* **Timing model calibrated for the open flows (M16.4).** The iCE40UP5K (iCEBreaker) and ECP5-25F -6 (ULX3S) delay
+  models are fitted to the post-route Fmax of Yosys + nextpnr on the same 59 probe designs and register harness as the
+  Spartan-6 calibration (`scripts/timing_probes.py --flow ice40|ecp5`; tables in docs/TIMING.md section 2a). Before, the
+  iCE40 model was 0.3 to 0.7 times nextpnr on adders, compares, dividers and every LUT path (it let designs through
+  that miss the clock by a factor of two) and the ECP5 model was pessimistic on wide multipliers and constant products.
+  New `Family` fields, neutral for Spartan-6 (its generated Verilog is byte-identical): `lut_inputs` (4-input LUTs),
+  `cmp_extra`, `const_mul_dsp` (Yosys maps a constant product that is not a shift-add tree to a DSP, also the
+  remainder's `q * d`). Reports no longer say "not calibrated" for these two families. The iCE40 DSP delays are
+  estimates: nextpnr does not time the MAC16's inside path. `scripts/calibrate_open.py` builds every hw_regress design
+  for an open-flow board and tabulates the model against nextpnr; `scripts/snapshot_verilog.py` also hashes the iCE40
+  and ECP5 builds.
+* **`--prove`: a formal proof that the generated Verilog equals the IR (M16.3).** `siliconize/formal.py` writes a plain
+  combinational reference module straight from the IR (one wire per node, `/` and `%` with the floor correction written
+  out, no scheduling, pipelining or sharing) and asks the Yosys SAT solver whether any input makes the generated top
+  level differ from it. It covers combinational and pipelined designs for every input, however large the input space
+  (32-bit operands included). Loops, multi-cycle designs, streams and cycle-level designs report `unsupported`; a solver
+  timeout (120 s) reports `not proved`, never a pass; a mismatch prints the inputs that differ. The compile report
+  now ends with a `verification:` line: simulation exhaustive or random, and the proof proved, not proved or not run.
+  Not covered: reset and back-pressure behaviour (simulation), Python = IR (simulation). Some designs are too hard for
+  the solver (a multiplier split into partial products, run-time dividers of 24 bits, the Iris MLP).
+* **Functions with no parameters** are hardware functions (M16.2). The call frame carries no arguments (the one padding
+  byte every frame has), so the link, the protocol version and the wrapper's frame format are unchanged; a function that
+  computes the same answer on every call (a loop that works for many cycles, a table lookup) runs on the board, alone or
+  in a bundle. `siliconize run` and Studio's Enable for FPGA no longer refuse it.
+* **NumPy integer scalars and fixed-shape arrays in `while` loops** (M16.2). A NumPy value the loop changes is a
+  register of the dtype's width (one per array element) and wraps in the dtype as NumPy does; the function run with
+  real NumPy is the golden model. A variable must keep its dtype and shape in the loop (a compile error says so).
+  NumPy float values in loops are still refused.
+* **Stream designs in a bundle** (M16.2). A program may mix stream functions (generators over `Stream[T]`) and
+  functions of numbers in one board design, also through `siliconize run` (a lone stream function is the ordinary stream
+  design). The bundle is then a stream design on the link: every frame is one transfer, the function select is in the
+  frame, one stream runs at a time, and a call of a function of numbers is a stream of one element (one round trip
+  per call). The call frame and the protocol version are unchanged; a bundle of numbers only is byte-identical.
+  Designs on pins stay refused (they own the pins).
+* **Many calls fast (M16.1).** `f.call_many(list)` works for every hardware function of a `siliconize run` program (a
+  test on the simulated board covers a bundle); README and Getting Started show a loop of single calls against one
+  `call_many`. `scripts/call_rate.py` measures both on a board that holds a design.
+* **Automatic lanes (M16.1).** With a board and no `lanes`, the compiler picks the number of lanes of a loop design from
+  the link (calls per second against the mean cycles per call at the board's clock) and the device (the DSP blocks are
+  shared out; Yosys must find the whole design fits, else the count goes down; only builds that run this fit check
+  choose lanes, a compile with the board's defaults alone keeps one). Explicit `lanes=` / `--lanes` win;
+  `--no-auto-lanes` (also for `siliconize run`; `SILICONIZE_AUTO_LANES=0`) means one lane; the service takes the option
+  `autoLanes`. No design of the hardware regression changes: one lane already outpaces a UART link unless a call takes
+  thousands of cycles.
+
+### Changed
+
+* **The timing/netlist harness builds what the board flow builds (M16.16).** `benchmarks.harness.build(..., board=)` compiles
+  with `board_design.compile_for_board` (automatic lanes and pipelining only where the fit estimate accepts them) and writes
+  the design and testbench with `siliconize.steps` (the code `--board` uses), so there is no second compile path; the ML ISE
+  tests lay their models out with `QuantizedModel.write(board=)` (the fit-judged layout). `tests/test_ml_ise.py` lost its
+  `NO_FIT` list: layernorm, rmsnorm, lstm, gru, matmul_attention, attention_softmax, conv_transpose, upsample_bilinear,
+  conv_dilated, groupnorm and bilstm now place and route, at the board's clock (50 MHz, no longer 80 MHz). Harness output
+  (Verilog, testbench) now carries the prototyping header, and a function's own `@schedule(clock=)` applies as on the command line.
+  The benchmark designs (`benchmarks.harness.DESIGNS`) are built for `mojo_v3` the same way and the `fits=False` list is gone: `matmul4` now builds at 871 LUTs; `sort32` and `fft32` (10,583 and 8,755 LUTs, straight-line) do not fit the XC6SLX9 and are not folded; their test asserts the build's "does not fit ... needs about N of M LUTs" report instead (`harness.fit_report`). The board flow's output is unchanged by this harness change (see Fixed for the one compiler change).
+
+
+* **The fit report names the selected board and its part, in the family's own unit.** `fit:` lines and "does not fit" /
+  "may not route" messages say `max1000 (10M08SAU169C8G): about 10,049 of 8,064 logic elements` instead of
+  `10m08: about 10049 of 8064 LUTs` (MAX 10 counts logic elements; the other families LUTs); Studio's fit result carries the
+  same text.
+* **Store-to-load forwarding in the block RAM pass (M16.18).** A read of a list after a store to it in the same loop
+  iteration (`xs[i] = v; w = xs[j]`) no longer keeps the whole list in registers: the read is the RAM's word at `j`,
+  replaced by `v` when the store's condition holds and `i == j` (a compare and a multiplexer per store, the last store
+  winning), equal to Python for any addresses (`memory._convert_in`, `forwarded`). The statement order of a program no
+  longer decides its cost, so `folded._fsoftmax` is back in its natural order (store to `es`, then the read of `es`): float16
+  transformer block of `tests/test_ml_float_transformer.py` (Yosys, Spartan-6, no board wrapper) 7,499 LUTs / 4,899 FFs
+  with the reads-first order of M16.8, 7,601 / 4,918 with the natural order and forwarding (same 17 RAMs; Python = Verilator
+  RTL on all 520 vectors). Forwarding applies to reads in the loop's own iteration; a later loop's read of the exit values of
+  a loop that stored in its last iteration keeps its registers as before (the RISC-V benchmark `rv32i` stays one instruction
+  per clock). A later loop's read at a run-time index over values that all depend on one RAM read of another list (the
+  Softmax read of `es` after its store, computed from the previous loop's output) no longer keeps that other list in registers.
+  Designs with no such read generate the same Verilog as before (`scripts/snapshot_verilog.py`).
+* **Smaller float designs (M16.8).** The float16 transformer block (every stage a loop) goes from 27,099 to 7,656 LUTs
+  (Yosys, Spartan-6, the design without the board wrapper), from 21,772 to 6,557 flip-flops, and the proven cycle bound
+  from 859,662 to 464,781. Two general causes, no per-design setting: (1) the block RAM pass took a store guarded by
+  `if ph == 2:` for the index test of element 2 of the list, found the chains of the elements different, and fell back
+  to rewriting the whole list in every iteration (128 writes, a 128-way data multiplexer and 128 FSM states per loop:
+  8,300 LUTs for the three tensors of the LayerNorm and Softmax loops); the index is now the node most elements compare
+  with their own number (`memory._chain_writes`). (2) The Softmax loop read `es[a]` after storing to `es` in the same
+  iteration, which keeps both its lists in registers (4,100 flip-flops and the read multiplexers); the read comes first
+  now (`folded._fsoftmax`, same results; M16.18 made this workaround unnecessary). Verilog of designs without such a list is unchanged. The modulo scheduler
+  computes each pair of RAM accesses' distance once and skips pairs that touch disjoint words: the transformer compiles in
+  7 minutes instead of 37. Whole board design (Yosys, with the wrapper): 28,017 to 8,807 LUTs, 23,034 to 7,937
+  flip-flops; 454,209 to 306,112 cycles per call; Python = Verilator RTL on all 515 vectors. `ml_float16_norm` on the Mojo V3
+  (ISE): 4,348 to 4,263 LUTs, 56.2 to 54.5 MHz (timing met), vendor netlist simulation PASS; the other float designs of
+  `scripts/hw_regress.py` are unchanged.
+* **RAM address analysis in the modulo scheduler (M16.7).** A pipelined loop no longer orders every read of a RAM after
+  the previous iteration's writes. The compiler evaluates the addresses that follow the loop counters (a stride, an
+  offset, a modulo) for every iteration, finds the smallest iteration distance at which two accesses can meet, and
+  allows `d * II >= write phase + 1 - read phase`; address ranges that do not overlap never meet. Data-dependent
+  addresses (a histogram) keep the order, so every result is still equal to Python. `ram_scan` II 2 -> 1 (195 -> 132
+  cycles per call), `ram_stride` (`a[i + 3] = f(a[i])`) 2 -> 1, `bitonic.sort32_loop` 818 -> 584 cycles. A board build pipelines
+  loops only if the pipelined design fits the board's device (LUT estimate); otherwise it is compiled again unpipelined
+  (`fft64_loop` on the LX9). Designs whose loops do not touch a RAM are unchanged.
+
+### Fixed
+
+* **Software pipelining is refused for a crowded design too (M16.16).** `board_design.fit_pipelining` compiled a board design
+  without pipelining when the pipelined one did not fit the device; it now does so when the pipelined design is also above
+  90% of the LUTs (`fit.CROWDED`). `ocr8_cnn4` pipelined was 5,596 of 5,720 LUTs, 99% of the slices and 31.5 ns against the
+  20 ns clock in ISE; unpipelined it is 4,202 LUTs and met 50 MHz on the board. The board build of a design in that state
+  changes (it is no longer pipelined); a design whose pipelined board design is not crowded is unchanged.
+
+
+* **ECP5 boards get their device budget and meet their clock (M16.14).** `board_defaults` cut the part at the first `-`
+  (`LFE5U`), so no ULX3S board matched `scheduling.DEVICES`: no multiplier budget, no `fit` device. It now matches the whole
+  part string (every board of the catalog checked). The ECP5 DSP counts are the `MULT18X18D` nextpnr reports for the die
+  (28 for the 12F and 25F, 72 for the 45F, 156 for the 85F; the entries said 56 and 80 for the 25F and 45F). `mlp_fit`,
+  `matmul4_fit`, `seq_lstm`, `ocr8_cnn`, `ocr8_jax` and `ocr8_cnn4` share their multipliers and now place on the ULX3S-25F
+  (before: "no BELs remaining for MULT18X18D"). Four of them then missed 25 MHz: the ECP5 model now charges the net from a
+  mux into a compare or adder (`Family.lut_to_carry`, fitted to new `argmax2/4/8` probes), and a multi-cycle design that
+  fills the device is scheduled for slower nets (`Family.crowd_slope` 1.76 from 0% of the device, `board_design.fit_crowding`,
+  fitted by `timing.fit_crowd` to the measured designs in `tests/data/crowding_points.json`). The ECP5 LUT estimate was the Spartan-6
+  one with no carry cells counted (7,100 for a design nextpnr counts at 16,400), so `tiny_transformer` got two lanes and needed 170%
+  of the device: it is now a linear model of nextpnr's `TRELLIS_COMB` from Yosys' LUT4 and CCU2C counts (never below it on 63
+  builds, `tests/data/nextpnr_comb.json`) and the family is enforced. Spartan-6 and iCE40 output is unchanged. When Yosys' fit check fails (missing or erroring) the crowding rule cannot apply, and the
+  compile now says so ("warning: fit check failed (...): crowding not applied, timing estimate may be optimistic"). docs/TIMING.md 2c.
+* **Large float lists in loops (M16.11).** A list of more than about 90 floats that a data-dependent loop wrote
+  (`a = [Float32(0)] * 256`) failed with "cannot bound the value range of loop variable": the range analysis grew the
+  elements one per round and gave up. A loop-carried float register now holds every bit pattern of its format from the
+  start (a float is opaque to the range analysis anyway). Such lists compile, and on a board become RAMs like integer
+  lists. A while loop whose state space is astronomically large (hundreds of registers) no longer overflows the automatic
+  lane count (`OverflowError: int too large to convert to float`). REFERENCE.md said float lists in `while` loops were
+  not supported; they always were (as registers), and as RAMs in scheduled designs.
+* **Output no longer depends on what was compiled before (M16.11).** The pipelined module of a shared float unit is cached
+  per format and clock, and its names came from an emitter namer that moved on with every design that used the unit
+  (`advance` became `advance_1` and the stage registers were renamed in the next design). Each module now takes its names
+  from the emitter's names as they were after the datapath was emitted. Only designs compiled after another one in the
+  same process (the Studio server, the snapshot script) were affected; a design compiled alone is byte-identical.
+* **Counters of a loop with float lists (M16.11 regression).** Fixing float registers to their whole range took them out
+  of the size the range analysis uses for its ascent rounds, so the integer counters of the folded float dense loop
+  (`_frows`, 48 outputs) were widened to 2**512 and the float16 transformer no longer compiled. The rounds are sized by
+  the float registers again.
+
 ## [0.9.0] - 2026-12-03
 
 ### Added
@@ -45,6 +256,7 @@ All notable changes to siliconize are listed here. The format follows
 * `siliconize run` says "on the simulated board" for `--port sim`, says when the board already holds the design, and
   runs the vendor netlist simulation only for boards built with ISE.
 
+
 ### Changed
 
 * Link protocol 5 (wrapper 5.1): every design's identity record carries a function count (0 for a single function), so
@@ -76,6 +288,7 @@ designs pass, bit-exact against Python, including a float16 model with LayerNorm
   `FloatModel.forward` and the hardware. The erf-form GELU, Mul and Gather are refused by name. int8 output is unchanged;
   `examples/ml/train_tiny_transformer.py --weight-format float16` builds the float16 tiny transformer (26.7k LUTs on Spartan-6,
   it does not fit the XC6SLX9).
+
 
 ### Changed
 
@@ -125,6 +338,7 @@ Spartan-6 board (Mojo V3) all 63 reference designs pass, bit-exact against Pytho
 * `siliconize.exp(x)`: the float exponential of any `Float[E, M]` (softfloat op `exp`), within 0.52 ulp of the exact value, the
   same integer algorithm in Python and hardware (docs/FLOAT.md).
 
+
 ### Changed
 
 * Stream designs with a recurrence longer than the clock: the work that does not read the registers (e.g. the product
@@ -164,6 +378,7 @@ Float32 moving-average stream at 76 MHz.
   float16 takes 2,231 LUTs on the Mojo V3 flow (was 48,204 unrolled) and the digits CNN 3,794 LUTs (was at least 0.67 M):
   it fits the XC6SLX9 (5,720 LUTs). A model that does not fit even as loops is reported (`ModelDoesNotFit`), never moved
   to another format. int8 output is unchanged (byte-identical generated modules).
+
 ### Changed
 
 * Shared float units in loops (M14.8): in a `while`-loop design with a clock (the board's by default), the float
@@ -216,6 +431,7 @@ imported models. On a Spartan-6 board (Mojo V3), a Float32 Newton square root in
 * Float lists and `Array[Float32, n]` values carried by `while` loops (as registers: no block RAM for floats).
 * `a and b` in a loop condition now narrows both operands inside the body (`while n < 20 and err > tol:` bounds `n`).
 
+
 ### Changed
 
 * The compile errors "floating point is not supported in multi-cycle / stream and cycle-level designs" are gone.
@@ -264,6 +480,7 @@ Python. The hardware regression passes 59 of 59 designs.
 * The package page and the README link the VS Code extension,
   [Siliconize Studio](https://marketplace.visualstudio.com/items?itemName=hussainak.siliconize-studio), and its source,
   [hussainak/siliconize-studio](https://github.com/hussainak/siliconize-studio).
+
 
 ### Changed
 

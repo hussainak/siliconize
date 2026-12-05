@@ -70,6 +70,20 @@ def list_loop(xs: Array[Float32, 4], limit: Float32) -> Float32:
     return acc
 
 
+def big_list_loop(x: Float32, n: UInt[8]) -> Float32:
+    """A list of 256 floats (8192 bits: a RAM on a board) written and read in data-dependent loops (M16.11): the
+    registers behind the list hold every bit pattern, whatever the range analysis could prove of its elements."""
+    a = [Float32(0)] * 256
+    i = 0
+    while i < n:
+        a[i % 256] = a[(i + 1) % 256] + x
+        i += 1
+    s = Float32(0)
+    for j in range(n):
+        s = s + a[j % 256]
+    return s
+
+
 def list_carry(xs: Array[Float16, 3], n: UInt[3]) -> Float16:
     ys = [Float16(0.0), Float16(0.0), Float16(0.0)]
     k = 0

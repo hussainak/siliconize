@@ -38,6 +38,9 @@ port). **Writes** are ``memwr(addr, data, en)`` nodes, one write port, one write
   the iteration, so all reads see the values of the iteration's start (the registers' semantics), and they are
   enabled only when the loop continues (``stay``), so leaving the loop (and the exit values, which are computed from
   the old list) never sees a half-updated list.
+  A read of the list after such a store in the same iteration (``xs[i] = v; w = xs[j]``) is *forwarded*: the RAM's word
+  at the read's address, replaced by ``v`` where the store's condition holds and its index equals that address (one
+  compare and one multiplexer per store, the last store winning), so it equals Python for any addresses.
 * *whole-list form*: otherwise every element whose next value differs from its current value is one write with a
   constant address (``xs, ys = stage(xs, ys)``). If that is every element the list is *double-buffered*: the loop
   reads one half of a RAM of twice the size and writes the other, and a one-bit register swaps the halves when
@@ -65,14 +68,15 @@ import copy
 from . import ir, timing
 from .ir import Node
 from .sequential import Stage, Transition
-from .types import signed_width, type_for_range
+from .types import HWType, signed_width, type_for_range
 
 
 class Memory:
     """One RAM: ``depth`` words of ``type``; ``banks`` is 2 for a double-buffered list (word = bank bit + index)."""
 
-    def __init__(self, name: str, depth: int, banks: int, lo: int, hi: int):
+    def __init__(self, name: str, depth: int, banks: int, lo: int, hi: int, init: list[int] | None = None):
         self.name, self.depth, self.banks = name, depth, banks
+        self.init = init          # a run-time table (see runtime_tables): its words at power-up, written over the link later
         self.aw = max(1, (depth - 1).bit_length())      # index bits
         self.lo, self.hi = lo, hi
         self.type = type_for_range(lo, hi)
@@ -81,6 +85,10 @@ class Memory:
     @property
     def in_place(self) -> bool:
         return self.banks == 1
+
+    @property
+    def is_table(self) -> bool:
+        return self.init is not None
 
     def __repr__(self):
         return f"Memory({self.name}, {self.words} x {self.type})"
@@ -105,9 +113,11 @@ def _lists(stage: Stage):
     return {name: [d[j] for j in range(len(d))] for name, d in groups.items() if sorted(d) == list(range(len(d)))}
 
 
-def _stores(g, x: Node, base: Node, j: int):
+def _stores(g, x: Node, base: Node, j: int, indexes: frozenset | None = None):
     """Next value `x` of element j as stores over `base` (its current value): [(conditions, index, value)] in program
-    order, or None if `x` is not a chain of ``i == j ? v : earlier`` and ``c ? stores over earlier : earlier``."""
+    order, or None if `x` is not a chain of ``i == j ? v : earlier`` and ``c ? stores over earlier : earlier``. With
+    `indexes` (node ids), only a comparison with one of those is the index of a store: a condition such as
+    ``ph == 2`` is also ``i == j`` for the element j = 2 (see _chain_writes)."""
     if x is base:
         return []
     if x.op != "mux":
@@ -117,10 +127,10 @@ def _stores(g, x: Node, base: Node, j: int):
         p, q = c.args
         idx = p if q.is_const and not p.is_const and q.attrs["value"] == j else \
             q if p.is_const and not q.is_const and p.attrs["value"] == j else None
-        if idx is not None:
-            before = _stores(g, b, base, j)
+        if idx is not None and (indexes is None or idx.id in indexes):
+            before = _stores(g, b, base, j, indexes)
             return None if before is None else before + [((), idx, a)]
-    before, inner = _stores(g, b, base, j), _stores(g, a, b, j)
+    before, inner = _stores(g, b, base, j, indexes), _stores(g, a, b, j, indexes)
     if before is None or inner is None:
         return None
     return before + [((c,) + conds, idx, v) for conds, idx, v in inner]
@@ -133,31 +143,24 @@ def _chain_writes(g, regs, nexts):
     ``mux(c, ..., old_j)``). If every written element has the same chain of stores (same conditions, index and value
     nodes), the chain is these stores, in this order. A wrap to the register's type around the chain (the range
     analysis casts a next value its interval is not inside of) moves onto the stored values: the current value is in
-    the type, so wrapping it changes nothing."""
-    lists = []
-    for j, (r, x) in enumerate(zip(regs, nexts)):
-        if x is r:
-            continue
-        wrap = None
-        if x.op == "cast" and x.attrs["type"].min <= r.lo and r.hi <= x.attrs["type"].max:
-            wrap, x = x.attrs["type"], x.args[0]
-        stores = _stores(g, x, r, j)
-        if not stores:
-            return None
-        if wrap is not None:
-            stores = [(conds, idx, _built(g, v.src, "cast", v, type=wrap)) for conds, idx, v in stores]
-        lists.append(stores)
-    if not lists:
+    the type, so wrapping it changes nothing.
+
+    A condition that compares with a constant (``if ph == 2:``) looks like the index test ``i == j`` of the element
+    j = 2, and that element then parses differently from the others. The chains disagree then; the index is the node
+    that most of the elements compare with their own number, and the elements are parsed again with only that one
+    allowed as an index. (Without this the list is updated as a whole, every element a write of its own: 128 states
+    and a 128-way multiplexer for the output of a float LayerNorm or Softmax loop.)"""
+    stores = _element_stores(g, regs, nexts)
+    first = _longest_chain(stores)
+    if first is None and stores:
+        votes: dict[int, int] = {}
+        for chains in stores:
+            for _, idx, _ in chains or []:
+                votes[idx.id] = votes.get(idx.id, 0) + 1
+        stores = _element_stores(g, regs, nexts, frozenset(i for i, v in votes.items() if 2 * v > len(stores)))
+        first = _longest_chain(stores)
+    if first is None:
         return None
-    # An element has a store only if its index can reach it (the frontend leaves the others out), so the
-    # elements' lists differ in which stores they contain; the stores are the longest list, and every other
-    # list must be a subsequence of it.
-    key = lambda st: (tuple(c.id for c in st[0]), st[1].id, st[2].id)  # noqa: E731
-    first = max(lists, key=len)
-    for stores in lists:
-        it = iter(key(st) for st in first)
-        if not all(any(k == f for f in it) for k in map(key, stores)):
-            return None
     writes = []
     for conds, idx, v in first:
         en = None
@@ -167,16 +170,146 @@ def _chain_writes(g, regs, nexts):
     return writes
 
 
+def _element_stores(g, regs, nexts, indexes=None):
+    """The stores of every written element (see _stores), None for an element that is not a chain."""
+    lists = []
+    for j, (r, x) in enumerate(zip(regs, nexts)):
+        if x is r:
+            continue
+        wrap = None
+        if x.op == "cast" and x.attrs["type"].min <= r.lo and r.hi <= x.attrs["type"].max:
+            wrap, x = x.attrs["type"], x.args[0]
+        chain = _stores(g, x, r, j, indexes)
+        if chain and wrap is not None:
+            chain = [(conds, idx, _built(g, v.src, "cast", v, type=wrap)) for conds, idx, v in chain]
+        lists.append(chain or None)
+    return lists
+
+
+def _longest_chain(lists):
+    """The stores shared by the elements' chains, or None. An element has a store only if its index can reach it (the
+    frontend leaves the others out), so the elements' lists differ in which stores they contain; the stores are the
+    longest list, and every other list must be a subsequence of it."""
+    if not lists or None in lists:
+        return None
+    key = lambda st: (tuple(c.id for c in st[0]), st[1].id, st[2].id)  # noqa: E731
+    first = max(lists, key=len)
+    for chain in lists:
+        it = iter(key(st) for st in first)
+        if not all(any(k == f for f in it) for k in map(key, chain)):
+            return None
+    return first
+
+
 def _built(g, src, op, *args, **attrs):
     """g.op(op, *args, **attrs) implementing the source references `src`."""
     with ir.source(src):
         return g.op(op, *args, **attrs)
 
 
+class Table:
+    """A list of the program whose words are loaded at run time (``RUNTIME_TABLES`` of the module): ``depth`` words of
+    ``type``; ``init`` is what the Python program holds, the words at power-up."""
+
+    def __init__(self, name: str, type: HWType, init: list[int]):
+        self.name, self.type, self.init = name, type, list(init)
+
+
+def runtime_tables(graph):
+    """The graph with every read of a run-time table (a ``tblrd`` node, made by the frontend) turned into a read of its
+    RAM (``memrd``): one RAM per table, written from outside (the design's table write port, see scheduling.py) and never
+    by the design, so its words are not part of the program's behaviour but of the data loaded. A table is read in loops
+    only (a read has a cycle of latency; there is no loop to give it one in straight-line code)."""
+    reads = [n for n in graph.nodes if n.op == "tblrd"]
+    if not reads:
+        return graph
+    out = copy.copy(graph)
+    out.memories = list(getattr(graph, "memories", []))
+    out._live = None
+    out._cone_cache = None
+    mems: dict[str, Memory] = {}
+    for n in reads:
+        t = n.attrs["table"]
+        if t.name not in mems:
+            mems[t.name] = Memory(t.name, len(t.init), 1, t.type.min, t.type.max, t.init)
+    out.memories += mems.values()
+    roots = []
+    for st in graph.stages:
+        roots += [st.stay] + list(st.next) + list(st.writes)
+    for tr in graph.transitions:
+        roots += [tr.ret] + list(tr.outputs or []) + list(tr.init or [])
+    seen = _reachable(roots)
+    memo: dict[int, Node] = {}
+    for n in sorted((n for n in graph.nodes if n.id in seen), key=lambda n: n.id):
+        args = [memo.get(a.id, a) for a in n.args]
+        if n.op == "tblrd":
+            memo[n.id] = graph._new("memrd", args, n.lo, n.hi, {"mem": mems[n.attrs["table"].name], "var": True}, src=n.src)
+        elif any(x is not y for x, y in zip(args, n.args)):
+            new = graph._new(n.op, args, n.lo, n.hi, dict(n.attrs), src=n.src)
+            new.name = n.name
+            memo[n.id] = new
+    m = lambda x: memo.get(x.id, x) if x is not None else None  # noqa: E731
+    for tr in graph.transitions:
+        for x in [tr.ret] + list(tr.outputs or []) + list(tr.init or []):
+            if x is not None and any(a.op == "memrd" and a.attrs["mem"].is_table for a in _cone(m(x))):
+                raise ValueError("a run-time table can only be read inside a loop")
+    stages = []
+    for st in graph.stages:
+        c = copy.copy(st)
+        c.stay, c.next, c.writes = m(st.stay), [m(x) for x in st.next], [m(x) for x in st.writes]
+        stages.append(c)
+    out.stages = stages
+    out.transitions = [Transition(m(t.ret), None if t.outputs is None else [m(x) for x in t.outputs],
+                                  None if t.init is None else [m(x) for x in t.init]) for t in graph.transitions]
+    return out
+
+
+def tables(graph) -> list[Memory]:
+    """The run-time tables (RAMs loaded from outside) of a scheduled design, in write-select order."""
+    return [m for m in getattr(graph, "memories", []) if m.is_table]
+
+
+def table_port(graph) -> dict | None:
+    """The table write port of the design module (None: no run-time tables): ``tw_valid`` writes word ``tw_addr`` of the
+    table numbered ``tw_mem`` (the position in :func:`tables`) with the low bits of ``tw_data``. Their widths are the
+    widest table's: the same port serves them all, and the board wrapper packs one write into one link frame."""
+    ts = tables(graph)
+    if not ts:
+        return None
+    return {"mem_bits": max(1, (len(ts) - 1).bit_length()), "addr_bits": max(m.aw for m in ts),
+            "data_bits": max(m.type.width for m in ts),
+            "tables": [{"name": m.name, "depth": m.depth, "width": m.type.width, "signed": m.type.signed,
+                        "init": list(m.init)} for m in ts]}
+
+
+def _cone(x):
+    """`x` and every node it is computed from."""
+    seen, stack, nodes = set(), [x], []
+    while stack:
+        n = stack.pop()
+        if n.id not in seen:
+            seen.add(n.id)
+            nodes.append(n)
+            stack.extend(n.args)
+    return nodes
+
+
+def _reachable(roots) -> set[int]:
+    """The ids of the nodes `roots` are computed from (and of the roots)."""
+    seen, stack = set(), list(roots)
+    while stack:
+        n = stack.pop()
+        if n.id not in seen:
+            seen.add(n.id)
+            stack.extend(n.args)
+    return seen
+
+
 def apply(graph, fam=None):
     """The graph with its eligible loop-carried lists in RAM (the graph itself if there are none)."""
     if not getattr(graph, "stages", None):
         return graph
+    graph = runtime_tables(graph)
     g = graph
     out = copy.copy(g)
     out.memories = list(getattr(g, "memories", []))
@@ -358,12 +491,10 @@ def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Pl
         roots += [ls.stay] + list(ls.next) + list(ls.writes)
     for lt in later_trans:
         roots += [lt.ret] + list(lt.outputs or []) + list(lt.init or [])
-    seen, stack = set(), list(roots)
-    while stack:
-        n = stack.pop()
-        if n.id not in seen:
-            seen.add(n.id)
-            stack.extend(n.args)
+    seen = _reachable(roots)
+    # what the loop's own iteration computes: a read there after a store of the iteration is forwarded; the loops after it
+    # read the list's exit values (a chain over the old words), which keep the registers as before
+    body = _reachable([st.stay] + [st.next[i] for i in keep] + [x for p in plans for w in p.writes for x in w if x is not None])
     memo: dict[int, Node] = {}
     rd_cache: dict[tuple, Node] = {}
 
@@ -374,9 +505,38 @@ def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Pl
             rd_cache[key] = g._new("memrd", args, lo, hi, {"mem": p.mem, "var": var}, src=src)
         return rd_cache[key].cite(src)
 
-    touch: dict[int, frozenset] = {}      # the lists whose elements a node is computed from
+    def address(index, js, lo):
+        """The RAM address of a read at `index` of a run-time ``sel`` over the elements `js` of the list."""
+        if all(j == js[0] + i for i, j in enumerate(js)):
+            off = js[0] - lo
+            return index if off == 0 else g.op("add", index, g.const(off))
+        # the list is a permutation, slice or repetition of the RAM's words (Transpose, Slice): a ROM of addresses
+        return g.op("sel", index, *(g.const(j) for j in js), lo=lo)
+
+    def forwarded(n):
+        """(plan, element numbers, stores) if every candidate of the run-time ``sel`` `n` is an element with the same
+        stores of this iteration applied (``xs[i] = v`` and then a read ``xs[k]``: ``mux(i == j, v, xs_j)`` per element
+        j), else None. The read is then the RAM's word at the address, replaced by the value of the last store whose
+        condition holds and whose index equals the address: equal to the register semantics for any addresses."""
+        found = []
+        for a in n.args[1:]:
+            base = a
+            while base.op == "mux" and base.id not in elem:
+                base = base.args[2]
+            if base.id not in elem:
+                return None
+            found.append((a, base) + elem[base.id])
+        p = found[0][2]
+        if any(f[2] is not p for f in found) or p.banks != 1 or all(f[0] is f[1] for f in found):
+            return None
+        indexes = frozenset(w[1].id for w in p.writes)
+        chains = [_stores(g, a, base, j, indexes) for a, base, _, j in found]
+        stores = _longest_chain(chains)
+        return (p, [f[3] for f in found], stores) if stores else None
+
+    touch: dict[int, frozenset] = {}      # what a node is computed from: (list, the element register or the RAM read of it)
     for n in sorted((n for n in g.nodes if n.id in seen), key=lambda n: n.id):
-        own = frozenset([id(elem[n.id][0])]) if n.id in elem else frozenset()
+        own = frozenset([(id(elem[n.id][0]), n.id)]) if n.id in elem else frozenset()
         touch[n.id] = own.union(*(touch[a.id] for a in n.args))
         if n.op == "reg" and n.id in elem:
             p, j = elem[n.id]
@@ -386,18 +546,27 @@ def _convert_in(g, st: Stage, pre: Transition, post: Transition, plans: list[_Pl
             p = next(c[0] for c in cands if c)
             if any(c is None or c[0] is not p for c in cands):
                 raise _Ineligible(p)
-            first = cands[0][1]
             index = memo[n.args[0].id]
-            if all(c[1] == first + i for i, c in enumerate(cands)):
-                off = first - n.attrs["lo"]
-                addr = index if off == 0 else g.op("add", index, g.const(off))
-            else:     # the list is a permutation, slice or repetition of the RAM's words (Transpose, Slice): a ROM of addresses
-                addr = g.op("sel", index, *(g.const(c[1]) for c in cands), lo=n.attrs["lo"])
+            addr = address(index, [c[1] for c in cands], n.attrs["lo"])
             memo[n.id] = read(p, addr, n.lo, n.hi, True, n.src)
+            touch[n.id] = frozenset([(id(p), -n.id)])      # (a RAM read, not an element register)
+        elif n.op == "sel" and n.id in body and (fwd := forwarded(n)) is not None:
+            p, js, stores = fwd
+            addr = address(memo[n.args[0].id], js, n.attrs["lo"])
+            val = read(p, addr, n.lo, n.hi, True, n.src)
+            for conds, idx, v in stores:          # store-to-load forwarding (see `forwarded`)
+                hit = g.op("eq", memo[idx.id], addr)
+                for c in conds:
+                    hit = g.op("and", hit, memo[c.id])
+                val = g.op("mux", hit, memo[v.id], val)
+            memo[n.id] = val
+            touch[n.id] = frozenset([(id(p), -n.id)])
         else:
             if n.op == "sel" and len(n.args) > 2:      # a run-time index into values computed from a list's elements
                 for p in plans:                         # (a read after a store of the same iteration, or of a derived
-                    if sum(id(p) in touch[a.id] for a in n.args[1:]) > 1:   # table): one RAM read per element
+                    used = [frozenset(k for q, k in touch[a.id] if q == id(p)) for a in n.args[1:]]   # table): one RAM read
+                    used = [u for u in used if u]                                                     # per element, unless
+                    if len(used) > 1 and (n.id in body or not (len(set(used)) == 1 and min(used[0]) < 0 and len(used[0]) == 1)):
                         raise _Ineligible(p)
             args = [memo.get(a.id, a) for a in n.args]
             if any(x is not y for x, y in zip(args, n.args)):

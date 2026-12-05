@@ -1,0 +1,297 @@
+{
+ "add16": {
+  "source": "def f(a: UInt[16], b: UInt[16]) -> UInt[17]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 2.42
+ },
+ "add24": {
+  "source": "def f(a: UInt[24], b: UInt[24]) -> UInt[25]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 2.771
+ },
+ "add32": {
+  "source": "def f(a: UInt[32], b: UInt[32]) -> UInt[33]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 3.107
+ },
+ "add4": {
+  "source": "def f(a: UInt[4], b: UInt[4]) -> UInt[5]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 1.859
+ },
+ "add48": {
+  "source": "def f(a: UInt[48], b: UInt[48]) -> UInt[49]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 3.292
+ },
+ "add64": {
+  "source": "def f(a: UInt[64], b: UInt[64]) -> UInt[65]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 3.962
+ },
+ "add8": {
+  "source": "def f(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n",
+  "top": null,
+  "xilinx7_ns": 2.218
+ },
+ "cdiv16_10": {
+  "source": "def f(a: UInt[16]) -> UInt[13]:\n    return a // 10\n",
+  "top": null,
+  "xilinx7_ns": 2.144
+ },
+ "cmul16_12345": {
+  "source": "def f(a: SInt[16]) -> SInt[31]:\n    return a * 12345\n",
+  "top": null,
+  "xilinx7_ns": 2.102
+ },
+ "cmul24_1234567": {
+  "source": "def f(a: SInt[24]) -> SInt[46]:\n    return a * 1234567\n",
+  "top": null,
+  "xilinx7_ns": 6.474
+ },
+ "cmul8_3": {
+  "source": "def f(a: SInt[8]) -> SInt[11]:\n    return a * -3\n",
+  "top": null,
+  "xilinx7_ns": 2.23
+ },
+ "cmul8_91": {
+  "source": "def f(a: SInt[8]) -> SInt[16]:\n    return a * 91\n",
+  "top": null,
+  "xilinx7_ns": 3.598
+ },
+ "div16_16": {
+  "source": "def f(a: UInt[16], b: UInt[16]) -> UInt[16]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "xilinx7_ns": 40.046
+ },
+ "div16_8": {
+  "source": "def f(a: UInt[16], b: UInt[8]) -> UInt[16]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "xilinx7_ns": 37.192
+ },
+ "div32_16": {
+  "source": "def f(a: UInt[32], b: UInt[16]) -> UInt[32]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "xilinx7_ns": 82.427
+ },
+ "div8_4": {
+  "source": "def f(a: UInt[8], b: UInt[4]) -> UInt[8]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "xilinx7_ns": 7.743
+ },
+ "div8_8": {
+  "source": "def f(a: UInt[8], b: UInt[8]) -> UInt[8]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "xilinx7_ns": 16.191
+ },
+ "divs16_8": {
+  "source": "def f(a: SInt[16], b: SInt[8]) -> SInt[17]:\n    return a // b if b != 0 else 0\n",
+  "top": null,
+  "xilinx7_ns": 37.727
+ },
+ "eq32": {
+  "source": "def f(a: UInt[32], b: UInt[32]) -> UInt[1]:\n    return a == b\n",
+  "top": null,
+  "xilinx7_ns": 3.212
+ },
+ "ex_fixed_neuron": {
+  "source": "file:examples/fixed_neuron.py",
+  "top": null,
+  "xilinx7_ns": 10.987
+ },
+ "ex_neuron": {
+  "source": "file:examples/neuron.py",
+  "top": null,
+  "xilinx7_ns": 8.554
+ },
+ "lt16": {
+  "source": "def f(a: SInt[16], b: SInt[16]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "xilinx7_ns": 2.888
+ },
+ "lt32": {
+  "source": "def f(a: SInt[32], b: SInt[32]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "xilinx7_ns": 3.242
+ },
+ "lt64": {
+  "source": "def f(a: SInt[64], b: SInt[64]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "xilinx7_ns": 4.031
+ },
+ "lt8": {
+  "source": "def f(a: SInt[8], b: SInt[8]) -> UInt[1]:\n    return a < b\n",
+  "top": null,
+  "xilinx7_ns": 2.929
+ },
+ "mac16": {
+  "source": "def f(a: SInt[16], b: SInt[16], c: SInt[32]) -> SInt[34]:\n    return a * b + c\n",
+  "top": null,
+  "xilinx7_ns": 2.136
+ },
+ "max16": {
+  "source": "def f(a: SInt[16], b: SInt[16]) -> SInt[16]:\n    return max(a, b)\n",
+  "top": null,
+  "xilinx7_ns": 3.392
+ },
+ "mlp_iris": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "mlp_iris",
+  "xilinx7_ns": 29.092
+ },
+ "mul12": {
+  "source": "def f(a: SInt[12], b: SInt[12]) -> SInt[24]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 2.349
+ },
+ "mul16": {
+  "source": "def f(a: SInt[16], b: SInt[16]) -> SInt[32]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 2.37
+ },
+ "mul18": {
+  "source": "def f(a: SInt[18], b: SInt[18]) -> SInt[36]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 2.28
+ },
+ "mul24": {
+  "source": "def f(a: SInt[24], b: SInt[24]) -> SInt[48]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 3.952
+ },
+ "mul32": {
+  "source": "def f(a: SInt[32], b: SInt[32]) -> SInt[64]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 4.314
+ },
+ "mul40": {
+  "source": "def f(a: SInt[40], b: SInt[40]) -> SInt[80]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 4.639
+ },
+ "mul8": {
+  "source": "def f(a: SInt[8], b: SInt[8]) -> SInt[16]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 5.077
+ },
+ "mul8u": {
+  "source": "def f(a: UInt[8], b: UInt[8]) -> UInt[16]:\n    return a * b\n",
+  "top": null,
+  "xilinx7_ns": 5.479
+ },
+ "mux16": {
+  "source": "def f(c: UInt[1], a: UInt[16], b: UInt[16]) -> UInt[16]:\n    return a if c else b\n",
+  "top": null,
+  "xilinx7_ns": 2.003
+ },
+ "pipe_div_chain": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "div_chain",
+  "xilinx7_ns": 36.925
+ },
+ "pipe_dot8": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "dot8",
+  "xilinx7_ns": 12.361
+ },
+ "pipe_mul_wide": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "mul_wide",
+  "xilinx7_ns": 4.314
+ },
+ "pipe_poly": {
+  "source": "file:tests/pipe_programs.py",
+  "top": "poly",
+  "xilinx7_ns": 20.788
+ },
+ "prog_big": {
+  "source": "file:tests/programs.py",
+  "top": "big",
+  "xilinx7_ns": 9.208
+ },
+ "prog_div_const": {
+  "source": "file:tests/programs.py",
+  "top": "div_const",
+  "xilinx7_ns": 8.257
+ },
+ "prog_div_var": {
+  "source": "file:tests/programs.py",
+  "top": "div_var",
+  "xilinx7_ns": 21.08
+ },
+ "prog_div_wide": {
+  "source": "file:tests/programs.py",
+  "top": "div_wide",
+  "xilinx7_ns": 67.058
+ },
+ "prog_mixed": {
+  "source": "file:tests/programs.py",
+  "top": "mixed",
+  "xilinx7_ns": 5.933
+ },
+ "prog_rom_big": {
+  "source": "file:tests/programs.py",
+  "top": "rom_big",
+  "xilinx7_ns": 2.069
+ },
+ "prog_shift_var": {
+  "source": "file:tests/programs.py",
+  "top": "shift_var",
+  "xilinx7_ns": 2.873
+ },
+ "prog_sort4": {
+  "source": "file:tests/programs.py",
+  "top": "sort4",
+  "xilinx7_ns": 6.59
+ },
+ "rom4": {
+  "source": "T = [-2000, 641, -811, 1831, 379, -1073, 1569, 117, -1334, 1307, -145, -1596, 1045, -407, -1858, 783]\ndef f(i: UInt[4]) -> SInt[12]:\n    return T[i]\n",
+  "top": null,
+  "xilinx7_ns": 2.16
+ },
+ "rom6": {
+  "source": "T = [-2000, 641, -811, 1831, 379, -1073, 1569, 117, -1334, 1307, -145, -1596, 1045, -407, -1858, 783, -668, 1973, 521, -930, 1711, 260, -1192, 1449, -2, -1454, 1187, -264, -1716, 926, -526, -1978, 664, -788, 1854, 402, -1050, 1592, 140, -1312, 1330, -122, -1573, 1068, -384, -1835, 806, -646, 1996, 544, -907, 1734, 282, -1169, 1472, 21, -1431, 1210, -241, -1693, 948, -503, -1955, 687]\ndef f(i: UInt[6]) -> SInt[12]:\n    return T[i]\n",
+  "top": null,
+  "xilinx7_ns": 1.971
+ },
+ "rom8": {
+  "source": "T = [-2000, 641, -811, 1831, 379, -1073, 1569, 117, -1334, 1307, -145, -1596, 1045, -407, -1858, 783, -668, 1973, 521, -930, 1711, 260, -1192, 1449, -2, -1454, 1187, -264, -1716, 926, -526, -1978, 664, -788, 1854, 402, -1050, 1592, 140, -1312, 1330, -122, -1573, 1068, -384, -1835, 806, -646, 1996, 544, -907, 1734, 282, -1169, 1472, 21, -1431, 1210, -241, -1693, 948, -503, -1955, 687, -765, 1876, 425, -1027, 1615, 163, -1289, 1353, -99, -1551, 1091, -361, -1812, 829, -623, 2019, 567, -884, 1757, 305, -1146, 1495, 43, -1408, 1233, -218, -1670, 971, -480, -1932, 709, -742, 1899, 448, -1004, 1637, 186, -1266, 1376, -76, -1528, 1114, -338, -1790, 852, -600, 2042, 590, -862, 1780, 328, -1123, 1518, 66, -1385, 1256, -196, -1647, 994, -457, -1909, 732, -719, 1922, 471, -981, 1660, 209, -1243, 1398, -53, -1505, 1137, -315, -1767, 875, -577, 2064, 613, -839, 1803, 351, -1101, 1541, 89, -1362, 1279, -173, -1624, 1017, -435, -1886, 755, -696, 1945, 493, -958, 1683, 232, -1220, 1421, -30, -1482, 1159, -292, -1744, 898, -554, 2087, 636, -816, 1825, 374, -1078, 1564, 112, -1340, 1302, -150, -1601, 1040, -412, -1863, 778, -674, 1968, 516, -935, 1706, 254, -1197, 1444, -7, -1459, 1182, -269, -1721, 920, -531, -1983, 659, -793, 1848, 397, -1055, 1587, 135, -1317, 1325, -127, -1579, 1063, -389, -1840, 801, -651, 1991, 539, -913, 1729, 277, -1174, 1467, 15, -1436, 1205, -246, -1698, 943, -508, -1960, 681, -770, 1871, 420, -1032, 1609, 158, -1294, 1348, -104, -1556, 1086, -366, -1818, 824, -628, 2014, 562, -890, 1752, 300]\ndef f(i: UInt[8]) -> SInt[12]:\n    return T[i]\n",
+  "top": null,
+  "xilinx7_ns": 3.131
+ },
+ "shlv16": {
+  "source": "def f(a: UInt[16], s: UInt[4]) -> UInt[31]:\n    return a << s\n",
+  "top": null,
+  "xilinx7_ns": 3.622
+ },
+ "sum4_16": {
+  "source": "def f(a: SInt[16], b: SInt[16], c: SInt[16], d: SInt[16]) -> SInt[18]:\n    return a + b + c + d\n",
+  "top": null,
+  "xilinx7_ns": 4.898
+ },
+ "sum4_8": {
+  "source": "def f(a: SInt[8], b: SInt[8], c: SInt[8], d: SInt[8]) -> SInt[10]:\n    return a + b + c + d\n",
+  "top": null,
+  "xilinx7_ns": 4.479
+ },
+ "sum8_16": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[16], 8]) -> SInt[19]:\n    return sum(x)\n",
+  "top": null,
+  "xilinx7_ns": 5.965
+ },
+ "sum8_8": {
+  "source": "from siliconize import Array\ndef f(x: Array[SInt[8], 8]) -> SInt[11]:\n    return sum(x)\n",
+  "top": null,
+  "xilinx7_ns": 5.428
+ },
+ "vidx8": {
+  "source": "from siliconize import Array\ndef f(x: Array[UInt[8], 8], i: UInt[3]) -> UInt[8]:\n    return x[i]\n",
+  "top": null,
+  "xilinx7_ns": 2.107
+ },
+ "xor32": {
+  "source": "def f(a: UInt[32], b: UInt[32]) -> UInt[32]:\n    return a ^ b\n",
+  "top": null,
+  "xilinx7_ns": 2.392
+ }
+}

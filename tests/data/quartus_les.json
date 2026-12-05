@@ -1,0 +1,704 @@
+{
+ "board": "max1000",
+ "designs": {
+  "add": {
+   "fit_les": 541,
+   "fit_registers": 261,
+   "map_les": 560,
+   "map_multipliers": 0,
+   "map_registers": 261,
+   "rom_bits": 0,
+   "yosys_carry": 126,
+   "yosys_ffs": 741,
+   "yosys_luts": 968
+  },
+  "aes128": {
+   "map_les": 5835,
+   "map_multipliers": 0,
+   "map_registers": 897,
+   "rom_bits": 41120,
+   "yosys_carry": 147,
+   "yosys_ffs": 1168,
+   "yosys_luts": 1884
+  },
+  "bitonic16": {
+   "map_les": 4587,
+   "map_multipliers": 0,
+   "map_registers": 767,
+   "rom_bits": 0,
+   "yosys_carry": 1427,
+   "yosys_ffs": 1031,
+   "yosys_luts": 4385
+  },
+  "bitonic32_loop": {
+   "fit_les": 6407,
+   "fit_registers": 3441,
+   "map_les": 6622,
+   "map_multipliers": 0,
+   "map_registers": 3441,
+   "rom_bits": 176,
+   "yosys_carry": 662,
+   "yosys_ffs": 3519,
+   "yosys_luts": 5148
+  },
+  "bundle_add_gcd": {
+   "map_les": 780,
+   "map_multipliers": 0,
+   "map_registers": 342,
+   "rom_bits": 0,
+   "yosys_carry": 170,
+   "yosys_ffs": 886,
+   "yosys_luts": 1359
+  },
+  "bundle_noparam": {
+   "map_les": 784,
+   "map_multipliers": 0,
+   "map_registers": 332,
+   "rom_bits": 0,
+   "yosys_carry": 167,
+   "yosys_ffs": 807,
+   "yosys_luts": 1206
+  },
+  "bundle_streams": {
+   "map_les": 1055,
+   "map_multipliers": 0,
+   "map_registers": 423,
+   "rom_bits": 0,
+   "yosys_carry": 224,
+   "yosys_ffs": 477,
+   "yosys_luts": 1063
+  },
+  "div_var_50mhz": {
+   "map_les": 780,
+   "map_multipliers": 0,
+   "map_registers": 271,
+   "rom_bits": 0,
+   "yosys_carry": 207,
+   "yosys_ffs": 751,
+   "yosys_luts": 1108
+  },
+  "div_wide_50mhz": {
+   "map_les": 1421,
+   "map_multipliers": 0,
+   "map_registers": 383,
+   "rom_bits": 0,
+   "yosys_carry": 518,
+   "yosys_ffs": 866,
+   "yosys_luts": 1477
+  },
+  "fft32_loop": {
+   "fit_les": 6225,
+   "fit_registers": 4371,
+   "map_les": 7230,
+   "map_multipliers": 32,
+   "map_registers": 4371,
+   "rom_bits": 0,
+   "yosys_carry": 1679,
+   "yosys_ffs": 4473,
+   "yosys_luts": 6059
+  },
+  "fft64_loop": {
+   "map_les": 11277,
+   "map_multipliers": 8,
+   "map_registers": 6795,
+   "rom_bits": 1560,
+   "yosys_carry": 487,
+   "yosys_ffs": 6853,
+   "yosys_luts": 6419
+  },
+  "fir": {
+   "map_les": 704,
+   "map_multipliers": 0,
+   "map_registers": 322,
+   "rom_bits": 0,
+   "yosys_carry": 172,
+   "yosys_ffs": 375,
+   "yosys_luts": 694
+  },
+  "fixed_neuron": {
+   "map_les": 817,
+   "map_multipliers": 0,
+   "map_registers": 290,
+   "rom_bits": 0,
+   "yosys_carry": 196,
+   "yosys_ffs": 771,
+   "yosys_luts": 1325
+  },
+  "float_axpy": {
+   "map_les": 3047,
+   "map_multipliers": 7,
+   "map_registers": 515,
+   "rom_bits": 0,
+   "yosys_carry": 1025,
+   "yosys_ffs": 1029,
+   "yosys_luts": 3055
+  },
+  "float_moving_average": {
+   "map_les": 3731,
+   "map_multipliers": 0,
+   "map_registers": 607,
+   "rom_bits": 0,
+   "yosys_carry": 1216,
+   "yosys_ffs": 680,
+   "yosys_luts": 3216
+  },
+  "float_newton": {
+   "fit_les": 5864,
+   "fit_registers": 913,
+   "map_les": 5945,
+   "map_multipliers": 8,
+   "map_registers": 913,
+   "rom_bits": 0,
+   "yosys_carry": 2091,
+   "yosys_ffs": 1402,
+   "yosys_luts": 4987
+  },
+  "gcd": {
+   "fit_les": 565,
+   "fit_registers": 274,
+   "map_les": 602,
+   "map_multipliers": 0,
+   "map_registers": 274,
+   "rom_bits": 0,
+   "yosys_carry": 131,
+   "yosys_ffs": 753,
+   "yosys_luts": 1049
+  },
+  "gcd_lanes": {
+   "map_les": 836,
+   "map_multipliers": 0,
+   "map_registers": 403,
+   "rom_bits": 0,
+   "yosys_carry": 173,
+   "yosys_ffs": 882,
+   "yosys_luts": 1276
+  },
+  "i2c_decode": {
+   "map_les": 538,
+   "map_multipliers": 0,
+   "map_registers": 243,
+   "rom_bits": 0,
+   "yosys_carry": 121,
+   "yosys_ffs": 289,
+   "yosys_luts": 550
+  },
+  "i2c_write": {
+   "map_les": 879,
+   "map_multipliers": 0,
+   "map_registers": 322,
+   "rom_bits": 0,
+   "yosys_carry": 123,
+   "yosys_ffs": 374,
+   "yosys_luts": 972
+  },
+  "iris_forest": {
+   "map_les": 818,
+   "map_multipliers": 0,
+   "map_registers": 315,
+   "rom_bits": 0,
+   "yosys_carry": 232,
+   "yosys_ffs": 797,
+   "yosys_luts": 1243
+  },
+  "iris_jax": {
+   "map_les": 2722,
+   "map_multipliers": 8,
+   "map_registers": 327,
+   "rom_bits": 0,
+   "yosys_carry": 968,
+   "yosys_ffs": 809,
+   "yosys_luts": 3583
+  },
+  "iris_keras": {
+   "map_les": 2857,
+   "map_multipliers": 6,
+   "map_registers": 327,
+   "rom_bits": 0,
+   "yosys_carry": 941,
+   "yosys_ffs": 809,
+   "yosys_luts": 3739
+  },
+  "iris_onnx": {
+   "map_les": 2703,
+   "map_multipliers": 12,
+   "map_registers": 327,
+   "rom_bits": 0,
+   "yosys_carry": 1000,
+   "yosys_ffs": 809,
+   "yosys_luts": 3382
+  },
+  "iris_sklearn": {
+   "map_les": 2554,
+   "map_multipliers": 12,
+   "map_registers": 327,
+   "rom_bits": 0,
+   "yosys_carry": 1027,
+   "yosys_ffs": 809,
+   "yosys_luts": 3599
+  },
+  "iris_tflite": {
+   "map_les": 2733,
+   "map_multipliers": 8,
+   "map_registers": 327,
+   "rom_bits": 0,
+   "yosys_carry": 963,
+   "yosys_ffs": 809,
+   "yosys_luts": 3605
+  },
+  "iris_torch": {
+   "fit_les": 2676,
+   "fit_registers": 327,
+   "map_les": 2710,
+   "map_multipliers": 12,
+   "map_registers": 327,
+   "rom_bits": 0,
+   "yosys_carry": 1000,
+   "yosys_ffs": 809,
+   "yosys_luts": 3371
+  },
+  "matmul4_fit": {
+   "map_les": 2434,
+   "map_multipliers": 24,
+   "map_registers": 1282,
+   "rom_bits": 0,
+   "yosys_carry": 871,
+   "yosys_ffs": 1546,
+   "yosys_luts": 2468
+  },
+  "matmul8_loop": {
+   "fit_les": 6971,
+   "fit_registers": 5811,
+   "map_les": 7624,
+   "map_multipliers": 16,
+   "map_registers": 5811,
+   "rom_bits": 3712,
+   "yosys_carry": 1293,
+   "yosys_ffs": 5869,
+   "yosys_luts": 3741
+  },
+  "ml_bilstm": {
+   "fit_les": 6785,
+   "fit_registers": 2097,
+   "map_les": 7064,
+   "map_multipliers": 38,
+   "map_registers": 2097,
+   "rom_bits": 30661,
+   "yosys_carry": 2070,
+   "yosys_ffs": 2620,
+   "yosys_luts": 8142
+  },
+  "ml_conv_dilated": {
+   "map_les": 5549,
+   "map_multipliers": 24,
+   "map_registers": 3131,
+   "rom_bits": 0,
+   "yosys_carry": 586,
+   "yosys_ffs": 3289,
+   "yosys_luts": 5226
+  },
+  "ml_conv_grouped": {
+   "fit_les": 7305,
+   "fit_registers": 4594,
+   "map_les": 8035,
+   "map_multipliers": 24,
+   "map_registers": 4720,
+   "rom_bits": 776,
+   "yosys_carry": 817,
+   "yosys_ffs": 4684,
+   "yosys_luts": 5423
+  },
+  "ml_float16": {
+   "map_les": 3806,
+   "map_multipliers": 4,
+   "map_registers": 757,
+   "rom_bits": 928,
+   "yosys_carry": 955,
+   "yosys_ffs": 1241,
+   "yosys_luts": 3030
+  },
+  "ml_float16_norm": {
+   "fit_les": 10049,
+   "fit_registers": 1914,
+   "map_les": 10049,
+   "map_multipliers": 26,
+   "map_registers": 1951,
+   "rom_bits": 1251,
+   "yosys_carry": 2732,
+   "yosys_ffs": 2498,
+   "yosys_luts": 7900
+  },
+  "ml_groupnorm": {
+   "fit_les": 7726,
+   "fit_registers": 5476,
+   "map_les": 9637,
+   "map_multipliers": 29,
+   "map_registers": 5476,
+   "rom_bits": 2015,
+   "yosys_carry": 1449,
+   "yosys_ffs": 5834,
+   "yosys_luts": 6798
+  },
+  "ml_int4_sigmoid": {
+   "fit_les": 4953,
+   "fit_registers": 318,
+   "map_les": 4977,
+   "map_multipliers": 0,
+   "map_registers": 318,
+   "rom_bits": 28784,
+   "yosys_carry": 930,
+   "yosys_ffs": 800,
+   "yosys_luts": 4844
+  },
+  "ml_layernorm": {
+   "fit_les": 3510,
+   "fit_registers": 465,
+   "map_les": 3557,
+   "map_multipliers": 24,
+   "map_registers": 511,
+   "rom_bits": 0,
+   "yosys_carry": 1288,
+   "yosys_ffs": 954,
+   "yosys_luts": 3331
+  },
+  "ml_nonlinear": {
+   "map_les": 3557,
+   "map_multipliers": 6,
+   "map_registers": 328,
+   "rom_bits": 16448,
+   "yosys_carry": 828,
+   "yosys_ffs": 810,
+   "yosys_luts": 3977
+  },
+  "ml_runtime_weights": {
+   "fit_les": 2346,
+   "fit_registers": 1192,
+   "map_les": 2672,
+   "map_multipliers": 6,
+   "map_registers": 1207,
+   "rom_bits": 0,
+   "yosys_carry": 517,
+   "yosys_ffs": 1671,
+   "yosys_luts": 2446
+  },
+  "ml_softmax": {
+   "fit_les": 6004,
+   "fit_registers": 603,
+   "map_les": 6053,
+   "map_multipliers": 2,
+   "map_registers": 603,
+   "rom_bits": 24576,
+   "yosys_carry": 1882,
+   "yosys_ffs": 1085,
+   "yosys_luts": 4136
+  },
+  "mlp_fit": {
+   "fit_les": 2433,
+   "fit_registers": 596,
+   "map_les": 2500,
+   "map_multipliers": 40,
+   "map_registers": 596,
+   "rom_bits": 0,
+   "yosys_carry": 838,
+   "yosys_ffs": 1099,
+   "yosys_luts": 3040
+  },
+  "mlp_shared": {
+   "map_les": 2427,
+   "map_multipliers": 8,
+   "map_registers": 927,
+   "rom_bits": 0,
+   "yosys_carry": 1083,
+   "yosys_ffs": 1430,
+   "yosys_luts": 3134
+  },
+  "mul_booth_s": {
+   "map_les": 1295,
+   "map_multipliers": 0,
+   "map_registers": 309,
+   "rom_bits": 0,
+   "yosys_carry": 289,
+   "yosys_ffs": 791,
+   "yosys_luts": 1629
+  },
+  "mul_shiftadd_s": {
+   "map_les": 803,
+   "map_multipliers": 0,
+   "map_registers": 395,
+   "rom_bits": 0,
+   "yosys_carry": 197,
+   "yosys_ffs": 877,
+   "yosys_luts": 1226
+  },
+  "mul_wallace_u": {
+   "map_les": 1261,
+   "map_multipliers": 0,
+   "map_registers": 309,
+   "rom_bits": 0,
+   "yosys_carry": 156,
+   "yosys_ffs": 791,
+   "yosys_luts": 1692
+  },
+  "neuron": {
+   "map_les": 732,
+   "map_multipliers": 0,
+   "map_registers": 296,
+   "rom_bits": 0,
+   "yosys_carry": 164,
+   "yosys_ffs": 777,
+   "yosys_luts": 1155
+  },
+  "neuron_array": {
+   "map_les": 721,
+   "map_multipliers": 0,
+   "map_registers": 296,
+   "rom_bits": 0,
+   "yosys_carry": 164,
+   "yosys_ffs": 777,
+   "yosys_luts": 1158
+  },
+  "numpy_dot_wrapping": {
+   "map_les": 651,
+   "map_multipliers": 4,
+   "map_registers": 315,
+   "rom_bits": 0,
+   "yosys_carry": 138,
+   "yosys_ffs": 796,
+   "yosys_luts": 1313
+  },
+  "numpy_loop_lfsr": {
+   "map_les": 723,
+   "map_multipliers": 0,
+   "map_registers": 366,
+   "rom_bits": 0,
+   "yosys_carry": 151,
+   "yosys_ffs": 848,
+   "yosys_luts": 1114
+  },
+  "numpy_loop_mix": {
+   "map_les": 683,
+   "map_multipliers": 0,
+   "map_registers": 321,
+   "rom_bits": 0,
+   "yosys_carry": 147,
+   "yosys_ffs": 800,
+   "yosys_luts": 1079
+  },
+  "numpy_matvec": {
+   "map_les": 837,
+   "map_multipliers": 0,
+   "map_registers": 322,
+   "rom_bits": 0,
+   "yosys_carry": 200,
+   "yosys_ffs": 805,
+   "yosys_luts": 1348
+  },
+  "numpy_saturate": {
+   "map_les": 917,
+   "map_multipliers": 0,
+   "map_registers": 345,
+   "rom_bits": 0,
+   "yosys_carry": 306,
+   "yosys_ffs": 828,
+   "yosys_luts": 1503
+  },
+  "ocr8_cnn": {
+   "fit_les": 6428,
+   "fit_registers": 3742,
+   "map_les": 7279,
+   "map_multipliers": 24,
+   "map_registers": 3847,
+   "rom_bits": 872,
+   "yosys_carry": 675,
+   "yosys_ffs": 3896,
+   "yosys_luts": 5672
+  },
+  "ocr8_cnn4": {
+   "fit_les": 6858,
+   "fit_registers": 4108,
+   "map_les": 8084,
+   "map_multipliers": 25,
+   "map_registers": 4207,
+   "rom_bits": 1160,
+   "yosys_carry": 716,
+   "yosys_ffs": 4486,
+   "yosys_luts": 7579
+  },
+  "ocr8_jax": {
+   "map_les": 7208,
+   "map_multipliers": 25,
+   "map_registers": 3862,
+   "rom_bits": 872,
+   "yosys_carry": 662,
+   "yosys_ffs": 3927,
+   "yosys_luts": 5853
+  },
+  "ram_alias": {
+   "map_les": 1079,
+   "map_multipliers": 1,
+   "map_registers": 600,
+   "rom_bits": 0,
+   "yosys_carry": 152,
+   "yosys_ffs": 1101,
+   "yosys_luts": 1243
+  },
+  "ram_scan": {
+   "map_les": 1264,
+   "map_multipliers": 1,
+   "map_registers": 741,
+   "rom_bits": 0,
+   "yosys_carry": 168,
+   "yosys_ffs": 1241,
+   "yosys_luts": 1318
+  },
+  "ram_stride": {
+   "map_les": 1252,
+   "map_multipliers": 1,
+   "map_registers": 734,
+   "rom_bits": 32,
+   "yosys_carry": 166,
+   "yosys_ffs": 1234,
+   "yosys_luts": 1332
+  },
+  "ratios_1div": {
+   "map_les": 845,
+   "map_multipliers": 0,
+   "map_registers": 348,
+   "rom_bits": 0,
+   "yosys_carry": 215,
+   "yosys_ffs": 836,
+   "yosys_luts": 1089
+  },
+  "riscv": {
+   "fit_les": 4930,
+   "fit_registers": 2111,
+   "map_les": 6130,
+   "map_multipliers": 0,
+   "map_registers": 2111,
+   "rom_bits": 1056,
+   "yosys_carry": 332,
+   "yosys_ffs": 2398,
+   "yosys_luts": 4804
+  },
+  "rle": {
+   "map_les": 570,
+   "map_multipliers": 0,
+   "map_registers": 266,
+   "rom_bits": 0,
+   "yosys_carry": 123,
+   "yosys_ffs": 318,
+   "yosys_luts": 548
+  },
+  "rle_decode": {
+   "map_les": 564,
+   "map_multipliers": 0,
+   "map_registers": 254,
+   "rom_bits": 0,
+   "yosys_carry": 119,
+   "yosys_ffs": 306,
+   "yosys_luts": 567
+  },
+  "rom_big": {
+   "map_les": 575,
+   "map_multipliers": 0,
+   "map_registers": 254,
+   "rom_bits": 845,
+   "yosys_carry": 118,
+   "yosys_ffs": 732,
+   "yosys_luts": 1023
+  },
+  "seq_lstm": {
+   "fit_les": 4170,
+   "fit_registers": 1427,
+   "map_les": 4224,
+   "map_multipliers": 33,
+   "map_registers": 1427,
+   "rom_bits": 12616,
+   "yosys_carry": 882,
+   "yosys_ffs": 1911,
+   "yosys_luts": 4516
+  },
+  "sha256": {
+   "fit_les": 4302,
+   "fit_registers": 2839,
+   "map_les": 4396,
+   "map_multipliers": 0,
+   "map_registers": 2839,
+   "rom_bits": 2080,
+   "yosys_carry": 552,
+   "yosys_ffs": 3000,
+   "yosys_luts": 2851
+  },
+  "sobel": {
+   "map_les": 922,
+   "map_multipliers": 0,
+   "map_registers": 523,
+   "rom_bits": 0,
+   "yosys_carry": 171,
+   "yosys_ffs": 575,
+   "yosys_luts": 728
+  },
+  "sort4": {
+   "map_les": 600,
+   "map_multipliers": 0,
+   "map_registers": 270,
+   "rom_bits": 0,
+   "yosys_carry": 142,
+   "yosys_ffs": 750,
+   "yosys_luts": 1020
+  },
+  "systolic2": {
+   "map_les": 949,
+   "map_multipliers": 4,
+   "map_registers": 554,
+   "rom_bits": 0,
+   "yosys_carry": 145,
+   "yosys_ffs": 1006,
+   "yosys_luts": 1253
+  },
+  "systolic4": {
+   "map_les": 2291,
+   "map_multipliers": 16,
+   "map_registers": 1542,
+   "rom_bits": 0,
+   "yosys_carry": 162,
+   "yosys_ffs": 1742,
+   "yosys_luts": 1771
+  },
+  "tiny_transformer": {
+   "map_les": 12018,
+   "map_multipliers": 11,
+   "map_registers": 3646,
+   "rom_bits": 48905,
+   "yosys_carry": 2394,
+   "yosys_ffs": 4623,
+   "yosys_luts": 8937
+  },
+  "uart_rx": {
+   "map_les": 545,
+   "map_multipliers": 0,
+   "map_registers": 242,
+   "rom_bits": 0,
+   "yosys_carry": 122,
+   "yosys_ffs": 287,
+   "yosys_luts": 543
+  },
+  "uart_tx": {
+   "map_les": 671,
+   "map_multipliers": 0,
+   "map_registers": 277,
+   "rom_bits": 0,
+   "yosys_carry": 123,
+   "yosys_ffs": 329,
+   "yosys_luts": 709
+  },
+  "wraps": {
+   "map_les": 556,
+   "map_multipliers": 0,
+   "map_registers": 259,
+   "rom_bits": 0,
+   "yosys_carry": 117,
+   "yosys_ffs": 738,
+   "yosys_luts": 975
+  }
+ }
+}

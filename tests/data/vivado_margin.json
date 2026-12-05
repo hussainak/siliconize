@@ -1,0 +1,55 @@
+{
+ "_about": "Per design built for the Arty A7 at margin 0.27: the model's longest per-cycle path and Vivado's post-route critical path (ns), from scripts/calibrate_margin.py; 'verification': the same designs rebuilt at the derived margin",
+ "designs": {
+  "ml_bilstm": {
+   "model_ns": 7.66,
+   "parts": {
+    "blocks": 7.66,
+    "units": 7.66
+   },
+   "vivado_ns": 9.871
+  },
+  "ml_conv_dilated": {
+   "model_ns": 7.24,
+   "parts": {
+    "blocks": 7.24
+   },
+   "vivado_ns": 8.318
+  },
+  "ml_conv_grouped": {
+   "model_ns": 7.24,
+   "parts": {
+    "blocks": 7.24
+   },
+   "vivado_ns": 9.294
+  },
+  "ml_groupnorm": {
+   "model_ns": 7.66,
+   "parts": {
+    "blocks": 7.66,
+    "units": 7.66
+   },
+   "vivado_ns": 11.179
+  }
+ },
+ "verification": {
+  "_about": "hw_regress.py --board arty_a7_35 builds at the derived margin: Vivado Fmax (MHz), timing met at 100 MHz",
+  "margin": 0.32,
+  "ml_bilstm": {
+   "fmax": 101.1,
+   "met": true
+  },
+  "ml_conv_dilated": {
+   "fmax": 121.4,
+   "met": true
+  },
+  "ml_conv_grouped": {
+   "fmax": 102.0,
+   "met": true
+  },
+  "ml_groupnorm": {
+   "fmax": 93.1,
+   "met": false
+  }
+ }
+}

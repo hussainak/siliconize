@@ -1,0 +1,380 @@
+[
+ {
+  "design": "add",
+  "yosys_lut4": 575,
+  "yosys_ccu2c": 85,
+  "nextpnr_comb": 879
+ },
+ {
+  "design": "aes128",
+  "yosys_lut4": 5675,
+  "yosys_ccu2c": 96,
+  "nextpnr_comb": 5989
+ },
+ {
+  "design": "bitonic16",
+  "yosys_lut4": 5425,
+  "yosys_ccu2c": 738,
+  "nextpnr_comb": 7343
+ },
+ {
+  "design": "bitonic32_loop",
+  "yosys_lut4": 6152,
+  "yosys_ccu2c": 357,
+  "nextpnr_comb": 7204
+ },
+ {
+  "design": "bundle_add_gcd",
+  "yosys_lut4": 831,
+  "yosys_ccu2c": 108,
+  "nextpnr_comb": 1225
+ },
+ {
+  "design": "concurrent_echo",
+  "yosys_lut4": 167,
+  "yosys_ccu2c": 21,
+  "nextpnr_comb": 251
+ },
+ {
+  "design": "div_var_50mhz",
+  "yosys_lut4": 530,
+  "yosys_ccu2c": 130,
+  "nextpnr_comb": 972
+ },
+ {
+  "design": "div_wide_50mhz",
+  "yosys_lut4": 825,
+  "yosys_ccu2c": 287,
+  "nextpnr_comb": 1649
+ },
+ {
+  "design": "fft32_loop",
+  "yosys_lut4": 4531,
+  "yosys_ccu2c": 927,
+  "nextpnr_comb": 6863
+ },
+ {
+  "design": "fft64_loop",
+  "yosys_lut4": 7447,
+  "yosys_ccu2c": 262,
+  "nextpnr_comb": 8117
+ },
+ {
+  "design": "fir",
+  "yosys_lut4": 627,
+  "yosys_ccu2c": 110,
+  "nextpnr_comb": 937
+ },
+ {
+  "design": "fixed_neuron",
+  "yosys_lut4": 772,
+  "yosys_ccu2c": 126,
+  "nextpnr_comb": 1182
+ },
+ {
+  "design": "float_axpy",
+  "yosys_lut4": 2062,
+  "yosys_ccu2c": 577,
+  "nextpnr_comb": 3506
+ },
+ {
+  "design": "float_moving_average",
+  "yosys_lut4": 2506,
+  "yosys_ccu2c": 656,
+  "nextpnr_comb": 4110
+ },
+ {
+  "design": "float_newton",
+  "yosys_lut4": 3210,
+  "yosys_ccu2c": 988,
+  "nextpnr_comb": 5626
+ },
+ {
+  "design": "gcd",
+  "yosys_lut4": 647,
+  "yosys_ccu2c": 86,
+  "nextpnr_comb": 1053
+ },
+ {
+  "design": "gcd_lanes",
+  "yosys_lut4": 820,
+  "yosys_ccu2c": 107,
+  "nextpnr_comb": 1292
+ },
+ {
+  "design": "i2c_decode",
+  "yosys_lut4": 633,
+  "yosys_ccu2c": 78,
+  "nextpnr_comb": 915
+ },
+ {
+  "design": "i2c_write",
+  "yosys_lut4": 985,
+  "yosys_ccu2c": 79,
+  "nextpnr_comb": 1321
+ },
+ {
+  "design": "iris_forest",
+  "yosys_lut4": 688,
+  "yosys_ccu2c": 140,
+  "nextpnr_comb": 1146
+ },
+ {
+  "design": "iris_jax",
+  "yosys_lut4": 2373,
+  "yosys_ccu2c": 555,
+  "nextpnr_comb": 3913
+ },
+ {
+  "design": "iris_keras",
+  "yosys_lut4": 2573,
+  "yosys_ccu2c": 588,
+  "nextpnr_comb": 4173
+ },
+ {
+  "design": "iris_onnx",
+  "yosys_lut4": 2127,
+  "yosys_ccu2c": 570,
+  "nextpnr_comb": 3713
+ },
+ {
+  "design": "iris_sklearn",
+  "yosys_lut4": 2401,
+  "yosys_ccu2c": 590,
+  "nextpnr_comb": 4021
+ },
+ {
+  "design": "iris_tflite",
+  "yosys_lut4": 2522,
+  "yosys_ccu2c": 566,
+  "nextpnr_comb": 4072
+ },
+ {
+  "design": "iris_torch",
+  "yosys_lut4": 2173,
+  "yosys_ccu2c": 569,
+  "nextpnr_comb": 3757
+ },
+ {
+  "design": "matmul4_fit",
+  "yosys_lut4": 1300,
+  "yosys_ccu2c": 512,
+  "nextpnr_comb": 2630
+ },
+ {
+  "design": "matmul8_loop",
+  "yosys_lut4": 2503,
+  "yosys_ccu2c": 715,
+  "nextpnr_comb": 4263
+ },
+ {
+  "design": "ml_float16",
+  "yosys_lut4": 3293,
+  "yosys_ccu2c": 344,
+  "nextpnr_comb": 4265
+ },
+ {
+  "design": "ml_float16_norm",
+  "yosys_lut4": 5363,
+  "yosys_ccu2c": 1098,
+  "nextpnr_comb": 8321
+ },
+ {
+  "design": "ml_int4_sigmoid",
+  "yosys_lut4": 3403,
+  "yosys_ccu2c": 618,
+  "nextpnr_comb": 5179
+ },
+ {
+  "design": "ml_layernorm",
+  "yosys_lut4": 2194,
+  "yosys_ccu2c": 845,
+  "nextpnr_comb": 4414
+ },
+ {
+  "design": "ml_nonlinear",
+  "yosys_lut4": 2993,
+  "yosys_ccu2c": 494,
+  "nextpnr_comb": 4367
+ },
+ {
+  "design": "ml_softmax",
+  "yosys_lut4": 2910,
+  "yosys_ccu2c": 993,
+  "nextpnr_comb": 5432
+ },
+ {
+  "design": "mlp_fit",
+  "yosys_lut4": 1958,
+  "yosys_ccu2c": 465,
+  "nextpnr_comb": 3146
+ },
+ {
+  "design": "mlp_shared",
+  "yosys_lut4": 1749,
+  "yosys_ccu2c": 602,
+  "nextpnr_comb": 3255
+ },
+ {
+  "design": "mul_booth_s",
+  "yosys_lut4": 1188,
+  "yosys_ccu2c": 173,
+  "nextpnr_comb": 1700
+ },
+ {
+  "design": "mul_shiftadd_s",
+  "yosys_lut4": 645,
+  "yosys_ccu2c": 122,
+  "nextpnr_comb": 1035
+ },
+ {
+  "design": "mul_wallace_u",
+  "yosys_lut4": 1623,
+  "yosys_ccu2c": 96,
+  "nextpnr_comb": 1949
+ },
+ {
+  "design": "neuron",
+  "yosys_lut4": 602,
+  "yosys_ccu2c": 107,
+  "nextpnr_comb": 962
+ },
+ {
+  "design": "neuron_array",
+  "yosys_lut4": 593,
+  "yosys_ccu2c": 102,
+  "nextpnr_comb": 943
+ },
+ {
+  "design": "numpy_dot_wrapping",
+  "yosys_lut4": 619,
+  "yosys_ccu2c": 85,
+  "nextpnr_comb": 1019
+ },
+ {
+  "design": "numpy_matvec",
+  "yosys_lut4": 773,
+  "yosys_ccu2c": 129,
+  "nextpnr_comb": 1189
+ },
+ {
+  "design": "numpy_saturate",
+  "yosys_lut4": 877,
+  "yosys_ccu2c": 189,
+  "nextpnr_comb": 1437
+ },
+ {
+  "design": "ocr8_cnn",
+  "yosys_lut4": 5787,
+  "yosys_ccu2c": 402,
+  "nextpnr_comb": 6989
+ },
+ {
+  "design": "ocr8_cnn4",
+  "yosys_lut4": 7802,
+  "yosys_ccu2c": 413,
+  "nextpnr_comb": 9028
+ },
+ {
+  "design": "ocr8_jax",
+  "yosys_lut4": 6163,
+  "yosys_ccu2c": 368,
+  "nextpnr_comb": 7279
+ },
+ {
+  "design": "ratios_1div",
+  "yosys_lut4": 534,
+  "yosys_ccu2c": 132,
+  "nextpnr_comb": 972
+ },
+ {
+  "design": "riscv",
+  "yosys_lut4": 5836,
+  "yosys_ccu2c": 191,
+  "nextpnr_comb": 6474
+ },
+ {
+  "design": "rle",
+  "yosys_lut4": 580,
+  "yosys_ccu2c": 84,
+  "nextpnr_comb": 834
+ },
+ {
+  "design": "rle_decode",
+  "yosys_lut4": 580,
+  "yosys_ccu2c": 79,
+  "nextpnr_comb": 820
+ },
+ {
+  "design": "rom_big",
+  "yosys_lut4": 738,
+  "yosys_ccu2c": 78,
+  "nextpnr_comb": 1116
+ },
+ {
+  "design": "seq_lstm",
+  "yosys_lut4": 11609,
+  "yosys_ccu2c": 1792,
+  "nextpnr_comb": 16429
+ },
+ {
+  "design": "sha256",
+  "yosys_lut4": 2301,
+  "yosys_ccu2c": 305,
+  "nextpnr_comb": 3169
+ },
+ {
+  "design": "sobel",
+  "yosys_lut4": 631,
+  "yosys_ccu2c": 109,
+  "nextpnr_comb": 951
+ },
+ {
+  "design": "sort4",
+  "yosys_lut4": 563,
+  "yosys_ccu2c": 80,
+  "nextpnr_comb": 853
+ },
+ {
+  "design": "systolic2",
+  "yosys_lut4": 779,
+  "yosys_ccu2c": 122,
+  "nextpnr_comb": 1169
+ },
+ {
+  "design": "systolic4",
+  "yosys_lut4": 1047,
+  "yosys_ccu2c": 246,
+  "nextpnr_comb": 1733
+ },
+ {
+  "design": "tiny_transformer",
+  "yosys_lut4": 17282,
+  "yosys_ccu2c": 8680,
+  "nextpnr_comb": 41410
+ },
+ {
+  "design": "uart_echo",
+  "yosys_lut4": 146,
+  "yosys_ccu2c": 21,
+  "nextpnr_comb": 218
+ },
+ {
+  "design": "uart_rx",
+  "yosys_lut4": 611,
+  "yosys_ccu2c": 81,
+  "nextpnr_comb": 903
+ },
+ {
+  "design": "uart_tx",
+  "yosys_lut4": 679,
+  "yosys_ccu2c": 79,
+  "nextpnr_comb": 1015
+ },
+ {
+  "design": "wraps",
+  "yosys_lut4": 687,
+  "yosys_ccu2c": 84,
+  "nextpnr_comb": 1085
+ }
+]

@@ -66,28 +66,20 @@ GELU_K1 = 0.044715
 GELU_C2 = -2.0 * float(np.sqrt(2.0 / np.pi))
 
 
-# LUTs of one float adder and multiplier on its own (Yosys synth_xilinx, Spartan-6, LUT1..LUT6 cells: docs/FLOAT.md,
-# bfloat16 from scripts/float_cost.py) and the DSP48A1 blocks of a multiplier. The rest is fitted to the whole generated
-# designs (Yosys, Mojo V3 flow at 50 MHz, docs/ML.md "Float inference": Iris 2,231 / 1,902 / 4,898 LUTs in float16 / bfloat16 / float32, the digits CNN 3,794 as loops,
-# 10,418 with the pooling unrolled): "loop" is the control and pipeline registers of one hardware loop beyond its
-# operators (`folded._fconv` / `_fpool`: counters, addresses, RAM ports), "cmp" one unrolled pooling comparison
-# including the multiplexing of its operands out of a RAM tensor, "input" an input port of a loop that reads them.
-# The digits CNN is float16 only. Other families use the Spartan-6 figures. These are estimates for
-# the layout decision; the board flow (`--board`) measures the real design.
-#
-# M14.13 adds the units of LayerNorm / RMSNorm / Softmax, unrolled (scripts/float_cost.py --ops div sqrt exp, Yosys, Spartan-6,
-# LUT1..LUT6 cells, one combinational unit each): "div", "sqrt" and "exp" LUTs, "dsp_div" and "dsp_exp" DSP48A1 blocks. The
-# exponential is the big one (fixed-point multipliers: range reduction and four to six polynomial / table products).
-# M14.15 adds the loop forms (`folded._fnorm`, `_fsoftmax`): "norm" / "softmax" are the LUTs of one such loop beyond the loops
-# before it, units included (the scheduler shares the float units and builds them multi-cycle, so they are far smaller than the
-# stand-alone units above), fitted to the whole designs (Yosys, Mojo V3 flow: the test models of tests/test_ml_float_norm.py
-# minus the Dense loops around them, docs/ML.md "Float inference").
-FLOAT_COST = {"float16": {"add": 302, "mul": 238, "dsp": 1, "cmp": 90, "loop": 900, "input": 12,
-                          "div": 618, "sqrt": 258, "exp": 414, "dsp_div": 1, "dsp_exp": 11, "norm": 1600, "softmax": 950},
-              "bfloat16": {"add": 263, "mul": 213, "dsp": 1, "cmp": 90, "loop": 700, "input": 12,
-                           "div": 388, "sqrt": 175, "exp": 362, "dsp_div": 1, "dsp_exp": 6, "norm": 1350, "softmax": 800},
-              "float32": {"add": 670, "mul": 650, "dsp": 4, "cmp": 160, "loop": 1700, "input": 24,
-                          "div": 2402, "sqrt": 1964, "exp": 1079, "dsp_div": 4, "dsp_exp": 31, "norm": 3550, "softmax": 2000}}
+# LUTs of the float operators on their own (Yosys synth_xilinx, Spartan-6, LUT1..LUT6 cells, one combinational unit each:
+# docs/FLOAT.md, scripts/float_cost.py; "cmp" the comparison of an unrolled pooling window) and the DSP48A1 blocks of a
+# multiplier, divider and exponential ("dsp", "dsp_div", "dsp_exp"). "norm" and "softmax" are FITTED (M16.19: not typed in;
+# scripts/fit_float_cost.py, docs/ML.md "Float layout cost model"; tests/test_float_cost_fit.py recomputes them from
+# tests/data/float_cost.json): the LUTs of a LayerNorm / RMSNorm loop (`folded._fnorm`) and of a Softmax loop (`_fsoftmax`)
+# beyond the loops before it, units included (the scheduler shares the float units and builds them multi-cycle, so they are far
+# smaller than the stand-alone units). Other families use the Spartan-6 figures. These are estimates for the layout decision; the board flow (`--board`) measures
+# the real design.
+FLOAT_COST = {"float16": {"add": 302, "mul": 238, "dsp": 1, "cmp": 90,
+                          "div": 618, "sqrt": 258, "exp": 414, "dsp_div": 1, "dsp_exp": 11, "norm": 914, "softmax": 2124},
+              "bfloat16": {"add": 263, "mul": 213, "dsp": 1, "cmp": 90,
+                           "div": 388, "sqrt": 175, "exp": 362, "dsp_div": 1, "dsp_exp": 6, "norm": 1229, "softmax": 1309},
+              "float32": {"add": 670, "mul": 650, "dsp": 4, "cmp": 160,
+                          "div": 2402, "sqrt": 1964, "exp": 1079, "dsp_div": 4, "dsp_exp": 31, "norm": 4648, "softmax": 2978}}
 
 
 def unit_uses(mul=0, add=0, cmp=0, div=0, sqrt=0, exp=0) -> dict:
@@ -879,6 +871,10 @@ def build_float_model(graph: ModelGraph, weight_format: str) -> FloatModel:
                 f"layer {i} ({what}) is not supported with weight_format={weight_format!r}; float inference does "
                 "Dense (also per row of a sequence), Conv, MaxPool, AvgPool, ReLU, GELU (tanh form), Flatten, Reshape, Transpose, Slice, "
                 "Concat, Add, MatMul, LayerNorm, RMSNorm and Softmax (use the default int8 import for other layers)")
+        if isinstance(layer, Conv2D) and (layer.groups != 1 or layer.dilation != (1, 1)):
+            raise UnsupportedLayer(f"layer {i} ({layer.describe()}) is not supported with weight_format={weight_format!r}: "
+                                   "float inference does plain convolutions (use the default int8 import for grouped, "
+                                   "depthwise and dilated ones)")
         if isinstance(layer, Activation) and layer.op != "gelu_tanh":
             raise UnsupportedLayer(
                 f"layer {i} (Activation: {layer.describe()}) is not supported with weight_format={weight_format!r}; the only "

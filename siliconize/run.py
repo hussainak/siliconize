@@ -28,6 +28,9 @@ answer silently.  The exit status is the program's own.
 Board and port: ``board=`` / ``port=`` of the decorator, else ``--board`` / ``--port``, else the environment variables
 ``SILICONIZE_BOARD`` / ``SILICONIZE_PORT``, else the port is found by the board's USB ids.  ``--port sim`` is the
 simulated board (nothing real is touched).
+
+``--no-auto-lanes`` (or ``SILICONIZE_AUTO_LANES=0``): one lane for every loop design; without it the compiler chooses the
+number of lanes from the link and the device.  For many calls use ``f.call_many(list)`` (one batch on the link).
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import runpy
 import sys
 import threading
@@ -84,8 +88,10 @@ class Session:
     """Everything one ``siliconize run`` knows: the board and port it was given, the hardware functions registered,
     and the board designs built for them."""
 
-    def __init__(self, board: str | None, port: str | None, root: Path, bitstream: Path | None = None):
+    def __init__(self, board: str | None, port: str | None, root: Path, bitstream: Path | None = None,
+                 auto_lanes: bool = True):
         self.board, self.port, self.root = board, port, Path(root)
+        self.auto_lanes = auto_lanes        # False (--no-auto-lanes): one lane for every loop design
         self.bitstream = Path(bitstream) if bitstream else None     # built elsewhere: loaded instead of a build here
         self.functions: list = []
         self.groups: dict[tuple, Group] = {}
@@ -135,7 +141,8 @@ class Session:
             progress(f"compiling {names} for {board}")
             for f in funcs:
                 try:
-                    members.append(bundle.compile_member(f._source(), f.python.__name__, board, run_program=False))
+                    members.append(bundle.compile_member(f._source(), f.python.__name__, board, run_program=False,
+                                                          auto_lanes=self.auto_lanes))
                     owners.append(f)
                 except Exception as exc:          # a function the compiler refuses runs as plain Python, the rest go on
                     out[id(f)] = (None, _first_line(exc))
@@ -290,6 +297,10 @@ def main(argv: list[str]) -> int:
     p.add_argument("--bitstream", type=Path, metavar="BIN", help="load this bitstream (built elsewhere, for example on "
                    "a machine with the board's vendor tools) instead of building one; the board must then report this "
                    "program's design")
+    p.add_argument("--no-auto-lanes", dest="auto_lanes", action="store_false",
+                   default=os.environ.get("SILICONIZE_AUTO_LANES", "1").lower() not in ("0", "false", "no", "off"),
+                   help="one lane for every loop design: without it the compiler picks the number of lanes (copies "
+                        "the link can feed and the device holds); $SILICONIZE_AUTO_LANES=0 does the same")
     p.add_argument("file", type=Path, metavar="FILE", help="the Python program")
     p.add_argument("args", nargs=argparse.REMAINDER, metavar="ARGS", help="arguments of the program")
     a = p.parse_args(argv)
@@ -300,7 +311,7 @@ def main(argv: list[str]) -> int:
     if a.bitstream and not a.bitstream.is_file():
         print(f"siliconize run: {a.bitstream}: no such bitstream file", file=sys.stderr)
         return 2
-    session = Session(a.board, a.port, path.parent, a.bitstream.resolve() if a.bitstream else None)
+    session = Session(a.board, a.port, path.parent, a.bitstream.resolve() if a.bitstream else None, a.auto_lanes)
     set_session(session)
     sys.argv = [str(a.file), *a.args]
     sys.path.insert(0, str(path.parent))

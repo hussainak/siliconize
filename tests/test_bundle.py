@@ -15,7 +15,7 @@ from siliconize.boards import bridge, protocol
 from siliconize.board_design import compile_board_design
 from siliconize.host import Board, DesignMismatch
 
-from .helpers import needs_sim
+from .helpers import EXAMPLES, needs_sim
 
 PROGRAM = '''
 from siliconize import Array, SInt, UInt
@@ -89,13 +89,9 @@ def test_the_identity_record_lists_the_functions_and_a_single_design_has_none(pr
 
 def test_refusals_name_the_function_and_the_reason(tmp_path):
     src = tmp_path / "bad.py"
-    src.write_text("from siliconize import Stream, UInt\n\n\ndef run(xs: Stream[UInt[8]]) -> Stream[UInt[8]]:\n"
-                   "    for x in xs:\n        yield x\n\n\ndef add(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n\n\n"
-                   "def five() -> UInt[4]:\n    return 5\n")
-    with pytest.raises(bundle.BundleError, match="run: a stream design.*cannot go on the shared board design"):
-        bundle.compile_member(src, "run", BOARD)
-    with pytest.raises(bundle.BundleError, match="five: a hardware function needs inputs"):
-        bundle.compile_member(src, "five", BOARD)
+    src.write_text("from siliconize import UInt\n\n\ndef add(a: UInt[8], b: UInt[8]) -> UInt[9]:\n    return a + b\n")
+    with pytest.raises(bundle.BundleError, match="uart_echo: a design on pins cannot go on the shared board design.*owns the pins"):
+        bundle.compile_member(EXAMPLES / "uart_pins.py", "uart_echo", BOARD)
     other = tmp_path / "other.py"
     other.write_text("from siliconize import UInt\n\n\ndef add(a: UInt[4], b: UInt[4]) -> UInt[5]:\n    return a + b\n")
     with pytest.raises(bundle.BundleError, match="two hardware functions are called 'add'"):

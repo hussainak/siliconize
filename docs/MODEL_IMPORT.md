@@ -491,7 +491,7 @@ The thing to watch is the accuracy columns.
 
 **Convolutional layouts.** `lax.conv_general_dilated` is accepted in any layout: its `dimension_numbers` name each axis,
 so channels-first (`NCHW`/`OIHW`), flax's channels-last (`NHWC`/`HWIO`) and 1-D forms all work, with stride and symmetric
-padding but no dilation or groups. The model reshapes the flat input row itself. This example uses random weights to
+padding, groups and dilation. The model reshapes the flat input row itself. This example uses random weights to
 show the layout handling only (the digit classifier in section 6 is trained):
 
 ```python
@@ -665,16 +665,17 @@ token ids: a tensor may feed several layers (a residual connection) and the tran
 | Layer | PyTorch (`torch.export`) | Keras (`Sequential`) | JAX (`make_jaxpr`) | ONNX | TFLite |
 |---|---|---|---|---|---|
 | Dense (+ bias) | `nn.Linear`, `x @ W.T + b`, `addmm`/`mm` | `Dense` | `x @ W + b`, `W @ x + b` | `Gemm`, `MatMul` + `Add` | `FULLY_CONNECTED` (+ fused `RELU`) |
-| Conv1D / Conv2D | `nn.Conv1d/2d` (stride, padding; no dilation, groups) | `Conv1D/2D` (`valid`, or `same` with stride 1 and an odd kernel) | `lax.conv_general_dilated` in any layout (stride, symmetric padding; no dilation, groups) | `Conv` (symmetric pads, `SAME_*` as for Keras) | `CONV_2D` (`VALID`, or `SAME` as for Keras; no `DEPTHWISE_CONV_2D`) |
+| Conv1D / Conv2D | `nn.Conv1d/2d` (stride, padding, `groups=` also depthwise, `dilation=`) | `Conv1D/2D` (`valid`, or `same` with stride 1 and an odd kernel; `groups=`, `dilation_rate=`), `DepthwiseConv2D` | `lax.conv_general_dilated` in any layout (stride, symmetric padding, `feature_group_count`, `rhs_dilation`) | `Conv` (symmetric pads, `SAME_*` as for Keras; `group`, `dilations`) | `CONV_2D`, `DEPTHWISE_CONV_2D` (`VALID`, or `SAME` as for Keras) |
 | MaxPool / AvgPool | `nn.MaxPool1d/2d`, `nn.AvgPool1d/2d` (no padding, no `ceil_mode`) | `MaxPooling/AveragePooling 1D/2D` (`valid`) | `lax.reduce_window` with `lax.max`, or `lax.add` then `/ window size` (no padding) | `MaxPool`, `AveragePool` | `MAX_POOL_2D`, `AVERAGE_POOL_2D` (`VALID`) |
 | ReLU | `nn.ReLU`, `torch.relu`, `F.relu` | `activation="relu"`, `ReLU()` | `jax.nn.relu`, `jnp.maximum(x, 0)` | `Relu` | `RELU`, fused `RELU` |
 | Nonlinearities (lookup table, see below) | `nn.Sigmoid`, `Tanh`, `GELU` (both forms), `SiLU`, `Hardsigmoid`, `Hardswish`, `LeakyReLU`, `ELU`, `ReLU6` / `Hardtanh`, `torch.clamp`, `torch.exp` | `Activation("sigmoid" / "tanh" / "gelu" / "silu" / "swish" / "hard_sigmoid" / "hard_silu" / "elu" / "leaky_relu" / "relu6" / "exponential")` (also as a `Dense` activation), `LeakyReLU`, `ELU`, `ReLU(max_value=6)`, `gelu(approximate=True)` | any elementwise function of the primitives `tanh`, `logistic`, `exp`, `erf`, `+ - * /`, `max`, `min`, `select`, ... : `jnp.tanh`, `jax.nn.sigmoid` / `gelu` / `silu` / `elu` / `leaky_relu` / `relu6` / `hard_swish`, `jnp.clip`, `jnp.exp`, or your own formula | `Sigmoid`, `Tanh`, `Gelu` (both), `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Elu`, `Clip`, `Exp` (no SiLU operator: `Mul(x, Sigmoid(x))` is refused) | `LOGISTIC`, `TANH`, `GELU`, `HARD_SWISH`, `LEAKY_RELU`, `ELU`, `EXP`, `RELU6`, `RELU_N1_TO_1`, and the fused `RELU6` / `RELU_N1_TO_1` / `TANH` |
 | Flatten, Dropout, Identity | yes; a leading `view`/`Unflatten` gives the input its image shape | yes | no-ops; reshapes of the input row to an image and of a feature map to a vector | `Flatten`, `Reshape`, `Dropout`, `Identity` | `RESHAPE` to (batch, features), or of the input to an image |
 | Argmax (last layer only) | `torch.argmax(x, -1)` | (use the class output) | `jnp.argmax(x, axis=-1)` | `ArgMax` | `ARG_MAX` |
 | Softmax (any axis of any tensor, with a mask; see below) | `nn.Softmax(dim=-1)`, `F.softmax` | `Softmax()`, `activation="softmax"` | `jax.nn.softmax(x)` | `Softmax` | `SOFTMAX` |
-| LayerNorm / RMSNorm (every row of a vector or a sequence) | `nn.LayerNorm`, `nn.RMSNorm` | `LayerNormalization`, `RMSNormalization` | (not recognized) | `LayerNormalization`, `RMSNormalization` | (no builtin) |
+| LayerNorm / RMSNorm (every row of a vector or a sequence) | `nn.LayerNorm`, `nn.RMSNorm` | `LayerNormalization`, `RMSNormalization` | (not recognized) | `LayerNormalization`, `RMSNormalization` | `LayerNormalization` as the converter writes it (`MEAN`, `SQUARED_DIFFERENCE` or `SUB` + `MUL`, `ADD` epsilon, `RSQRT`, `MUL` gamma, `ADD` beta over the last axis, read as one LayerNorm); other uses of those operators are refused |
+| GroupNorm / InstanceNorm (channels first, feature map or vector) | `nn.GroupNorm` (also `groups=channels`) | `GroupNormalization` (channels last) | (not recognized) | `GroupNormalization`, `InstanceNormalization`, and PyTorch's exported `Reshape` / `InstanceNormalization` / `Reshape` / `Mul` / `Add` chain | (no builtin) |
 | BatchNorm (folded, no hardware) | `nn.BatchNorm1d/2d` after a Linear/Conv | `BatchNormalization` after a Dense/Conv | (not recognized) | `BatchNormalization` | (the converter folds it) |
-| LSTM / GRU (one layer or a stack, batch 1) | `nn.LSTM`, `nn.GRU` (`h_n`, `out[:, -1]` or `out`) | `LSTM`, `GRU` (`return_sequences`, `reset_after=True`) | (not recognized) | `LSTM`, `GRU` (forward, `linear_before_reset=1`; `Y` or `Y_h`) | (no builtin) |
+| LSTM / GRU (one layer or a stack, batch 1) | `nn.LSTM`, `nn.GRU` (`bidirectional=True`; `h_n`, `out[:, -1]` or `out`) | `LSTM`, `GRU` (`return_sequences`, `reset_after=True`), `Bidirectional(merge_mode="concat")` | (not recognized) | `LSTM`, `GRU` (forward or `direction="bidirectional"`, `linear_before_reset=1`; `Y` or `Y_h`) | (no builtin) |
 | ConvTranspose1D / 2D | `nn.ConvTranspose1d/2d` | `Conv1DTranspose`, `Conv2DTranspose` (`valid`, `same`) | (not recognized) | `ConvTranspose` | (not yet) |
 | Upsample (nearest, bilinear) | `nn.Upsample`, `F.interpolate` | `UpSampling1D/2D` | (not recognized) | `Resize` | (not yet) |
 
@@ -705,13 +706,14 @@ but the model input (or one element along an axis). A size-1 axis (the batch axi
 transpose) is not tracked, so a transpose or reshape that only moves it is a no-op.
 
 **Attention** (docs/ML.md, "Attention and a tiny transformer"): `nn.MultiheadAttention`, `F.scaled_dot_product_attention` and
-hand-written attention in PyTorch, the same modules exported to ONNX, and the opset-23 `Attention` operator are read as
+hand-written attention in PyTorch, the same modules exported to ONNX, the opset-23 `Attention` operator, Keras `MultiHeadAttention`
+(functional models), its TFLite export and JAX / Flax attention written with `jnp.einsum` are read as
 Q/K/V `Dense` layers, `Transpose` / `Reshape` to heads, `MatMul`, `Softmax` over the keys and `MatMul`: the `1 / sqrt(d)` scale is
 folded into the requantization of the score `MatMul`, a causal or padding mask (`is_causal`, `attn_mask`, a constant
 additive mask of 0 and `-inf` / `-1e9`) into the `Softmax` (excluded entries get probability exactly 0). A `Softmax` over
 any axis of any tensor works in the middle of a model; `LayerNorm` / `RMSNorm` work on every row of a `(rows, features)` tensor.
-Not supported: Keras `MultiHeadAttention`, grouped-query attention, attention dropout, a key/value cache, `softcap`, and an
-additive attention bias other than a mask. Export GELU at ONNX opset 20 or newer (the `Gelu` operator).
+Not supported: `jax.nn.dot_product_attention` (write the einsums), Keras `MultiHeadAttention` with an `attention_mask` tensor or in a
+`Sequential` model, grouped-query attention, attention dropout, a key/value cache, `softcap`, and an additive attention bias other than a mask. Export GELU at ONNX opset 20 or newer (the `Gelu` operator).
 
 ```python
 import torch
@@ -747,7 +749,7 @@ Details and limits: [ML.md](ML.md), *Nonlinearities*.
 takes the flat (time, feature) input with a fixed number of steps (read from the model's input shape: PyTorch `x.view(1, T, F)` or a
 `(1, T, F)` input with `input_shape=(T, F)`, Keras `Input((T, F))`, ONNX input `(T, 1, F)` or, with `layout=1`, `(1, T, F)`),
 starts from a zero state and returns its last hidden state or every step. The generated module has one hardware loop over the
-steps whose gate matrices are the same multipliers every step. Not supported: bidirectional layers, initial or cell state,
+steps whose gate matrices are the same multipliers every step. A bidirectional layer (PyTorch `bidirectional=True`, Keras `Bidirectional`, ONNX `direction="bidirectional"`) is two of these loops, one on the reversed sequence. Not supported: initial or cell state,
 `linear_before_reset=0` / `reset_after=False` GRUs, non-default gate activations (all refused with a message).
 
 ```python
@@ -763,7 +765,7 @@ qm = ml.from_torch(Net().eval(), calib_x)               # hidden size 8 as in ex
 
 | Model contains | Message (shortened) |
 |---|---|
-| PyTorch `Mish`, `Softplus`, `GroupNorm` | `PyTorch operation aten.softplus.default is not supported (supported: Linear, Conv, pooling, ReLU, sigmoid, tanh, GELU, SiLU, ..., BatchNorm, LayerNorm, RMSNorm, Softmax, ...)` |
+| PyTorch `Mish`, `Softplus` | `PyTorch operation aten.softplus.default is not supported (supported: Linear, Conv, pooling, ReLU, sigmoid, tanh, GELU, SiLU, ..., BatchNorm, LayerNorm, RMSNorm, Softmax, ...)` |
 | PyTorch `BatchNorm1d` after a ReLU | `BatchNorm can only be folded into the Dense/Conv layer right before it (it follows ReLU: put it before the activation)` |
 | An additive attention bias that is not a mask (alibi, relative positions) | `an additive attention mask must hold 0 (kept) or a large negative number (excluded), not other biases` |
 | Keras `Dense(activation="softplus")` (also `selu`) | `Keras layer 'dense': activation 'softplus' is not supported (use 'relu', 'softmax', 'linear' or one of elu, exponential, ...)` |
@@ -771,8 +773,8 @@ qm = ml.from_torch(Net().eval(), calib_x)               # hidden size 8 as in ex
 | JAX `jnp.sort`, `lax.reduce_max` on the activation | `JAX primitive 'reduce_max' is not supported on the activation (supported: x @ W, + b, jax.nn.relu / max(x, 0) and other elementwise functions (tanh, sigmoid, gelu, ...), argmax, ...)` |
 | scikit-learn `MLPClassifier(activation="tanh")` | `MLPClassifier: activation 'tanh' is not supported (use 'relu' or 'identity')` |
 
-Also refused: dilated and grouped convolutions, depthwise convolutions, padded pooling, several inputs or outputs,
-TFLite `SUB`, ONNX `QLinearConv` and `Softplus`, `Sub` of two activations. Trees: multi-output trees, `HistGradientBoosting`, AdaBoost, bagging,
+Also refused: padded pooling, several inputs or outputs,
+TFLite `SUB` outside a LayerNorm chain, ONNX `QLinearConv` and `Softplus`, `Sub` of two activations. Trees: multi-output trees, `HistGradientBoosting`, AdaBoost, bagging,
 categorical splits, linear trees and XGBoost `dart` / `gblinear` raise `UnsupportedModel` (a subclass of
 `UnsupportedLayer`).
 
@@ -780,7 +782,7 @@ categorical splits, linear trees and XGBoost `dart` / `gblinear` raise `Unsuppor
 followed by `Argmax`) makes the module return uint8 probabilities (scale 1/255) and the class, which is the argmax of the int8 values going
 into the softmax, so it always equals the argmax of the logits; in the middle of a model (attention scores, any axis) its uint8 probabilities feed the next layer. `LayerNorm` / `RMSNorm` work on every row of the last axis with their learned scale and bias quantized like weights. `BatchNorm` (inference mode) is folded into the
 Dense/Conv layer right before it at import and costs no hardware; put it before the activation (`Linear -> BatchNorm -> ReLU`),
-after a ReLU or pooling layer it is refused. All four work in PyTorch, Keras and ONNX; Softmax also in TFLite and JAX
+after a ReLU or pooling layer it is refused. All four work in PyTorch, Keras and ONNX; LayerNorm (the converter's operator chain, M16.17) and Softmax also in TFLite, Softmax in JAX
 (`jax.nn.softmax`). The torch, Keras and ONNX importers reproduce the framework's float output to 3e-6 and the int8 models agree with it
 on 0.98 to 1.00 of the inputs (`tests/test_ml_norm.py`):
 
@@ -906,7 +908,7 @@ $ python -m siliconize --list-boards
 icebreaker   1BitSquared iCEBreaker - iCE40UP5K-SG48, 12 MHz, 115200 baud via FTDI FT2232H (channel B); flows: icestorm, radiant (untested); not run on real hardware yet
 ulx3s_12f    Radiona ULX3S (12F) - LFE5U-12F-6BG381C, 25 MHz, 115200 baud via FTDI FT231X; flows: trellis, diamond (untested); not run on real hardware yet
 tangnano9k   Sipeed Tang Nano 9K - GW1NR-LV9QN88PC6/I5, 27 MHz, 115200 baud via BL702 (USB-JTAG/UART); flows: apicula, gowin (untested); not run on real hardware yet
-arty_a7_35   Digilent Arty A7-35T - xc7a35ticsg324-1L, 100 MHz, 115200 baud via FTDI FT2232HQ; flows: vivado (untested); not run on real hardware yet
+arty_a7_35   Digilent Arty A7-35T - xc7a35ticsg324-1L, 100 MHz, 115200 baud via FTDI FT2232HQ; flows: vivado; not run on real hardware yet
 ...
 ```
 
@@ -944,7 +946,7 @@ What the lines mean:
 * **`lint: clean`**: Verilator lint with all warnings on.
 * **`simulation: PASS`**: the generated Verilog, simulated, matched Python on all 1,512 vectors.
 * **`board simulation`**: the same, through the board's USB-serial bridge.
-* **`fit: ...`**: an estimate of the area, printed for the device families whose estimate is calibrated (Spartan-6 today); discussed next.
+* **`fit: ...`**: an estimate of the area, printed for every board's device: enforced for Spartan-6, ECP5 and MAX 10, reported only for the other families; discussed next.
 
 Run `python -m siliconize --help` for `--netlist` (simulate the vendor's or Yosys's synthesized netlist against Python),
 `--synth` (Yosys resource counts) and `--build` (run the board's tested bitstream flow). Which flow `--build` runs depends on the board: Yosys + nextpnr for iCE40, ECP5 and Gowin; a vendor tool where the family needs one
@@ -967,11 +969,11 @@ DSP48A1 blocks; `--list-boards` and [BOARDS.md](BOARDS.md) name the device of ev
 
   ```console
   $ python -m siliconize build/guide/bigforest_fpga.py --board <spartan6-board> -o build/guide/out_forest
-  error: bigforest does not fit xc6slx9: about 6626 LUTs needed, 5720 available (the vendor map would overmap it). Share more, shrink the design or choose a bigger device.
+  error: bigforest does not fit <spartan6-board> (xc6slx9-2-tqg144): needs about 6,626 of 5,720 LUTs (116%), ... The Verilog is written; the vendor map would overmap it. Share more, shrink the design or choose a bigger device.
   ```
 
   (This is a 20-tree, depth-6 random forest on the 64-pixel digits, 10 classes. The fit check is calibrated against vendor
-  builds, and enforced, for Spartan-6 only; for other families the estimate is reported but not enforced.)
+  builds, and enforced, for Spartan-6 (ISE map) and ECP5 (nextpnr); for other families the estimate is reported but not enforced.)
 
 The estimate is deliberately conservative. For the Iris module on a Spartan-6 board it said 2,103 LUTs; the vendor tool's full build of the
 equivalent module measured 1,576 (section 6). For a convolutional model the compiler also **shares multipliers** on its own
@@ -1043,18 +1045,19 @@ The module is `iris_torch_fpga.py` from section 2. The same network from each fr
 | Quantization check (this guide's run, 30 held-out rows) | float 1.000, `int8` 1.000, agreement 1.000 |
 | Python = RTL simulation (Verilator) | all 1,512 test vectors match |
 | Compiler estimate (Spartan-6, 50 MHz) | 5 cycles latency, a new result every cycle, about 2,103 of 5,720 LUTs |
-| **Measured on the reference board (Spartan-6 XC6SLX9)** (`examples/ml/iris_torch_fpga.py`) | **1,576 LUTs** (533 slices), **8 DSP48A1** of 16, timing met at 50 MHz, **1512/1512** results from the FPGA matched Python, 0 link retries, about 1,900 calls per second over USB |
+| **Measured on the reference board (Spartan-6 XC6SLX9)** (`examples/ml/iris_torch_fpga.py`) | **1,586 LUTs**, **8 DSP48A1** of 16, timing met at 50 MHz, **1512/1512** results from the FPGA matched Python, 0 link retries, about 2,150 calls per second over USB |
 
-The other Iris front ends measured on the same board, all 1512/1512 and all with timing met:
+The other Iris front ends measured on the same board, all 1512/1512 and all with timing met (numbers from the latest
+hardware regression, [HW_RESULTS.md](HW_RESULTS.md), which has the current figures):
 
 | Front end | LUTs | DSP48A1 |
 |---|---|---|
-| ONNX | 1,579 | 8 |
-| Keras | 1,924 | 5 |
-| JAX | 1,687 | 6 |
-| scikit-learn MLP | 1,776 | 6 |
-| TFLite | 1,752 | 6 |
-| Random forest (5 trees, depth 3) | 567 | 0 |
+| ONNX | 1,582 | 8 |
+| Keras | 1,913 | 5 |
+| JAX | 1,694 | 6 |
+| scikit-learn MLP | 1,782 | 6 |
+| TFLite | 1,747 | 6 |
+| Random forest (5 trees, depth 3) | 573 | 0 |
 
 ### Example 2: handwritten digits (8x8) with a CNN
 
@@ -1138,7 +1141,7 @@ siliconize: compiled build/guide/ocr8_fpga.py:ocr8(x_0: SInt[8], ..., x_63: SInt
     note: xc6slx9: 40 DSP blocks needed, 16 available: sharing 13 multipliers
   ...
 lint: clean (verilator -Wall)
-fit: xc6slx9: about 3670 of 5720 LUTs (64%; Yosys counts 3417 in the full board design)
+fit: <spartan6-board> (xc6slx9-2-tqg144): about 3,670 of 5,720 LUTs (64%; Yosys counts 3,417 in the full board design)
 ```
 
 Reading it: the image takes **25,429 cycles**, about 0.5 ms at 50 MHz, and the design handles one image at a time.
@@ -1204,6 +1207,7 @@ Yes. `qm.predict_int(x)` and the generated module's `predict(features)` are plai
 integer model, useful as a reference for any other integer inference code.
 
 **What about floating-point or 16-bit models?**
-Not supported: the generated hardware is `int8` weights and activations with `int32` accumulators. The `multiplier_bits=`
-argument (default 15) sets the width of the requantization multiplier, and `per_channel=False` uses one weight scale for
-the whole tensor in hidden layers.
+Yes. The default is `int8` weights and activations with `int32` accumulators. Pass `weight_bits=4` for `int4` weights, or
+`weight_format="float16"`, `"bfloat16"` or `"float32"` for float models. The `multiplier_bits=` argument (default 15) sets
+the width of the requantization multiplier, and `per_channel=False` uses one weight scale for the whole tensor in hidden
+layers; both apply to the `int8` path.

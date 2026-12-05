@@ -49,7 +49,7 @@ The supported models are graphs of layers on a flat feature vector, an image (ch
 | Layer | PyTorch (`torch.export`) | Keras (`Sequential`) | JAX (`make_jaxpr`) | ONNX | TFLite |
 |---|---|---|---|---|---|
 | Dense (+ bias) | `nn.Linear`, `x @ W.T + b`, `addmm`/`mm` | `Dense` | `x @ W + b`, `W @ x + b` | `Gemm`, `MatMul` + `Add` | `FULLY_CONNECTED` (+ fused `RELU`) |
-| Conv1D / Conv2D | `nn.Conv1d/2d` (stride, padding; no dilation, groups) | `Conv1D/2D` (`valid`, or `same` with stride 1 and an odd kernel) | `lax.conv_general_dilated` in any layout (NCHW/OIHW, flax's NHWC/HWIO, 1-D NCW/NWC; stride, symmetric padding; no dilation, groups) | `Conv` (symmetric pads, `SAME_*` as above) | `CONV_2D` (`VALID`, or `SAME` as for Keras; no `DEPTHWISE_CONV_2D`) |
+| Conv1D / Conv2D | `nn.Conv1d/2d` (stride, padding, `groups=` also depthwise, `dilation=`) | `Conv1D/2D` (`valid`, or `same` with stride 1 and an odd kernel; `groups=`, `dilation_rate=`), `DepthwiseConv2D` | `lax.conv_general_dilated` in any layout (NCHW/OIHW, flax's NHWC/HWIO, 1-D NCW/NWC; stride, symmetric padding, `feature_group_count`, `rhs_dilation`) | `Conv` (symmetric pads, `SAME_*` as above; `group`, `dilations`) | `CONV_2D`, `DEPTHWISE_CONV_2D` (`VALID`, or `SAME` as for Keras) |
 | MaxPool / AvgPool | `nn.MaxPool1d/2d`, `nn.AvgPool1d/2d` (no padding, no `ceil_mode`) | `MaxPooling/AveragePooling 1D/2D` (`valid`) | `lax.reduce_window` with `lax.max` (init `-inf`), or `lax.add` then `/ window size` (flax `max_pool`/`avg_pool`; no padding) | `MaxPool`, `AveragePool` | `MAX_POOL_2D`, `AVERAGE_POOL_2D` (`VALID`) |
 | ReLU | `nn.ReLU`, `torch.relu`, `F.relu` | `activation="relu"`, `ReLU()` | `jax.nn.relu`, `jnp.maximum(x, 0)` | `Relu` | `RELU`, fused `RELU` |
 | Nonlinearities (lookup table, see below) | `nn.Sigmoid`, `Tanh`, `GELU` (both forms), `SiLU`, `Hardsigmoid`, `Hardswish`, `LeakyReLU`, `ELU`, `ReLU6` / `Hardtanh`, `torch.clamp`, `torch.exp` | `Activation("sigmoid" / "tanh" / "gelu" / "silu" / "swish" / "hard_sigmoid" / "hard_silu" / "elu" / "leaky_relu" / "relu6" / "exponential")` (also as a `Dense` activation), `LeakyReLU`, `ELU`, `ReLU(max_value=6)`, `gelu(approximate=True)` | any elementwise function of the primitives `tanh`, `logistic`, `exp`, `erf`, `+ - * /`, `max`, `min`, `select`, ... : `jnp.tanh`, `jax.nn.sigmoid` / `gelu` / `silu` / `elu` / `leaky_relu` / `relu6` / `hard_swish`, `jnp.clip`, `jnp.exp`, or your own formula | `Sigmoid`, `Tanh`, `Gelu` (both), `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Elu`, `Clip`, `Exp` (no SiLU operator: `Mul(x, Sigmoid(x))` is refused) | `LOGISTIC`, `TANH`, `GELU`, `HARD_SWISH`, `LEAKY_RELU`, `ELU`, `EXP`, `RELU6`, `RELU_N1_TO_1`, and the fused `RELU6` / `RELU_N1_TO_1` / `TANH` |
@@ -57,8 +57,9 @@ The supported models are graphs of layers on a flat feature vector, an image (ch
 | Argmax (last layer only) | `torch.argmax(x, -1)` | (use the class output) | `jnp.argmax(x, axis=-1)` | `ArgMax` | `ARG_MAX` |
 | Softmax (last layer, vector) | `nn.Softmax(dim=-1)`, `F.softmax` | `Softmax()`, `activation="softmax"` | `jax.nn.softmax(x)` | `Softmax` | `SOFTMAX` |
 | LayerNorm / RMSNorm (vector) | `nn.LayerNorm`, `nn.RMSNorm` | `LayerNormalization`, `RMSNormalization` | (not recognized) | `LayerNormalization`, `RMSNormalization` | (no builtin) |
+| GroupNorm / InstanceNorm (channels first, feature map or vector) | `nn.GroupNorm` (also `groups=channels`) | `GroupNormalization` (channels last) | (not recognized) | `GroupNormalization`, `InstanceNormalization`, and PyTorch's exported `Reshape` / `InstanceNormalization` / `Reshape` / `Mul` / `Add` chain | (no builtin) |
 | BatchNorm (folded, no hardware) | `nn.BatchNorm1d/2d` after a Linear/Conv | `BatchNormalization` after a Dense/Conv | (not recognized) | `BatchNormalization` | (the converter folds it) |
-| LSTM / GRU (one layer, batch 1) | `nn.LSTM`, `nn.GRU` (`batch_first` or not, any number of layers, zero initial state; `h_n`, `out[:, -1]` or the whole `out`) | `LSTM`, `GRU` (`return_sequences`, `reset_after=True`) | (not recognized) | `LSTM`, `GRU` (forward, `linear_before_reset=1`, `layout` 0 or 1; `Y` or `Y_h`) | (no builtin) |
+| LSTM / GRU (one layer, batch 1) | `nn.LSTM`, `nn.GRU` (`batch_first` or not, any number of layers, `bidirectional=True`, zero initial state; `h_n`, `out[:, -1]` or the whole `out`) | `LSTM`, `GRU` (`return_sequences`, `reset_after=True`), `Bidirectional(merge_mode="concat")` | (not recognized) | `LSTM`, `GRU` (forward or `direction="bidirectional"`, `linear_before_reset=1`, `layout` 0 or 1; `Y` or `Y_h`) | (no builtin) |
 | ConvTranspose1D / 2D | `nn.ConvTranspose1d/2d` (stride, padding, `output_padding`) | `Conv1DTranspose`, `Conv2DTranspose` (`valid`, `same`) | (not recognized) | `ConvTranspose` (symmetric `pads`, `output_padding`) | (not yet) |
 | Upsample (nearest, bilinear) | `nn.Upsample`, `F.interpolate` (`nearest`, `bilinear`, `align_corners`) | `UpSampling1D/2D` (`nearest`, `bilinear`) | (not recognized) | `Resize` (`nearest`, `linear`) | (not yet) |
 
@@ -94,8 +95,8 @@ kernels; the layer after a flatten gets its columns reordered). The converter's 
 `STRIDED_SLICE`, `PACK`) is skipped. *Quantization policy* (the same as ONNX QDQ): an int8/uint8/int16 model's weights and
 biases are dequantized to float (scale and zero point, per tensor or per channel), `QUANTIZE`/`DEQUANTIZE` on activations
 are dropped, and siliconize quantizes the float function again, so the integer model is *siliconize's*, not the TFLite kernels'; it
-agrees with the TFLite interpreter on the class, not bit for bit. `TANH`,
-`DEPTHWISE_CONV_2D`, `ADD`, `RELU6`, `SAME` pooling etc. raise `UnsupportedLayer` naming the operator. Tests:
+agrees with the TFLite interpreter on the class, not bit for bit. `TANH`, `RELU6`, `ADD` and `MUL`
+are accepted. `SAME` pooling etc. raise `UnsupportedLayer` naming the operator. Tests:
 `tests/test_ml_tf.py`. Example: `examples/ml/train_tflite.py` (Keras Iris -> int8 `examples/ml/iris.tflite` -> `iris_tflite_fpga.py`, test accuracy 0.933 float and int8, agreement 1.000; the importer check differs by ~0.1 from the interpreter's logits because the interpreter runs int8 kernels).
 
 `jax.jit`-wrapped helpers and `jax.nn` functions are traced through (`pjit`, `custom_jvp_call`, ...). **JAX conv nets** take
@@ -104,8 +105,19 @@ first). The convolution's dimension numbers name each axis of the feature map, s
 channels-last map that is flattened gets the next Dense layer's columns reordered to the graph's (C, H, W) order, as for
 Keras. The input row itself is the hardware input and must be channels-first: one channel, or NCHW/NCW.
 
+**Grouped, depthwise and dilated convolutions.** `Conv2D(groups=G)` splits the input and output channels into `G`
+groups; an output channel reads only the input channels of its group (depthwise: `G` = the number of input channels, a
+channel multiplier gives more outputs per group). `dilation` spreads the kernel taps (a 3x3 kernel with dilation 2 spans
+5x5 and still has 9 weights, so it costs the multipliers of a 3x3 convolution). Both go into the same folded hardware
+loop as a plain convolution, quantized the same way (int8 weights, one scale per output channel); each tap reads its
+group's channel through a `G`-way select of the rotating input map, and a dilated tap reads the position `dilation`
+apart. Not supported with them: float inference (`weight_format=`) and input normalization folded into a grouped first
+layer, both refused by name. Tests: `tests/test_ml_conv_variants.py` (float vs the framework, int8 model = generated module =
+IR = RTL simulation), the vendor netlist and timing cases (built through the board flow's layout and compile, `harness.build(board=)`, at the board's clock) `conv_grouped`, `conv_depthwise` and `conv_dilated` in `tests/test_ml_ise.py`,
+and the board designs `ml_conv_grouped` and `ml_conv_dilated` in `scripts/hw_regress.py`.
+
 **Anything else raises `siliconize.ml.UnsupportedLayer`** naming the layer or primitive: activations that are not in the table above (Mish, Softplus, ...), `GroupNorm` /
-`InstanceNorm`, depthwise, grouped and dilated convolutions, several inputs or outputs.
+`InstanceNorm`, several inputs or outputs.
 
 **Input normalization.** `normalize=(mean, std)` folds `(x - mean) / std` into the first
 Dense layer (`W' = W / std`, `b' = b - W' @ mean`). The hardware, `predict_int` and the
@@ -468,8 +480,17 @@ Measured (400 random inputs, 4 -> 8 -> 3 models from the same parameters in PyTo
 reproduces each framework's float output to 3e-6): argmax agreement of the int8 model with the framework 0.9875 (softmax), 0.990
 (LayerNorm), 0.9825 (RMSNorm), 1.000 (BatchNorm); the largest softmax probability error 0.071 (the int8 step of the logits;
 one uint8 step is 0.004). The layers alone on int8 inputs: softmax within 0.50 uint8 steps of the float function, LayerNorm
-0.60 and RMSNorm 0.87 int8 steps. TFLite (`SOFTMAX`) and JAX (`jax.nn.softmax`) give the same softmax model. Python = IR = Verilator RTL
-simulation is bit-exact for every op. Not supported: LayerNorm/BatchNorm written by hand in JAX, `GroupNorm`/`InstanceNorm`.
+0.60 and RMSNorm 0.87 int8 steps. TFLite (`SOFTMAX`, and the `LayerNormalization` chain of `MEAN`, `SQUARED_DIFFERENCE`, `RSQRT` ... read as a LayerNorm layer, M16.17) and JAX (`jax.nn.softmax`) give the same models. Python = IR = Verilator RTL
+simulation is bit-exact for every op. Not supported: LayerNorm/BatchNorm written by hand in JAX, and `GroupNorm`/`InstanceNorm` in JAX and TFLite, and a TFLite LayerNorm chain that does not match the converter's exactly (RMS, another axis, the variance of x instead of x - mean).
+
+**GroupNorm** (`nn.GroupNorm`, Keras `GroupNormalization`, ONNX `GroupNormalization` / `InstanceNormalization`; an instance norm is a
+GroupNorm with one group per channel) normalizes each group of consecutive channels over all its channels and positions. The
+consecutive channels of a group are consecutive in the flat (channels, height, width) order, so one group is one row: the model
+graph builds it from the layers above, a `LayerNorm` over the rows `(groups, channels / groups * positions)` (no scale, no
+offset) and, where the scale is not 1 and the offset not 0, a per-channel `Mul` and `Add`. It costs the LayerNorm loop and, with
+an affine, two element-wise loops, and is requantized to int8 at each of them. The channels must be the first axis of the
+feature map (Keras channels-last maps are, in the graph) and divisible by the groups; a GroupNorm on a sequence `(steps,
+channels)` is refused. `tests/test_ml_groupnorm.py`.
 
 ## Attention and a tiny transformer
 
@@ -501,10 +522,15 @@ same integer program):
 |---|---|
 | PyTorch `nn.MultiheadAttention` (`batch_first` or not, `attn_mask`, `need_weights` either way), `F.scaled_dot_product_attention` (`attn_mask`, `is_causal`, `scale`), hand-written attention (`@`, `transpose`, `softmax`) | `torch.export` graph; the batch axis of 1 that `MultiheadAttention` moves around, and the unit axes of its `unsqueeze` / `squeeze` / `select` / `chunk`, do not exist in the graph (only axes with data are tracked); the unused attention weights of `need_weights=True` are not built |
 | ONNX from `torch.onnx.export` of the same modules (MatMul / Transpose / Reshape / Softmax / Gather pattern), and the opset-23 `Attention` operator (3-D inputs with `q_num_heads`, or 4-D; `is_causal`, constant mask, `scale`) | the importer first folds the exporter's shape arithmetic (`Shape`, `Slice`, `Mod`, `Cast`, `Sqrt`, ... on constants) with shape inference and the ONNX reference evaluator |
+| Keras `MultiHeadAttention` in a functional model (self or cross attention with `query`, `value`, optional `key`; `use_causal_mask`; any `num_heads`, `key_dim`, `value_dim`, with or without bias) | the layer's four `EinsumDense` kernels become the Q / K / V `Dense` layers (applied to every row), `Reshape` + `Transpose` to heads, and the output `Dense`: the same graph as the PyTorch layer; `float_graph.forward` equals `model.predict` to 1e-6 |
+| TFLite export of the same Keras layer (`BATCH_MATMUL`, `SOFTMAX`, `FULLY_CONNECTED` on rank 3, `TRANSPOSE`, `RESHAPE`, `MUL`) | the causal mask the converter writes as `FILL` / `LOGICAL_AND` of constants and `SELECT_V2` is read as an additive mask (constants are folded; a `SELECT_V2` of anything else is refused) |
+| JAX / Flax attention written with `jnp.einsum` (`MultiHeadDotProductAttention`'s own einsums: `btd,dhk->bthk`, `bqhd,bkhd->bhqk`, `bhqk,bkhd->bqhd`, `bqhd,hdD->bqD`), `jnp.where(mask, scores, -large)`, `jax.nn.softmax`, a scale of the scores or the queries | `dot_general` of two activations with the heads on any axis gets the `Transpose` layers that put the batch axes first; `DenseGeneral` kernels with several output or contracted axes become a `Dense` between `Reshape` layers; the scale of the queries is folded into the `Dense` weights, the scale of the scores into the `MatMul` |
 
-Not supported: Keras `MultiHeadAttention` and the TFLite / JAX attention patterns (the MatMul / Softmax pieces import where the
-front end reads them, but there is no recogniser for the layer), grouped-query attention, dropout, a cache (`past_key`),
-`softcap`, a mask that depends on the input, and an additive attention bias other than a mask (alibi, relative positions).
+Not supported: `jax.nn.dot_product_attention` itself (its jaxpr groups the heads with unit axes in a 5-D `dot_general`; write the
+einsums, or use Flax), Keras `MultiHeadAttention` with an `attention_mask` tensor, `attention_axes`, `use_gate`, `sliding_window`,
+`output_shape` or returned scores, in a `Sequential` model, grouped-query attention, dropout, a cache (`past_key`), `softcap`, a
+mask that depends on the input, and an additive attention bias other than a mask (alibi, relative positions). TFLite
+`LayerNormalization` (the converter emits `MEAN`, `RSQRT`, ... ) is not read.
 An ONNX GELU exported at opset < 20 is the `Erf` formula, which is not read: export with `opset_version=20` (the `Gelu` operator).
 
 ### Example: a tiny transformer (`examples/ml/train_tiny_transformer.py`)
@@ -579,6 +605,93 @@ RAM layout = `layout.choose_layout(...).fits`; the Mojo column is an estimate, Y
 
 The gap to the RAM bound is the activation vectors and the requantization multiplier in LUTs (wide layers cost
 `FAMILY_COST` per element), and a layer always takes whole RAM blocks.
+
+### The fit judge: layouts checked by the vendor's own synthesis (M16.13)
+
+`QuantizedModel.write(board=...)` compiles each candidate layout for the board and judges it with `fit.check` (`siliconize/ml/fitloop.py`),
+moving one more stage to a loop with its weights in block RAM until the design fits. Spartan-6 has a Yosys estimate calibrated against ISE
+([TIMING.md](TIMING.md), "Fit"). **MAX 10 has none**: YoWASP `synth_intel` fails on initialised block RAM. Its judge (`fit.vendor_check`):
+
+1. **Quartus installed** (`QUARTUS_ROOTDIR` or `quartus_sh` on `PATH`): Quartus Analysis & Synthesis on the whole board design
+   (`vendors.quartus.synthesize`, about a minute), counting its logic elements. Synthesis counts each register in an element of its own;
+   the Fitter packs a register with the LUT in front of it, so it places **0.5 to 19.8% fewer** elements than the synthesis estimates (mean 6.6%,
+   19 designs, table below). A design the synthesis puts over the device by up to `fit.SYNTHESIS_OVERESTIMATE` (20%, the largest
+   shrink measured, 19.8%, rounded up) is therefore placed by the Fitter (minutes), and the Fitter's count decides. The message says which
+   counted ("Quartus synthesis" or "Quartus synthesis and Fitter").
+2. **No Quartus**: Yosys counts the same design as 4-input LUTs (`synth_ice40 -dsp`: multipliers stay out of the LUTs, as in Quartus'
+   embedded multipliers) and a linear model gives the logic elements: `0.803 LUT + 0.836 flip-flop + 0.556 carry cell + 0.080 ROM bit`.
+   The coefficients are not chosen by hand: a linear programme (as for Spartan-6) over **all 72 designs of `scripts/hw_regress.py` built for
+   `--board max1000`** (the four cycle-level pin designs have no fit check), the estimate never below Quartus' synthesis count, its
+   overestimate smallest where the design is big. Data: `tests/data/quartus_les.json`; regenerate with `scripts/calibrate_fit_quartus.py`
+   (`--recount --fit NAMES` runs the Fitter on designs a run left); `tests/test_fit.py` pins the data. It is **conservative**: for
+   the 26 designs over 3,000 elements the estimate is 1.2 times the synthesis count on average and up to 1.75 times (ROM-heavy
+   designs most), and for the small ones up to 2.8 times (Quartus puts the wrapper's frame shift registers into block RAM, Yosys keeps
+   flip-flops); without Quartus the loop therefore moves more stages to loops than needed. The tuples `fit.VENDOR` and `fit.PROXY`
+   hold both rules; any other family without a Yosys estimate would add a line to each.
+
+Quartus Prime Lite 25.1, 10M08 (8,064 elements), every design of the file built with `--board max1000`; the 20 on which the Fitter ran
+(`ml_float16_norm` does not fit: the Fitter stops at the synthesis count; `riscv` and `fft32_loop` show the largest gaps between the two counts):
+
+| design | Yosys 4-LUT count | calibrated estimate | Quartus synthesis | Quartus Fitter |
+|---|---|---|---|---|
+| `add` | 968 | 1,467 | 560 | 541 |
+| `gcd` | 1,049 | 1,545 | 602 | 565 |
+| `mlp_fit` | 3,040 | 3,826 | 2,500 | 2,433 |
+| `iris_torch` | 3,371 | 3,939 | 2,710 | 2,676 |
+| `ml_layernorm` | 3,331 | 4,188 | 3,557 | 3,510 |
+| `seq_lstm` | 4,516 | 6,724 | 4,224 | 4,170 |
+| `sha256` | 2,851 | 5,271 | 4,396 | 4,302 |
+| `ml_int4_sigmoid` | 4,844 | 7,378 | 4,977 | 4,953 |
+| `float_newton` | 4,987 | 6,339 | 5,945 | 5,864 |
+| `ml_softmax` | 4,136 | 7,241 | 6,053 | 6,004 |
+| `riscv` | 4,804 | 6,131 | 6,130 | 4,930 |
+| `bitonic32_loop` | 5,148 | 7,458 | 6,622 | 6,407 |
+| `ml_bilstm` | 8,142 | 12,332 | 7,064 | 6,785 |
+| `fft32_loop` | 6,059 | 9,538 | 7,230 | 6,225 |
+| `ocr8_cnn` | 5,672 | 8,257 | 7,279 | 6,428 |
+| `matmul8_loop` | 3,741 | 8,926 | 7,624 | 6,971 |
+| `ml_conv_grouped` | 5,423 | 8,787 | 8,035 | 7,305 |
+| `ocr8_cnn4` | 7,579 | 10,327 | 8,084 | 6,858 |
+| `ml_groupnorm` | 6,798 | 11,303 | 9,637 | 7,726 |
+| `ml_float16_norm` | 7,900 | 10,051 | 10,049 | 10,049 (not placed: over the device) |
+
+Three of the 72 designs are over the MAX1000 as the compiler builds them: `ml_float16_norm` (10,049 elements), `fft64_loop` (11,277)
+and `tiny_transformer` (12,018, every stage already a loop). They are not shrunk and not put on a list: the build refuses them with the
+numbers, and the general fix (a smaller form of the float and transformer loops, M16.8) is open in the WORKPLAN.
+
+**Result** (`scripts/hw_regress.py --board max1000 --no-board ml_groupnorm ml_bilstm`, Quartus Prime Lite 25.1): both are laid out by the
+loop, built by Quartus and meet the 12 MHz clock; both also pass Python = Verilator RTL simulation (1,512 vectors) and the UART board
+simulation (256 transactions). Not run on a board.
+
+| model | layout by the formula alone (earlier measurements) | the loop's layout: synthesis, Fitter | Quartus build |
+|---|---|---|---|
+| `ml_groupnorm` | 9,383 elements (does not fit) | 9,637, **7,726** (95.8%: the synthesis is 19.5% over the device, the Fitter decides) | 7,726 elements, 29 of 48 multipliers, Fmax 16.3 MHz |
+| `ml_bilstm` | 8,373 (does not fit) | 7,064, **6,785** (84%) | 6,785 elements, 38 of 48 multipliers, 18 M9K, Fmax 19.0 MHz |
+
+`ml_groupnorm` is above `fit.CROWDED` (90% of the elements): the message warns that it may not route (it did, with timing met).
+
+#### Why a GroupNorm costs more than the model's 1,700
+
+A GroupNorm is a LayerNorm over the groups (one row each) plus, with a scale and offset, a `Mul` and an `Add` loop. `layout.LOOP_COST` gave the
+norm loop 1,700 LUTs for every family without a measurement of its own: the number measured on the tiny transformer's LayerNorm on Spartan-6
+(the MAX 10 line said "as spartan6: not measured"). Measured on `ml_groupnorm` with the GroupNorm taken out and put back
+(Conv2D 2 to 4 channels 3x3 on 4x4, ReLU, MaxPool, Dense; same weights), each built by the loop:
+
+| | Spartan-6 (Yosys estimate, 6-input LUTs) | MAX 10 (Quartus Fitter, 4-input LUTs) | the formula |
+|---|---|---|---|
+| without GroupNorm | 3,265 | 3,331 | |
+| GroupNorm without affine (the norm loop alone) | 5,525 (+2,260) | 7,385 (+4,054) | 1,700 |
+| GroupNorm with scale and offset (+ Mul and Add loops) | 5,683 (+2,418) | 7,642 (+4,311) | 1,872 |
+
+(The MAX 10 numbers are the Fitter's, with the board's constraints; `ml_groupnorm` as `hw_regress` builds it, 7,726, differs by 1% from
+this copy of the model.) The norm loop is about 4,050 elements, not 1,700, for
+two reasons: (1) the 1,700 was Spartan-6's, and even there this loop costs 2,260: the formula is one number per family, but the loop's
+widths follow the model's value ranges (rows of 32 values give 27-bit sums and squares, a 31-bit integer square root, one digit per iteration, and
+a 31-bit divider), and the scheduler splits the body into phases that carry their values in registers (930 of the loop's 1,185 register
+bits are such phase registers); (2) a MAX 10 element has a 4-input LUT, so the same 27-bit adders, comparators and 31-bit multiplexers
+take about 1.8 times the elements of Spartan-6's 6-input LUTs (the ECP5 line, also 4-input LUTs, already had 2,700). The tensors are not
+the reason: they are block RAM (`ml_groupnorm`: three 64-word RAMs), which the formula counts as nothing. `LOOP_COST["max10"]` norm is now 4,000 (measured 4,054). The formula is only the
+first layout the loop tries; the judge's number decides. The softmax entry is still the Spartan-6 value (not measured).
 
 ## Transformer capacity (M13.9a, M13.10)
 
@@ -661,7 +774,7 @@ ISE 14.7, XC6SLX9-2, 50 MHz: **4,900 of 5,720 LUTs (85%)**, 2,933 flip-flops, 1,
 device densely, as for fft64_loop), 26 RAMB8, 4 of 16 DSP48A1, minimum period 17.7 ns (56.6 MHz, constraint met), 55,433 cycles
 (1.1 ms at 50 MHz). ISE's `-opt_mode Area` makes 5,001 / 19.2 ns on the same design before the last step (not used: the flow's
 mode is unchanged). Verified: Python = IR = Verilator RTL on the board-compiled design (`tests/test_ml_attention.py`, `slow`),
-the board-level UART simulation, and (`hardware`, `tests/test_ml_ise.py`) the XST netlist against Python. Not run on silicon yet.
+the board-level UART simulation, and (`hardware`, `tests/test_ml_ise.py`) the XST netlist against Python. It passes on the Mojo V3 (1512/1512, see [HW_RESULTS.md](HW_RESULTS.md)).
 
 ## Weights in external memory
 
@@ -706,6 +819,42 @@ waited 24 of 8003 cycles for the SDRAM (with refreshes 100 times more frequent t
 (no SDRAM board here), the ISE/Yosys *netlist* simulations and a bitstream build are not done. Not streamed: convolutions
 (they reuse each weight many times; they keep their on-chip weights) and models with other operators.
 
+## Weights loaded at run time (`runtime_weights=True`, M16.6)
+
+By default the weights are part of the bitstream (constants, a ROM, or initialised RAM): a new network is a new build. With
+`runtime_weights=True` they are **data written to the board over the link**, so one bitstream runs every network of one
+*shape* (the same layers, sizes and ReLUs; different weights, biases and scales):
+
+```python
+qa.write("net.py", "net", runtime_weights=True)         # the module and the bitstream are made from network A
+...                                                      # build and load the bitstream once (siliconize net.py --board B)
+qb.load_weights(board)                                   # network B: board = siliconize.host.Board or a device handle
+```
+
+* **Switch.** `QuantizedModel.write` / `to_siliconize_source(..., runtime_weights=True)`; off by default, and the modules and
+  designs of every existing model are byte for byte what they were. Supported: models made of Dense layers (with ReLU), the
+  MLP path. Convolutions, tables (GELU, sigmoid, ...), norms and the other operators raise a `ValueError` naming the stage:
+  their lookup tables and scales depend on the network, so they would have to be loaded too (not done).
+* **What is loaded.** Per Dense layer four tables, the module's `RUNTIME_TABLES` (docs/REFERENCE.md, "Tables loaded at run
+  time"): `L<k>_WEIGHTS` (row-major, `weight_bits` wide), `L<k>_BIASES` (int32), and in a hidden layer `L<k>_MULTIPLIERS` (the
+  requantization `M0`, `multiplier_bits + 1` bits) and `L<k>_SHIFTS` (`n - 1`, 6 bits). They are block RAMs that the design reads
+  in its loop (`folded._dense_rom_rt`, `_dense_rom` with every number a table read) and that the board wrapper writes
+  (docs/BOARDS.md, "Weights loaded at run time"). `qm.runtime_tables()` returns the words; the module's lists hold the same
+  words, which is also the power-up content of the RAMs, so the design works before anything is loaded and the Python module
+  is the golden model of the network it was generated from.
+* **Exact for every network of the shape.** Nothing about the values is known when the design is compiled, so the widths are
+  the widest any int8 input, weight and int32 bias can need: the accumulator holds `n_in * 128 * 128` more than an int32, the
+  logits are about 33 bits wide, the requantization shifts by the table's amount (`((acc * M0 >> (n - 1)) + 1) >> 1` is
+  `(acc * M0 + 2**(n-1)) >> n` exactly). A value that does not fit its table (an int4 design given int8 weights, a bias beyond
+  int32) is refused by `load_tables` before a byte is sent, never wrapped. A network of another shape is refused for its table sizes.
+* **Cost.** One multiply-accumulate per cycle like the RAM layout (a layer takes `n_in * n_out` cycles), wider arithmetic than a
+  network-specific design, and the weights take block RAM (the layout decision of `layout.py` does not apply: every Dense layer is a loop).
+  The weights cost one link frame per word to load: the `6 -> 8 -> 3` model of the tests is 99 words (72 weights, 11 biases, 8 multipliers, 8 shifts).
+* **Verified** in simulation: Python module = integer NumPy model = Verilator RTL on the simulated board
+  (`port="sim"`, the real wrapper) for network A, then B, then A on the same design, with a damaged table-write frame
+  repeated by the host (`tests/test_runtime_weights.py`). On the Mojo: `scripts/hw_regress.py ml_runtime_weights` (one bitstream,
+  two networks written over the link and checked against their Python; run on the Mojo: both matched Python, docs/HW_RESULTS.md).
+
 ## 4-bit weights (`weight_bits=4`)
 
 Every import function (`from_torch`, `from_keras`, `from_jax`, `from_onnx`, `from_sklearn`, `from_tflite`, `from_graph`)
@@ -734,7 +883,7 @@ Results (`tests/test_ml_int4.py`; held-out test sets, Iris 30 rows, digits 360 r
 (Training sets: Iris 0.983 / 0.983 / 0.950, digits 0.963 / 0.963 / 0.947.) On 30 Iris rows one row is 0.033.
 Yosys `synth_xilinx` for Spartan-6, whole design: Iris 1630 LUT / 51 FF / 6 DSP (int8) -> 812 / 39 / 5 (int4); digits CNN
 2917 LUT / 2645 FF / 14 DSP -> 2555 / 2234 / 14. Python = IR = Verilator RTL simulation is bit-exact for all four cases.
-The ISE netlist simulation and the Mojo board were not run for int4.
+The ISE netlist simulation was not run for int4; `ml_int4_sigmoid` passes on the Mojo V3 ([HW_RESULTS.md](HW_RESULTS.md)).
 
 ## Float inference (`weight_format=`)
 
@@ -840,10 +989,76 @@ division) and keeping the division and square root in the pass-ending iteration 
 `_fnorm` with separate accumulators took 913 cycles but was 5,734 LUTs in the board flow, over the device.
 
 **Fit.** `fit_estimate(device)` is the layout's estimate (LUTs from `floatmodel.FLOAT_COST`: the stand-alone operators of
-docs/FLOAT.md plus the per-loop control fitted to the generated designs below; it is conservative by 5 to 20% on the measured
-ones), the DSP blocks (one multiplier for loops) and the weights' block RAM; `write(..., device=)` raises when it does not fit
+docs/FLOAT.md plus the fitted LayerNorm / Softmax loops, see "Float layout cost model" below), the DSP blocks (one multiplier for loops) and the weights' block RAM; `write(..., device=)` raises when it does not fit
 and the module header states the layout. The real figure comes from the board flow (`--board` runs the fit check of
 `siliconize/fit.py`, which refuses what overmaps on Spartan-6).
+
+### Float layout cost model (M16.19)
+
+`floatmodel.FLOAT_COST` prices the layout decision (`layout.float_costs`, from the terms of `layout.float_terms`). The float
+operators (add, mul, cmp, div, sqrt, exp, DSP blocks) are measured stand-alone (`scripts/float_cost.py`); "norm" and "softmax", the
+LUTs of a LayerNorm / RMSNorm loop and of a Softmax loop beyond the loops before them, are **fitted**, not typed in. The terms
+"loop" (control per hardware loop) and "input" (per input port) of the earlier model fitted to zero once the designs were measured
+after M16.8 and are gone. A later loop of a kind costs `REPEAT_SHARE` (0.6) of the first.
+
+Method (`scripts/fit_float_cost.py`): every float model the repository builds (the regression models `float16` / `float16_norm`, the
+small and folded CNNs, the six LayerNorm / RMSNorm / Softmax test models, Iris, the digits CNN, five transformer blocks) in float16,
+bfloat16 and float32, laid out with every stage a loop (unrolled, one stage is 5 to 1000 times a device: a 4 x 8 float16 Dense is
+17k LUTs), compiled for the Mojo V3 with one lane (`auto_lanes=False`: lanes copy the whole design and are chosen by the board flow
+afterwards), Yosys `synth_xilinx` Spartan-6 LUTs and inverters of the bare design, stored in `tests/data/float_cost.json`. Per
+format one linear programme (the rule of `siliconize/fit.py`): the smallest total relative overestimate such that the estimate
+plus ROM >= Yosys for every design, terms >= 0, rounded up to whole LUTs. "ROM" is a column of the fit, not a term of the estimate:
+Yosys maps no block RAM for Spartan-6 and leaves every weight in LUTs (fitted 508 / 453 / 289 LUTs per kbit of constants in float16
+/ bfloat16 / float32), where the vendor flow puts them in block RAM, which `layout.float_costs` counts as RAM (`need`).
+`tests/test_float_cost_fit.py` recomputes the fit from the data and requires the constants to be equal, the inequality to hold
+and the stored terms to be what the code derives from the models.
+
+| format | norm | softmax |
+|---|---|---|
+| float16 | 914 | 2,124 |
+| bfloat16 | 1,229 | 1,309 |
+| float32 | 4,648 | 2,978 |
+
+Measured (Yosys LUTs of the bare design) against the estimate, float16 (`python scripts/fit_float_cost.py` prints all formats):
+
+| model | loops | Yosys | estimate | ROM LUTs | estimate / Yosys | (estimate + ROM) / Yosys |
+|---|---|---|---|---|---|---|
+| block | 17 | 8,434 | 9,495 | 6,056 | 1.13 | 1.84 |
+| block_d16 | 17 | 10,297 | 9,495 | 17,169 | 0.92 | 2.59 |
+| block_p2 | 17 | 10,436 | 9,495 | 18,693 | 0.91 | 2.70 |
+| block_small | 17 | 9,722 | 9,495 | 1,865 | 0.98 | 1.17 |
+| block_tiny | 17 | 7,334 | 9,495 | 508 | 1.29 | 1.36 |
+| digits_cnn | 3 | 2,615 | 1,170 | 2,461 | 0.45 | 1.39 |
+| folded_cnn | 5 | 2,233 | 2,034 | 373 | 0.91 | 1.08 |
+| hw_float16 | 2 | 1,240 | 864 | 532 | 0.70 | 1.13 |
+| hw_float16_norm | 4 | 4,402 | 3,902 | 659 | 0.89 | 1.04 |
+| iris | 2 | 1,261 | 864 | 532 | 0.69 | 1.11 |
+| norm_conv | 3 | 2,970 | 1,994 | 976 | 0.67 | 1.00 |
+| norm_mask | 3 | 3,073 | 2,988 | 738 | 0.97 | 1.21 |
+| norm_mlp | 4 | 4,712 | 3,902 | 929 | 0.83 | 1.03 |
+| norm_period | 3 | 2,991 | 2,988 | 587 | 1.00 | 1.20 |
+| norm_rows | 4 | 4,330 | 3,902 | 429 | 0.90 | 1.00 |
+| norm_tiny | 4 | 4,221 | 3,902 | 341 | 0.92 | 1.01 |
+| small_cnn | 3 | 1,543 | 1,170 | 373 | 0.76 | 1.00 |
+
+The transformer blocks (17 loops) are 7.3k to 10.4k LUTs in float16 in Yosys, the estimate says 9.5k (17.5k before). Findings
+of the measurement, not fixed here: (1) a float16 `Dense(4 -> 32)`, ReLU, `Dense(32 -> 3)` as loops (any float list of 32 or more
+elements as a bias) does not compile on any board: "the index range [0, 1.3e153] may be out of range ... `acc = biases[ch]`" (the
+range analysis of the loop counter diverges; `block_wide` and `block_example` of the data file are such models, error rows, no fit
+data); (2) the board flow's automatic lanes copy the whole design: the same block was 18.5k LUTs with 2 lanes and 75k with 4 (Yosys
+numbers above are one lane); (3) mixed layouts (some stages unrolled) were not built or simulated, only decided by the estimate.
+ISE was not run for any of these designs.
+
+Layouts that change with the refit (all-loops estimate of the float16 transformer blocks 18.4k -> 9.5k, folded CNN 6.9k -> 2.0k,
+float16 Dense-LayerNorm-Softmax models 4.9k -> 3.9k): the Mojo's XC6SLX9 (5,720 LUTs) now holds the bfloat16 folded CNN with 4 of 5
+stages as loops (was: did not fit), the XC6SLX25 holds the float16 transformer blocks as loops (was: does not fit), and on devices
+where the model fits unrolled in part (ECP5, Artix-7) a few stages stay unrolled where the old overestimate made them loops (e.g.
+`block_tiny` float16 on the XC7A35T 14 -> 12 loops). Verification of the changed layouts (65 distinct layouts of 16 models in three formats, 3 vectors each, `benchmarks/harness`
+Verilator RTL, lint included): Python = RTL for 61 of the 65 (lint clean, no failure); not finished (the compile of these mostly unrolled designs ran for hours and was stopped): `block_p2` bfloat16 on the LFE5U-45F, `block_tiny` float32 on the LFE5U-45F and LFE5U-85F, `block_small` float32 on the LFE5U-45F. The models blocked by
+the known 32-output float16 Dense compile error (`block_wide`, `block_example`) have no row. ISE 14.7 on the bfloat16 folded CNN
+laid out for the XC6SLX9 (4 of 5 stages as loops, the layout that did not fit before): XST netlist simulation equals Python
+(47 of 47 vectors), XST 4,887 LUTs / 2,703 FFs / 1 DSP48A1 (the estimate says 3,874; the device has 5,720), place and route in the
+register harness at 50 MHz: timing met, worst slack +6.93 ns (Fmax 76.5 MHz). The whole Mojo board flow and the board were not run.
 
 **Results** (`tests/test_ml_float.py`; held-out sets: Iris 30 rows, digits 360 rows; the float32 column is the framework's
 own model):
@@ -855,7 +1070,7 @@ own model):
 
 (int8 agreement with float32: Iris 1.000, digits 0.989. Training sets: Iris 0.983 for all; digits 0.963 / 0.963 / 0.963 /
 0.962.) Python = IR = Verilator RTL simulation is bit-exact for the Iris MLP in float16 and bfloat16 and for a small CNN
-layer stack (Conv 3x3 with padding, ReLU, MaxPool, Dense) in float16; the ISE netlist simulation and the Mojo board were not run for float models.
+layer stack (Conv 3x3 with padding, ReLU, MaxPool, Dense) in float16; the ISE netlist simulation was not run for float models. `ml_float16` and `ml_float16_norm` pass on the Mojo V3 ([HW_RESULTS.md](HW_RESULTS.md)).
 
 **Cost against int8** (Yosys `synth_xilinx` Spartan-6, the whole design built for the Mojo V3 flow at 50 MHz, `benchmarks/harness`,
 `write(device=layout.board_device(board))` for a Spartan-6 XC6SLX9 board, 5,720 LUTs):
@@ -878,8 +1093,8 @@ price is time: one multiply-add per iteration instead of every product in parall
 the Iris ones in LUTs (no RAM cell); the digits ROMs and activations use one RAMB8. Pooling is a loop only when the layout
 needs it (the placement stops as soon as the model fits): with `lfe5u-25f` as the target the digits CNN keeps its pooling
 unrolled, and the 10,418-LUT figure above is what that costs on the Spartan-6 flow, which is why the pooling comparisons are
-priced at 90 LUTs each in the estimate. Float arithmetic is still far larger than int8 for the same model, and the ISE
-netlist simulation and the Mojo board were not run for float models.
+priced at 90 LUTs each in the estimate. Float arithmetic is still far larger than int8 for the same model. The ISE
+netlist simulation was not run for float models; `ml_float16` and `ml_float16_norm` pass on the Mojo V3.
 
 
 **Transformer blocks (M14.18).** A float model also does what a small transformer block needs, in the same fixed rounding order
@@ -903,11 +1118,17 @@ for `FloatModel.forward` (the golden model) and the hardware:
 *Example and resources* (`python examples/ml/train_tiny_transformer.py --weight-format float16 --board <board>`; the int8 flow and
 its committed module are unchanged): the example's task (8 tokens, `d = 16`, 2 heads, MLP 32, 3 classes), tokens one-hot (64 float16
 ports), tanh GELU. Float16 with every stage a loop (15 loops: 5 per-row Dense, 2 MatMul, 2 LayerNorm, 1 Softmax, 1 GELU, 3 Add, the
-output Dense), Yosys `synth_xilinx` Spartan-6 on the whole Mojo V3 design: **26,739 LUT, 21,264 FF, 13 DSP48A1, 17 block RAMs,
-268,615 cycles per inference (5.4 ms at 50 MHz)**; Python = IR = Verilator RTL bit for bit (513 vectors), lint clean. It does **not**
-fit the Mojo V3's XC6SLX9 (5,720 LUTs, 16 DSP): about 4.7x the LUTs. The cost is the loops' own control and operand multiplexing
-(about 1.8k LUTs a loop, fifteen loops) and the shared units (a float16 exponential is 11 DSP and the divider and square root are in
-the norm loops), not the weights (one RAM block each). `fit_estimate` says 17,458 LUTs (35% under the measured figure: the loops of M14.18 are priced as loop control plus one unit of each kind, not yet fitted to whole designs like M14.15's norm and Softmax loops). It fits an
+output Dense), Yosys `synth_xilinx` Spartan-6 on the design without the board wrapper: **7,656 LUT, 6,557 FF, 13 DSP48A1, 19 block RAMs,
+306,112 cycles per inference (6.1 ms at 50 MHz)**; before M16.8 the same network was 27,099 LUT, 21,772 FF and 454,209 cycles (28,017 LUT and 23,034 FF
+with the board wrapper, against 8,807 and 7,937 now). Python = IR = Verilator RTL bit for bit on the whole block
+after M16.8 (515 vectors), lint clean. It does **not** fit the Mojo V3's XC6SLX9 (5,720 LUTs, 16 DSP): the board flow's fit check (`siliconize.fit`) estimates 8,612 LUTs (25,666 before). Where the LUTs went (Yosys, each LUT charged
+to the registers its logic feeds): 8.3k in three tensors that a loop rewrote as a whole in every iteration (a store guarded by
+`if ph == 2:` was taken for the index test of element 2, so the block RAM pass found no store chain and wrote all 128 elements of
+the LayerNorm and Softmax output per iteration: 128 FSM states and a 128-way data multiplexer each), 4.1k flip-flops and their
+read multiplexers of the two Softmax lists (read after a store of the same iteration: the block RAM pass forwards such a read since M16.18), and the rest as it is now: the shared units
+(add 0.8k, multiply 0.8k, square root 0.5k, exponential 0.5k, with the operand multiplexers of their loops), six lowered
+float divisions (about 300 LUTs each of unpacking, normalising and rounding), the loops' phase registers and the FSM (0.3k). The
+weights are one RAM block each. `fit_estimate` said 17,458 LUTs before M16.19 and says about 9.5k now (the refit below). It fits an
 ECP5-45F (`--board ulx3s_45f`, 43,848 LUTs). `write(device=...)` for the XC6SLX9 raises `ModelDoesNotFit` with these numbers; the format is not
 narrowed. The int8 version of the same network takes 4,900 LUTs on that device. Accuracy and equality tests:
 `tests/test_ml_float_transformer.py` (Python module = NumPy reference unrolled and as loops in float16 / bfloat16 / float32,
@@ -949,7 +1170,15 @@ and 16-bit weights (nearest: one tap, weight 1; bilinear: up to four, products o
 the inserted and padding zeros, followed by an ordinary stride-1 Conv2D with the flipped, transposed kernel (the folded conv
 loop). The scale does not change.
 
-Not supported: bidirectional layers, initial state inputs, the cell state output, peepholes, other gate activations, dilation and
+**Bidirectional layers.** `Bidirectional` (PyTorch `bidirectional=True`, Keras `Bidirectional`, ONNX `direction="bidirectional"`) is
+made of the layers above: the forward LSTM / GRU, a second one on the time-reversed input (a wiring-only `Flip` of the time axis),
+and a `Concat` of the two outputs per step (a sequence output is `(steps, 2 * hidden)`, the backward half flipped back into
+time order) or of the two final states (`2 * hidden` values). Each direction is its own hardware loop, quantized and placed
+(logic or block-RAM gates) like a unidirectional layer. `out[:, -1]` of a bidirectional sequence is the last step of the
+sequence, not the final states (the backward half has seen one step there). Keras `merge_mode` other than `concat`,
+`return_state`, and the ONNX `reverse` direction are refused. `tests/test_ml_bidirectional.py`.
+
+Not supported: initial state inputs, the cell state output, peepholes, other gate activations, dilation and
 groups in transposed convolutions, bicubic resizing, fractional nearest scales other than the PyTorch floor rule, TFLite and JAX
 (no recurrent / resampling recognition yet).
 
@@ -995,5 +1224,4 @@ the `fit` check is not calibrated for iCE40) and hidden 8 does not. The H = 8 de
 
 ## Later
 
-* Depthwise/grouped/dilated convolutions.
 * Fewer iterations per conv layer (skip the positions that are dropped) and RAM-friendly rotation.

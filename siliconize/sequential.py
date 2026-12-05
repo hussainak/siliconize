@@ -69,7 +69,7 @@ from . import ir, srcmap
 from .fixed_lower import FloatConst
 from .float_lower import FloatNode
 from .ir import COMPARE_OPS, Node, evaluate
-from .np_lower import NpArray, NpScalar
+from .np_lower import NpArray, NpScalar, dtype_name, hw_of
 from .types import ceil_div
 from .verilog import VerilogEmitter, decl, is_mac_sum
 
@@ -90,9 +90,6 @@ class CarryMore(Exception):
     def __init__(self, names):
         self.names = frozenset(names)
 
-
-class NumpyInLoop(Exception):
-    """A NumPy value is visible inside a hardware loop (not supported yet); the frontend reports it."""
 
 _FLIP = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
 _NEGATE = {"lt": "ge", "le": "gt", "gt": "le", "ge": "lt", "eq": "ne", "ne": "eq"}
@@ -510,12 +507,13 @@ def _is_range_call(e, env) -> bool:
 
 
 class _Leaf:
-    __slots__ = ("name", "path", "node", "kind", "index", "float")
+    __slots__ = ("name", "path", "node", "kind", "index", "float", "np")
 
-    def __init__(self, name, path, node, kind, float=None):
+    def __init__(self, name, path, node, kind, float=None, np=None):
         self.name, self.path, self.node, self.kind = name, path, node, kind
         self.index = -1
         self.float = float      # a float value: the FloatNode it was (its bit pattern is `node`)
+        self.np = np            # a NumPy integer value (a scalar, or one element of an array): its dtype
 
 
 class _Lowering:
@@ -843,29 +841,44 @@ class _Lowering:
         # classify every value the loop can see
         leaves: list[_Leaf] = []
 
+        def add(name, path, node, fl=None, nd=None):
+            if name in assigned:
+                k = "state"
+            elif node.is_const:
+                k = "const"
+            elif index == 0 or self._depends_on_input(node):
+                k = "latch"
+            else:
+                k = "pass"
+            if nd is not None and k == "state":     # a NumPy value wraps in its dtype: that is the register's range
+                fixed[name] = (hw_of(nd).min, hw_of(nd).max)
+            if fl is not None and k == "state":     # a float is an opaque bit pattern: the register holds every pattern
+                fixed[name] = (0, max(fixed.get(name, (0, 0))[1], (1 << fl.ftype.width) - 1))
+            leaves.append(_Leaf(name, path, node, k, fl, nd))
+
         def flatten(name, value, path):
             if isinstance(value, self.Seq):
                 for i, item in enumerate(value.items):
                     flatten(name, item, path + (i,))
                 return
             if isinstance(value, (NpScalar, NpArray)):
-                raise NumpyInLoop
+                nd = value.dtype
+                if nd is None:
+                    raise self.error(f"{name.lstrip('$')!r} is a NumPy value of more than one possible type before the "
+                                     "loop: give it one type, e.g. np.int8(...)", s)
+                if nd.kind == "f":
+                    raise self.error(f"{name.lstrip('$')!r}: NumPy float values in hardware loops are not supported; "
+                                     "use Float32(...) or an integer", s)
+                for i, item in enumerate(value.items if isinstance(value, NpArray) else [value.node]):
+                    add(name, path + ((i,) if isinstance(value, NpArray) else ()), item, None, nd)
+                return
             if isinstance(value, FloatConst):   # a Python float literal: no format to hold in a register
                 if name in assigned:
                     raise self.error(f"the loop assigns {name.lstrip('$')!r}, which holds a Python float literal "
                                      "before it: start from a typed value, e.g. Float32(0.0)", s)
                 return
             fl = value if isinstance(value, FloatNode) else None
-            value = fl.node if fl else value
-            if name in assigned:
-                k = "state"
-            elif value.is_const:
-                k = "const"
-            elif index == 0 or self._depends_on_input(value):
-                k = "latch"
-            else:
-                k = "pass"
-            leaves.append(_Leaf(name, path, value, k, fl))
+            add(name, path, fl.node if fl else value, fl)
 
         for name, value in {**entry, **outer}.items():
             if not isinstance(value, self.Undefined):
@@ -974,8 +987,13 @@ class _Lowering:
                                 value.kind if keep_kind else "list", value.prov)
             if isinstance(value, FloatConst):
                 return value
+            if isinstance(value, NpArray):
+                items = [leaf_value(next(it)) for _ in value.items]
+                return NpArray(value.shape, value.dtype, items, value.prov)
             lf = next(it)
             node = leaf_value(lf)
+            if lf.np is not None:
+                return NpScalar(node, [lf.np])
             return FloatNode(node, lf.float.ftype, lf.float.ambiguous) if lf.float else node
 
         for name, value in entry.items():
@@ -1122,6 +1140,9 @@ class _Lowering:
             return tuple(shape(x) for x in v.items) if isinstance(v, self.Seq) else None
 
         for name, value in entry.items():
+            if name in assigned and isinstance(value, NpArray) and name in next_env \
+                    and isinstance(next_env[name], NpArray) and next_env[name].shape != value.shape:
+                raise self.error(f"array {name!r} changes shape inside a hardware loop", self.loop)
             if name in assigned and isinstance(value, self.Seq) and name in next_env \
                     and not isinstance(next_env[name], self.Undefined) and shape(next_env[name]) != shape(value):
                 raise self.error(f"list {name!r} changes length or shape inside a hardware loop", self.loop)
@@ -1143,17 +1164,43 @@ class _Lowering:
                              "value, e.g. Float32(0.0)", where)
         return None
 
+    def _np_next(self, v, lf, shown, where):
+        """The next value of a register that holds a NumPy integer: it must still have the dtype it had before the loop."""
+        if v.dtype != lf.np:
+            raise self.error(f"{shown!r} is np.{dtype_name(lf.np)} before the loop but {self._np_what(v)} in it: NumPy "
+                             f"would change its type in the loop; convert it back, e.g. np.{dtype_name(lf.np)}(...)", where)
+        return v.node
+
+    @staticmethod
+    def _np_what(v):
+        return f"np.{dtype_name(v.dtype)}" if v.dtype is not None else "a value of more than one type"
+
     def _leaf_of(self, env, lf, where):
         v = env.get(lf.name)
         shown = lf.name.lstrip("$")
         if v is None or isinstance(v, self.Undefined):
             raise self.error(f"variable {shown!r} is not assigned on every path through the loop body", where)
+        in_array = False
         for i in lf.path:
+            if isinstance(v, NpArray) and lf.np is not None and v.dtype == lf.np and i < len(v.items):
+                v, in_array = v.items[i], True
+                continue
             if not isinstance(v, self.Seq) or i >= len(v.items):
-                raise self.error(f"list {shown!r} changes length or shape inside a hardware loop", where)
+                raise self.error(f"{'list' if not isinstance(v, NpArray) else 'array'} {shown!r} changes length, shape "
+                                 "or type inside a hardware loop", where)
             v = v.items[i]
         if isinstance(v, self.Seq):
             raise self.error(f"{shown!r} changes from a number to a list inside a hardware loop", where)
+        if lf.np is not None:
+            if isinstance(v, NpScalar):
+                return self._np_next(v, lf, shown, where)
+            if not in_array:
+                raise self.error(f"{shown!r} is np.{dtype_name(lf.np)} before the loop but a Python number or another kind "
+                                 "of value in it; keep it a NumPy value", where)
+            return v
+        if isinstance(v, (NpScalar, NpArray)):
+            raise self.error(f"{shown!r} is a Python number before the loop but a NumPy value in it: start from a "
+                             "NumPy value, e.g. np.int8(0)", where)
         float_node = self.float_leaf(v, lf, where)
         if float_node is not None:
             return float_node
@@ -1215,7 +1262,10 @@ class _Lowering:
         # (a list element is first written when a counter reaches its index, one round per element: the rounds follow
         # the size of the state, so that the registers behind a long list do not start growing at the very end and
         # get widened; a loop whose accumulators never settle ends the rounds by widening as before)
-        rounds = trips if exact else getattr(self, "ascend_rounds", min(max(ASCEND_ROUNDS, len(free) + 8), ASCEND_LIMIT))
+        # (a float register is fixed to its whole range, but it is still a register the rounds must be sized for: the
+        # counters that index a float list climb one step per round, however long the list is)
+        sized = len(free) + sum(1 for lf in state if lf.index in fixed_idx and lf.float)
+        rounds = trips if exact else getattr(self, "ascend_rounds", min(max(ASCEND_ROUNDS, sized + 8), ASCEND_LIMIT))
         prev = R
         for _ in range(max(rounds, 1) if free else 0):
             _, N = step(R)

@@ -32,6 +32,9 @@ RAMS = {
     "handoff_break": [("xs", 2, 64), ("ys", 1, 64)],
     "two_same_name": [("xs", 1, 256), ("xs_1", 1, 128)],
     "later_readers": [("ys", 1, 64)],
+    "float_ring": [("buf", 1, 64)],
+    "phase_stores": [("buf", 1, 64)],
+    "store_then_read": [("buf", 1, 64)],
 }
 IN_RAM = [t for t, v in RAMS.items() if v]
 
@@ -102,6 +105,14 @@ def test_later_loops_read_the_ram_not_registers():
         assert not any(p[0] == "ys" for p in st.paths)
         assert not any(p[0] == "zs" for p in st.paths)
     assert len(g.stages) == 4 and len(g.stages[1].regs) < 20
+
+
+def test_stores_guarded_by_a_constant_compare_stay_two_writes():
+    """`if ph == 1` / `if ph == 2` look like the index tests of elements 1 and 2: the list is still updated in place by its
+    two stores (two memory writes, and the load loop's), not as a whole (one write per element: 64)."""
+    g, _ = _compile("phase_stores")
+    writes = [n for n in g.live_nodes() if n.op == "memwr"]
+    assert len(writes) == 3, len(writes)
 
 
 def test_ram_designs_pay_the_load_latency():

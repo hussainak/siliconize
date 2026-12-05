@@ -367,9 +367,6 @@ def test_torch_frontend_errors():
     for model, message in cases:
         with pytest.raises(ml.UnsupportedLayer, match=message):
             ml.from_torch(model, x)
-    conv = nn.Sequential(nn.Unflatten(1, (1, 8)), nn.Conv1d(1, 2, 3, dilation=2), nn.Flatten(), nn.Linear(8, 2))
-    with pytest.raises(ml.UnsupportedLayer, match="dilation"):
-        ml.from_torch(conv, np.zeros((2, 8)))
 
 
 def test_keras_frontend_errors_and_variants():

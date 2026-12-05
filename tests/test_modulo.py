@@ -31,7 +31,10 @@ EXPECT = {
     (MOD, "dot", (("clock", 100),)): [(1, 2)],
     (MOD, "fir_acc", (("clock", 100),)): [(1, 4)],                    # a rotating window: register to register
     (MOD, "fir_acc", (("clock", 100), ("multipliers", 1))): [(6, 7)],   # two 3-cycle products on one multiplier
-    (MOD, "ram_scan", (("clock", 100),)): [(None, 1), (2, 4)],        # the RAM's read-after-write bounds II
+    (MOD, "ram_scan", (("clock", 100),)): [(None, 1), (1, 4)],        # reads (3i) and writes (i) mod 64 meet 2+ iterations apart
+    (MOD, "ram_stride", (("clock", 100),)): [(None, 1), (1, 4)],      # a[i + 3] = f(a[i]): the store is read 3 iterations later
+    (MOD, "ram_two_areas", (("clock", 100),)): [(None, 1), (None, 1), (1, 2), (1, 5)],  # reads below 32, writes above: disjoint ranges
+    (MOD, "ram_alias", (("clock", 100),)): [(None, 1), (2, 4)],       # data-dependent addresses: the order stays
     (MOD, "until_over", (("clock", 100),)): [(1, 2)],                 # a `break` known in the first cycle
     (MOD, "mac_limit", (("clock", 100),)): [(None, 3)],               # a `break` known late: not pipelined
     (MOD, "while_dot", (("clock", 100),)): [(1, 3)],
@@ -135,7 +138,44 @@ def test_rtl_cycles_match_model(tmp_path, case, stalls):
     assert [o - acc[0] for o in out] == [m[1] for m in model]
 
 
-ISE_CASES = [(MOD, "dot", dict(clock=100)), (MOD, "fir_acc", dict(clock=100)), (MOD, "ram_scan", dict(clock=100)),
+# Inputs that make the addresses of neighbouring iterations meet (all samples in one bin, equal consecutive
+# addresses, a ramp, alternating bins): the overlap must never let an iteration miss a store of an earlier one.
+ALIASING = [(MOD, "ram_alias", dict(clock=100)), (MOD, "ram_scan", dict(clock=100)),
+            (MOD, "ram_stride", dict(clock=100)), (MOD, "ram_two_areas", dict(clock=100))]
+
+
+def _aliasing_vectors(g):
+    """xs patterns x loop counts (x the final read address for ram_two_areas) for a design of (xs[16], n[, k])."""
+    top = g.name
+    hi = g.inputs[0].hi
+    patterns = [[0] * 16, [hi] * 16, [1] * 16, [min(i, hi) for i in range(16)], [i % 2 for i in range(16)],
+                [(i // 2) % (hi + 1) for i in range(16)], [3, 3, 3, 4] * 4, [min(15 - i, hi) for i in range(16)]]
+    n_hi = g.inputs[16].hi
+    counts = sorted({0, 1, 2, 3, 4, 5, 15, 16, 17, n_hi})
+    ks = [0, 3, 33, 63] if top == "ram_two_areas" else [None]
+    return [(*xs, n, *([k] if k is not None else [])) for xs in patterns for n in counts for k in ks]
+
+
+@pytest.mark.parametrize("case", ALIASING, ids=[_id(c) for c in ALIASING])
+def test_aliasing_addresses_model(case):
+    """Python = cycle model on inputs whose addresses collide in consecutive iterations."""
+    g, fn = _compile(*case)
+    inputs = _aliasing_vectors(g)
+    for args, exp in zip(inputs, golden_outputs(fn, g, inputs)):
+        got, _ = g.run(*args)
+        assert (got if isinstance(got, tuple) else (got,)) == exp, f"{g.name}{args}"
+
+
+@needs_sim
+@pytest.mark.parametrize("case", ALIASING, ids=[_id(c) for c in ALIASING])
+def test_aliasing_addresses_rtl(tmp_path, case):
+    """Python = Verilator RTL (lint-clean) on the same inputs."""
+    g, fn = _compile(*case)
+    write_design(tmp_path, g, fn, _aliasing_vectors(g))
+    check_rtl(tmp_path, g.name)
+
+
+ISE_CASES = [(MOD, "ram_stride", dict(clock=100)), (MOD, "ram_alias", dict(clock=100)), (MOD, "dot", dict(clock=100)), (MOD, "fir_acc", dict(clock=100)), (MOD, "ram_scan", dict(clock=100)),
              (MOD, "until_over", dict(clock=100)), (MOD, "while_dot", dict(clock=100)),
              (MOD, "two_dots", dict(clock=100)), (MOD, "fir_acc", dict(clock=100, multipliers=1))]
 
@@ -155,3 +195,26 @@ def test_ise_netlist_matches_python(case, ise_dir):
     (ise_dir / f"tb_{g.name}.v").write_text(emit_testbench(g, len(inputs), f"{g.name}_vectors.hex"))
     result = ise.netlist_check(ise_dir, f"{g.name}.v", g.name, f"tb_{g.name}.v")
     assert result.ok, result.summary
+
+
+def test_board_build_falls_back_to_unpipelined_when_pipelined_does_not_fit(monkeypatch):
+    """The decision to pipeline follows the device: a pipelined design the LUT estimate refuses is compiled again
+    unpipelined (a design that fits, or an estimate that is not calibrated, keeps its pipelined loops)."""
+    from siliconize import fit
+    from siliconize.board_design import compile_board_design
+
+    def verdict(luts, enforced=True):
+        return lambda *a, **k: fit.Fit("xc6slx9", luts, 5720, luts, enforced)
+
+    def loops(top="ram_stride"):
+        return [b.II for b in compile_board_design(MOD, top, "mojo_v3")[0].blocks[1:]]
+
+    with monkeypatch.context() as m:
+        m.setattr(fit, "check", verdict(1000))
+        assert loops() == [None, 1]                       # fits: pipelined
+    with monkeypatch.context() as m:
+        m.setattr(fit, "check", verdict(9000, enforced=False))
+        assert loops() == [None, 1]                       # no calibrated estimate: as before
+    with monkeypatch.context() as m:
+        m.setattr(fit, "check", verdict(9000))
+        assert loops() == [None, None]                    # refused: the unpipelined schedule

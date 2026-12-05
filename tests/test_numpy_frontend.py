@@ -393,8 +393,9 @@ A4 = "x: NDArray[np.int8, 4]"
      "same_kind"),
     # annotations
     ("def f(a: np.ndarray) -> np.int8:\n    return 0\n", "fixed shape"),
-    # multi-cycle designs
-    (f"def f({I8}) -> np.int8:\n    while a > 0:\n        a -= 1\n    return a\n", "multi-cycle"),
+    # multi-cycle designs: the loop keeps the type its variables have before it (tests/test_numpy_loops.py)
+    (f"def f({I8}) -> np.int8:\n    x = np.int8(1)\n    while a > 0:\n        x = x + np.int16(a)\n        a -= 1\n"
+     "    return x\n", "NumPy would change its type"),
 ])
 def test_errors(tmp_path, src, message):
     p = tmp_path / "prog.py"

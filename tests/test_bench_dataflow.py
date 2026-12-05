@@ -5,13 +5,14 @@
 Per benchmark: (1) the Python design against an independent reference that shares no code with it
 (numpy, `sorted()`, Python `*`); (2) the siliconize chain: compile, lint, Verilator RTL simulation against
 the golden vectors from the Python; (3) fit on the XC6SLX9; (4) the XST netlist (`--netlist ise`) and
-(5) ISE place-and-route timing at 50 MHz for every design that fits (`heavy`: minutes each).
+(5) ISE place-and-route timing at 50 MHz for every design (`heavy`: minutes each).
 `python -m benchmarks.harness <design> --ise` prints the numbers behind benchmarks/*/README.md.
 """
 
 import functools
 import itertools
 import random
+import re
 
 import numpy as np
 import pytest
@@ -25,8 +26,6 @@ from benchmarks.multipliers import multipliers as mult
 from benchmarks.systolic import systolic
 
 LUTS, DSPS = 5720, 16              # XC6SLX9
-FITS = [n for n, d in DESIGNS.items() if d["fits"]]
-TOO_BIG = [n for n, d in DESIGNS.items() if not d["fits"]]
 # builds that take minutes in Verilator / yosys
 SLOW_RTL = {"matmul8", "matmul8_loop", "sort32", "fft32", "fft64_loop"}
 
@@ -180,18 +179,26 @@ def test_rtl_matches_python(name):
 
 
 # -- 3. fit on the Spartan-6 XC6SLX9 (yosys counts; ISE's map in the timing test is the final word) --
-@pytest.mark.parametrize("name", _id_slow(FITS, ("heavy",)))
+# Straight-line designs larger than the device are not folded (user, 2026-12-05): for them the build still writes the
+# Verilog for the board and says why it does not fit, in numbers (the fit check, WORKPLAN M16.12).
+LARGER_THAN_DEVICE = ("sort32", "fft32")
+
+
+@pytest.mark.parametrize("name", _id_slow([n for n in DESIGNS if n not in LARGER_THAN_DEVICE], ("heavy",)))
 def test_fits_spartan6(name):
     r = harness.resources(built(name))
     assert r["LUT"] <= LUTS and r["DSP"] <= DSPS, r
     assert not [c for c in r["cells"] if c.startswith(("LD", "$_DLATCH", "$dlatch"))]
 
 
-@pytest.mark.parametrize("name", TOO_BIG)
-def test_documented_not_to_fit(name):
-    """The README says these do not fit; keep it true (ISE map also fails on them: see the READMEs)."""
-    r = harness.resources(built(name))
-    assert r["LUT"] > LUTS or r["DSP"] > DSPS, r
+@pytest.mark.parametrize("name", LARGER_THAN_DEVICE)
+def test_larger_than_the_device_is_reported_in_numbers(name):
+    b = built(name)
+    assert (b.dir / b.design).stat().st_size > 0          # the Verilog is generated all the same
+    f = harness.fit_report(b)
+    assert f is not None and f.enforced and not f.fits, f
+    assert re.search(rf"does not fit mojo_v3 \(xc6slx9\S*\): needs about {f.luts:,} of {f.limit:,} LUTs \(\d+%\)", f.message()), f.message()
+    assert f.luts > LUTS
 
 
 def test_multiplier_architectures_use_what_they_should():
@@ -205,7 +212,7 @@ def test_multiplier_architectures_use_what_they_should():
 # -- 4. the circuit XST builds, simulated against the same vectors ---------------------------------
 @pytest.mark.heavy
 @needs_ise
-@pytest.mark.parametrize("name", FITS)
+@pytest.mark.parametrize("name", list(DESIGNS))
 def test_ise_netlist_matches_python(name):
     r = harness.netlist(built(name))
     assert r.ok, r.summary
@@ -235,12 +242,11 @@ def test_xst_keeps_systolic4_multipliers_in_dsps():
 # -- 5. ISE place and route at 50 MHz ----------------------------------------------------------------
 @pytest.mark.heavy
 @needs_ise_timing
-@pytest.mark.parametrize("name", FITS)
+@pytest.mark.parametrize("name", [n for n in DESIGNS if n not in LARGER_THAN_DEVICE])      # (those do not place: see section 3)
 def test_ise_timing_met_at_50mhz(name):
-    # compiled for the clock it is checked at (as --board does), unless the design states its own: built without
-    # a clock, the scheduler has no budget and meeting 50 MHz is luck (fft64_loop: estimated 20.6 ns phases, ISE
-    # 20.97 ns after an unrelated change of its ranges)
-    b = harness.build_design(name, **({} if DESIGNS[name].get("clock") else {"clock": 50.0}))
+    # built as `--board mojo_v3` builds it (its clock unless the design states its own, its device: a software-pipelined
+    # loop the device cannot hold is compiled unpipelined, board_design.fit_pipelining)
+    b = harness.build_design(name)
     r = harness.ise_timing(b, 50.0)
     assert r.report is not None, r.summary               # None: ISE could not place it (does not fit)
     assert r.ok, r.summary

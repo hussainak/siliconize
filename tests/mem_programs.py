@@ -6,7 +6,7 @@ Every list is at least `timing.RAM_MIN_BITS` (512 bits), so the rule picks a RAM
 (`@share` / `@schedule`) because a RAM read takes a cycle.
 """
 
-from siliconize import Array, SInt, UInt, share
+from siliconize import Array, Float32, SInt, UInt, share
 
 
 @share(multipliers=1)
@@ -138,3 +138,53 @@ def later_readers(a: Array[SInt[8], 16], n: UInt[5], k: UInt[6]) -> SInt[20]:
     for j in range(k):
         rest += ys[j] - zs[j]
     return SInt[20](total + rest + ys[7])
+
+
+@share(multipliers=1)
+def float_ring(x: Float32, n: UInt[6]) -> Float32:
+    """A list of 64 floats in a data-dependent `while` loop: run-time reads and a run-time store (M16.11). A float is
+    an opaque 32-bit pattern, so the list is a RAM of 32-bit words like any other."""
+    buf = [Float32(0)] * 64
+    total = Float32(0)
+    i = 0
+    while i < n:
+        total = total + buf[(i + 7) % 64]
+        buf[i % 64] = buf[(i + 33) % 64] + x
+        i += 1
+    return total + buf[3]
+
+
+@share(multipliers=1)
+def phase_stores(a: Array[UInt[6], 16], n: UInt[4], k: UInt[6]) -> UInt[16]:
+    """Two stores guarded by a phase counter (`if ph == 1`, `if ph == 2`): the compared constants are also the numbers of
+    elements 1 and 2 of the list, which must not make those elements' chains differ (the loops of a float LayerNorm or
+    Softmax): the list stays in place with the two stores as two writes, not rewritten as a whole every iteration."""
+    buf = [0] * 64
+    ph = 0
+    total = 0
+    for i in range(n):
+        x = a[i]
+        old = buf[i % 64]
+        total += buf[(i + 7) % 64]
+        if ph == 1:
+            buf[(i * 3) % 64] = UInt[8](x + 1)
+        if ph == 2:
+            buf[(i * 5 + 1) % 64] = UInt[8](x + old)
+        ph = 0 if ph == 2 else ph + 1
+    return UInt[16](total + buf[k])
+
+
+@share(multipliers=1)
+def store_then_read(a: Array[UInt[6], 16], b: Array[UInt[6], 16], n: UInt[4]) -> UInt[16]:
+    """A read after a store to the same list in one iteration (M16.18): the read at the stored address sees the new
+    value, at another address the old one, and both happen with data-dependent addresses (the parity of b[i] picks equal or next)."""
+    buf = [0] * 64
+    total = 0
+    for i in range(n):
+        w = a[i]
+        buf[w] = UInt[8](w + i + 1)
+        total += buf[(w + b[i] % 2) % 64] + buf[b[i]] + buf[w] * 2
+        if b[i] > 40:
+            buf[(w + 1) % 64] = UInt[8](b[i] + total)
+            total += buf[(w + 1 + b[i] % 2) % 64]
+    return UInt[16](total + buf[3])

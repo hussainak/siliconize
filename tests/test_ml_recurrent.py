@@ -248,18 +248,13 @@ def test_front_ends_refuse_what_they_cannot_run():
     w = _weights("lstm", False)
     model = _onnx_recurrent("lstm", False, w)[0]
     node = next(n for n in model.graph.node if n.op_type == "LSTM")
-    node.attribute.extend([helper.make_attribute("direction", "bidirectional")])
-    with pytest.raises(UnsupportedLayer, match="only a forward layer"):
+    node.attribute.extend([helper.make_attribute("direction", "reverse")])
+    with pytest.raises(UnsupportedLayer, match="only a forward or bidirectional layer"):
         graph_from_onnx(model)
     gru = _onnx_recurrent("gru", False, _weights("gru", False))[0]
     next(n for n in gru.graph.node if n.op_type == "GRU").attribute[-1].i = 0            # linear_before_reset = 0
     with pytest.raises(UnsupportedLayer, match="linear_before_reset=1"):
         graph_from_onnx(gru)
-    keras = pytest.importorskip("keras")
-    bidi = keras.Sequential([keras.layers.Input((T, F)), keras.layers.Bidirectional(keras.layers.LSTM(H)),
-                             keras.layers.Dense(C)])
-    with pytest.raises(UnsupportedLayer, match="Bidirectional"):
-        ml.from_keras(bidi, X)
     assert onnx is not None
 
 

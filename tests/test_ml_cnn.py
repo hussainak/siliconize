@@ -137,7 +137,7 @@ def test_input_normalization_folds_into_a_convolution():
 
 # -- RTL / netlist of generated modules (small model) ---------------------------------------------------
 def _built(path, top, out_dir, vectors=20):
-    return harness.build(path, top, options=board_defaults("mojo_v3"), vectors=vectors, out_dir=out_dir)
+    return harness.build(path, top, board="mojo_v3", vectors=vectors, out_dir=out_dir)
 
 
 @pytest.fixture
@@ -259,13 +259,13 @@ def test_jax_cnn_errors():
 
     def conv(y, layout, **kw):
         w = np.ones((3, 3, 2, 2) if layout[0] == "NHWC" else (2, 2, 3, 3), np.float32)
-        return lax.conv_general_dilated(y, w, (1, 1), "SAME", dimension_numbers=layout, **kw)
+        return lax.conv_general_dilated(y, w, (1, 1), ((1, 1), (1, 1)), dimension_numbers=layout, **kw)
 
     nchw, nhwc = ("NCHW", "OIHW", "NCHW"), ("NHWC", "HWIO", "NHWC")
     flat = lambda y: y.reshape(y.shape[0], -1) @ np.ones((32, 2), np.float32)            # noqa: E731
     cases = {   # message: fn(params, x) on a row of 32 values
         "channels-first": lambda p, x: flat(conv(x.reshape(-1, 4, 4, 2), nhwc)),           # a 2-channel NHWC row
-        "dilation": lambda p, x: flat(conv(x.reshape(-1, 2, 4, 4), nchw, rhs_dilation=(2, 2))),
+        "lhs\\) dilation": lambda p, x: conv(x.reshape(-1, 2, 4, 4), nchw, lhs_dilation=(2, 2)).sum(axis=(1, 2, 3)),
         "average pooling": lambda p, x: flat(lax.reduce_window(conv(x.reshape(-1, 2, 4, 4), nchw), 0.0, lax.add,
                                                                 (1, 1, 1, 1), (1, 1, 1, 1), "VALID")),
         "flatten it first": lambda p, x: conv(x.reshape(-1, 2, 4, 4), nchw) @ np.ones((4, 2), np.float32),

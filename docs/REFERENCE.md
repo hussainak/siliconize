@@ -47,7 +47,7 @@ siliconize: on the FPGA: add, gcd
   (every function, calls interleaved), the board-level simulation, and the vendor netlist simulation when the
   toolchain (Xilinx ISE) exists. A **mismatch stops the program** with the error (exit status 1): hardware that disagrees
   with Python never answers silently. Anything else that makes the board impossible (a tool is missing, the design does
-  not fit, no board is found, a function the compiler refuses, a stream or pin design, a function without parameters)
+  not fit, no board is found, a function the compiler refuses, a design on pins)
   prints its reason once on standard error and that function runs as plain Python.
 * **Caching.** Everything is kept by content in `.siliconize/build/<key>` next to the program (the key covers the
   generated design, the board and the siliconize version; the vendor builds are cached by the hash of their inputs in
@@ -68,15 +68,31 @@ simulation against the Python vectors, the board-level UART simulation and the s
 Yosys-synthesized netlist for the board's FPGA family (`--quick` leaves out that last, slower step). A
 board with no Yosys netlist model says so (`SKIPPED`) instead of dropping the step silently. Building a
 bitstream is separate and runs only when asked (`--build`, with the board's flow: Yosys + nextpnr for iCE40,
-ECP5 and Gowin; a vendor tool such as Vivado, Quartus or Xilinx ISE where the family needs one; Xilinx ISE
-also has `--netlist ise` and `--timing ise`). The other action switches (`--sim`, `--lint`, `--netlist`, `--portability`,
+ECP5 and Gowin; a vendor tool such as Vivado, Quartus or Xilinx ISE where the family needs one; Xilinx ISE,
+Intel Quartus and AMD Vivado also have `--netlist ise|quartus|vivado` and `--timing ise|quartus|vivado`). The other action switches (`--sim`, `--lint`, `--netlist`, `--portability`,
 `--synth`) run just what you name. Without `--board` only the generation runs, plus the actions you ask for.
+
+Other switches:
+
+* `-o DIR` / `--out DIR`: where the generated files go (default `build/`).
+* `--simulator {auto,iverilog,verilator}`: the RTL simulator for `--sim` (`auto` takes what is installed).
+* `--toolchain NAME` (with `--board`, repeatable): generate only these of the board's build flows.
+* `--bundle` (with `--board`): build every `@siliconize.hardware` function of the file as one board design, as
+  `siliconize run` does ([BOARDS.md](BOARDS.md) "Bundles").
+* `--leds` (with `--board`): show the low bits of each result on the board's LEDs.
+* `--version`: print the siliconize version.
 
 **Advanced overrides.** Everything is inferred from the program and the board: widths from range analysis,
 the clock from the board, the multiplier budget from the device's DSP blocks, the FIFO depth from the
 frame sizes. The switches under "advanced overrides" in `--help` (`--clock`, `--lanes`,
 `--max-multipliers`, `--max-dividers`, `--vectors`, `--seed`, `--example-args`, `--examples`,
 `--example-margin`) change an inferred value; none is ever required.
+
+`--prove` adds a formal proof, with the Yosys SAT solver, that the generated Verilog equals the IR for every input
+(combinational and pipelined designs; loops and streams report `unsupported`, a solver timeout of 120 s reports
+`not proved`, a mismatch prints the inputs). The report ends with a `verification:` line that says whether the
+simulation was exhaustive or random and whether the proof ran. What the proof covers is in
+[HOW_IT_WORKS.md](HOW_IT_WORKS.md#formal-proof---prove).
 
 The generated datapath for `add(a: UInt[8], b: UInt[8]) -> UInt[9]` is what you would write by hand:
 
@@ -93,7 +109,8 @@ setup for running the test suite is in [CONTRIBUTING.md](../CONTRIBUTING.md).
   intermediate results never overflow where Python would not. `UInt[8] - UInt[8]` is a 9-bit
   signed value; `x if x > 0 else 0` (ReLU) is proven non-negative and drops its sign bit.
 * **Python is the golden model.** Expected outputs come from calling your function. When the
-  input space is ≤ 2¹⁶ the test is *exhaustive*; otherwise corner cases + random vectors.
+  input space is ≤ 2¹⁶ the test is *exhaustive*; otherwise corner cases + random vectors. `--prove` proves the
+  generated Verilog equal to the IR for every input (combinational and pipelined designs).
 * **No silent truncation.** If the declared return type is narrower than the computed range you
   get a warning (`--strict` makes it an error). Type annotations on local variables never change
   values (just as in Python); wrap explicitly with `UInt[4](x)`, which also works in Python.
@@ -259,7 +276,9 @@ $ python -m siliconize tests/sched_programs.py --top mlp --max-multipliers 4    
   multi-cycle FSM (`in_ready` low while busy). Units are shared across loops and states too.
   With `--board` the budget is the device's DSP blocks (16 DSP48A1 on the XC6SLX9) unless you give one.
   With `--board` the build also estimates the LUTs of the whole board design (wrapper included; `siliconize/fit.py`,
-  calibrated on 38 ISE map runs) and refuses a design the device cannot hold instead of letting ISE overmap it.
+  calibrated on 38 ISE map runs) and refuses a design the device cannot hold instead of letting ISE overmap it. For a MAX 10
+  board (MAX1000) the judge is Quartus' own synthesis (the Fitter where the synthesis is up to 20% over the device), or, where Quartus is
+  not installed, a Yosys count calibrated against it over every hw_regress design (docs/ML.md, "The fit judge").
   Multiplications by constants count only when they stay a DSP `*` (see the language list: the
   shift-add ones are adders); `x ** k` and division by a constant (an internal
   multiply-by-reciprocal) are not shared.
@@ -267,6 +286,14 @@ $ python -m siliconize tests/sched_programs.py --top mlp --max-multipliers 4    
   round-robin dispatcher and an in-order collector: input *i* goes to lane *i mod N* and results
   are collected in the same order, so they always leave in input order. A lane takes a new input
   once its result has been collected. Up to N times the throughput, one more cycle of latency.
+  **With `--board` and no `lanes`, the compiler chooses N** (`--no-auto-lanes`, or `SILICONIZE_AUTO_LANES=0` for
+  `siliconize run`, means one lane; an explicit `lanes=` always wins). The rule: the link carries
+  `baud / 10 / frame bytes` calls per second (the frame is the payload, a tag byte and a 2-byte CRC), one lane
+  finishes `clock / cycles per call`, and N is the first count whose copies keep up with the link. The cycles per call
+  are the mean of the cycle model over 16 random inputs (the proven bound is no estimate: `gcd`'s is 65 538 cycles,
+  its mean 22). The DSP blocks of the device are divided among the copies, and Yosys must find that the whole board
+  design still fits (otherwise N goes down; without Yosys the design keeps one lane). On the UART boards one lane
+  already outpaces the link unless a call takes thousands of cycles, so most designs get 1.
 
 The schedule has a cycle-accurate model (`graph.run(*args)` → `(result, cycles)`,
 `graph.stream(inputs)` → accept and result cycle of every input with back-to-back inputs) that
@@ -312,12 +339,18 @@ portable pattern every tool infers a block RAM (or distributed RAM) from, with n
 * **How it works.** One read port and one write port, one access each per cycle: the scheduler places a read's
   consumers a cycle after its address and serialises accesses on the ports (`describe()` lists every RAM with its
   reads and writes per pass). `xs[i] = v` (also under `if`, also several in a row) becomes one write per store and
-  updates the RAM in place after all reads of the iteration; a list that is rewritten as a whole every iteration
+  updates the RAM in place after all reads of the iteration (a condition that compares with a constant, `if ph == 2:`, is
+  a condition even for the element whose number is 2: the loop of a float LayerNorm or Softmax keeps one write per
+  store instead of rewriting all of its elements every iteration); a list that is rewritten as a whole every iteration
   (`xs = ys`) is double-buffered: two halves, read and written alternately. Before the loop an extra state loads the
   RAM from the entry values, one element per cycle, so the first result takes `depth` cycles longer.
-* **What stays registers.** Small lists, lists read elsewhere, reads that come after a store of the same iteration
-  (`xs[i] = v; w = xs[j]`: Python's order, one read per element), stores whose index is not a whole-list run-time
-  index. Hardware equals Python in every case; the rule only decides the cheaper implementation.
+* **Reads after a store.** A read that follows a store to the same list in the same iteration (`xs[i] = v; w = xs[j]`)
+  takes the stored value when the addresses are equal and the RAM's word otherwise: a comparison and a multiplexer per
+  store (the last store whose condition holds wins, as in Python), so the statement order of the program does not decide
+  whether the list is a RAM. It works for any addresses, equal, different or data-dependent.
+* **What stays registers.** Small lists, lists read elsewhere, stores whose index is not a whole-list run-time
+  index, reads of values derived from several elements of the list that are not such a read, and a later loop's read at a
+  run-time index of the exit values of a loop that stores in its last iteration (not forwarded there). Hardware equals Python in every case; the rule only decides the cheaper implementation.
 
 Measured on the reference board (Spartan-6 XC6SLX9) (yosys `synth_xilinx -family xc6s`): the 64-point FFT stage loop `fft64_loop`
 (`benchmarks/fft`, 16 shared multipliers) went from 6490 LUTs / 7465 FFs / 16 DSP48A1 (does not fit the 5720-LUT
@@ -328,6 +361,38 @@ break` exited with a multiplexer between the new values and the carried lists). 
 last iteration now exits with the break's values: 192 instead of 346 phase register values (1690 instead of 3354 bits),
 2894 LUTs / 4908 FFs for the bare design and 4128 / 6674 with the wrapper in yosys, ISE map of the reference-board build 4987 of 5720 LUTs, 1410 of 1430
 slices, timing met at 50 MHz.
+
+### Tables loaded at run time
+
+A module-level list can be data that the board loads, instead of a constant of the bitstream (M16.6; the weights of
+`runtime_weights=True` models, docs/ML.md, are such tables). Name the list in a module-level `RUNTIME_TABLES` dict with the
+type of its words:
+
+```python
+from siliconize import SInt
+
+COEFF = [3, -1, 4, 1, -5, 9, 2, 6]               # the Python value: what the program does, and the RAM's power-up words
+RUNTIME_TABLES = {"COEFF": SInt[8]}              # every word is a signed 8-bit value, whatever it is loaded with
+
+def dot(n: SInt[8]) -> SInt[32]:
+    acc = 0
+    i = 0
+    for t in range(8):
+        acc = SInt[32](acc + COEFF[i] * n)       # a RAM read: not a constant, so no value of COEFF is assumed
+        i = max(min(i + 1, 7), 0)
+    return acc
+```
+
+* The list (also passed to a helper as an argument) is read by index inside a scheduled hardware loop (a clock or a board is
+  needed; a read has a cycle of latency). Elsewhere, or when it is written, iterated or sliced, it is an ordinary list. A read
+  is a RAM read (`memrd`) of a RAM that the design never writes: the range analysis uses the *type* of the words, so the design is right for every
+  loadable content (a sum over them is as wide as the type allows).
+* The design module gains a write port `tw_valid`, `tw_mem`, `tw_addr`, `tw_data` (a table is selected by number, in the
+  order `siliconize.memory.tables` lists), and the board wrapper turns a link frame with the layout's `tables.ld_bit` set into one
+  write (docs/BOARDS.md, "Weights loaded at run time"): `siliconize.host.Board.load_tables({"COEFF": [...]})`. A design without
+  tables has none of this (no port, no frame bit; the Verilog is unchanged). One core only: `lanes` > 1 and stream designs are refused.
+* The Python function is the golden model of the words it holds. Another content is another function: run the program with the
+  other list (`COEFF[:] = ...` in a test), or generate the module again (`runtime_weights=True` models), and compare with the board after loading.
 
 ## Streams
 
@@ -625,8 +690,12 @@ do not mix, and an integer array does not mix with a float array (use `.astype`)
   kernels (on random data 19% of the 3-element and 41% of the 8-element float32 dot products differ from a loop), so no fixed hardware order
   reproduces what NumPy computes; the compiler does not guess. `np.maximum`, `np.minimum`, `np.clip`, `np.where` and
   the other NumPy functions are refused too (NumPy propagates NaN there, unlike Python's `max`).
-* **Lists in RAM and loops.** Lists of floats are unrolled like any list. A float list carried through a data-dependent
-  (`while`) loop, which is where the block RAM pass would apply, waits for floats in multi-cycle designs (M14.6).
+* **Lists in RAM and loops.** Lists of floats work in `for` and `while` loops of any trip count, with run-time indices
+  and run-time stores, at any size (tested up to 256 elements, one list written in a `while` loop and read in a
+  `for` loop with data-dependent bounds): a float is a `1 + E + M` bit word, so the rules of
+  [Lists in RAM](#lists-in-ram) apply unchanged. A big enough list (512 bits, 16 `Float32`) that a scheduled loop
+  writes becomes a RAM; a float list in a `--board` build is scheduled for the board clock and becomes one, in the
+  plain `--sim` flow a loop is an unscheduled FSM and the list stays registers.
 * **Ports.** The layout JSON has one `"float": [E, M]` entry per element; `--call` takes the elements one after another
   (`--call 1 2 3 4 0.5 0.25 2 -1`), and `dev.dot4(1.0, 2.0, ..., -1.0)` returns float values (a tuple for several
   elements). See [tests/float_array_programs.py](../tests/float_array_programs.py).
@@ -658,6 +727,11 @@ sizeable circuit: see [FLOAT.md](FLOAT.md) for the cost of each operation.
   Float32 register), so it is astronomically large and only the testbench watchdog uses it; the real latency is
   data dependent (`latency 36..736 cycles` in the report). A float loop that does not terminate in Python does not
   terminate in hardware either (`while x >= 1.0:` with `x = inf`): bound it with a counter, as the examples do.
+  The loops of `siliconize.ml` float inference (Dense, MatMul, LayerNorm, Softmax, GELU, residual Add) are such loops: every
+  tensor a loop stores into is a block RAM written one element per store (see "Lists in RAM" above), the float units and their
+  operand multiplexers are shared by all of them, and there is one FSM. The float16 transformer block of
+  [ML.md](ML.md#float-inference-weight_format) is 7,656 LUTs, 6,557 flip-flops and 13 DSP48A1 on the Spartan-6 (Yosys, the design without the
+  board wrapper) where the same loops with every element of a softmax or a LayerNorm output rewritten per iteration were 27,099.
 * *`Stream[Float32]` designs.* The element types and the yields are floats, the golden stream is the Python generator on
   float values, and the test streams use valid float patterns (corner values and random ones). Float operations on the
   yielded values are in the yield datapath, which `--clock` pipelines like any combinational design (a Float32
@@ -754,6 +828,10 @@ def requantize(x: NDArray[np.int16, 4]) -> NDArray[np.int8, 4]:
   rule), `for row in m`, unpacking, `len`, and the `sum` builtin (Python's semantics: `sum(x)` adds in
   the array's dtype, `x.sum()` in int64).
   Module-level NumPy arrays and scalars are constants, like lists.
+* **In hardware (`while`) loops** a NumPy integer scalar or array that the loop changes is a register of the dtype's
+  width (one per array element) and wraps in the dtype every trip, as NumPy does. It must keep its dtype and shape: a
+  variable that is an `np.int8` before the loop and an `np.int16` or a Python number inside it is a compile error that
+  says so (convert back, `np.int8(...)`). See [tests/numpy_loop_programs.py](../tests/numpy_loop_programs.py).
 * **Rejected with a compile error** (pointing at the line) whenever NumPy's result would be a float
   (`/`, int64 with uint64, float operands; NumPy float arrays are supported, see Floating point), NumPy raises (`np.bool_ - np.bool_`, a negative
   constant power, an out-of-range Python int or index), or the meaning is unclear: a value that is
@@ -761,8 +839,8 @@ def requantize(x: NDArray[np.int16, 4]) -> NDArray[np.int8, 4]:
   that matters (write `np.int8(0)`); a Python bool combined with `np.bool_` or used as an index
   (NumPy treats it as a mask); `np.zeros(4)`/`np.array([1, 2])` without `dtype=` (NumPy would pick
   float64/int64); modifying an array that is also reachable through another name or a view
-  (slices, `.reshape`, `.T` share memory in NumPy — use `.copy()`); NumPy values in hardware
-  (`while`) loops; and any NumPy function or method not listed above.
+  (slices, `.reshape`, `.T` share memory in NumPy — use `.copy()`); a NumPy float value in a hardware
+  (`while`) loop; and any NumPy function or method not listed above.
 
 NumPy is optional (`pip install 'siliconize[numpy]'`): siliconize itself never imports it. See
 [examples/numpy_dot.py](../examples/numpy_dot.py) and [examples/numpy_saturate.py](../examples/numpy_saturate.py).
@@ -954,12 +1032,19 @@ path at 72.7 ns; the model's 89 ns is deliberately pessimistic for dividers.)
   partial products with an adder tree. A design that already fits gets latency 1, byte for byte
   the same Verilog as without `--clock`.
 * The delay model (`siliconize/timing.py`) follows the board's device family (Spartan-6 without a board).
-  Spartan-6 is calibrated against Xilinx ISE place-and-route timing. The others are estimates.
+  Spartan-6 is calibrated against Xilinx ISE place-and-route timing, iCE40UP5K and ECP5 against Yosys + nextpnr (the
+  iCE40 DSP delays are estimates) and Artix-7 against Vivado (TIMING.md 2b).
   A family with no model of its own (Gowin, MAX 10) is estimated with the Spartan-6 delays, and every report says so:
   `estimate (no calibrated model for gw1n; spartan6 delays)`.
 * `--timing ise` places and routes the design with Xilinx ISE on an XC6SLX9-2 (the Spartan-6 of the reference board) and reports
   whether the clock is met and the worst slack. The board build reports its own timing:
   `python -m siliconize.vendors.ise build/ise/<board>_top.twr`.
+* `--timing quartus` does the same with Intel Quartus on a 10M08 (MAX 10, speed grade 8): TimeQuest's worst slack and Fmax. Quartus
+  is found through `QUARTUS_ROOTDIR` (its `quartus` folder) or `quartus_sh` on `PATH`. `--netlist quartus` simulates Quartus'
+  post-synthesis netlist with Intel's cell models against the Python vectors ([BOARDS.md](BOARDS.md), "Intel Quartus").
+* `--timing vivado` does the same with AMD Vivado on an XC7A35T-1L (Artix-7): the worst setup slack and Fmax of its timing summary.
+  Vivado is found through `XILINX_VIVADO` (its install folder) or `vivado` on `PATH`. `--netlist vivado` simulates Vivado's
+  post-synthesis (`funcsim`) netlist with AMD's UNISIM models against the Python vectors ([BOARDS.md](BOARDS.md), "AMD Vivado").
 
 From Python: `siliconize.pipeline.pipeline(graph, clock_mhz=50).verilog()`. How the model was
 calibrated, its error, and before/after results for the benchmark designs are in
@@ -976,7 +1061,7 @@ calibrated, its error, and before/after results for the benchmark designs are in
 | [siliconize/api.py](../siliconize/api.py) | `siliconize.compile(fn)`, prototyping mode with `example_args` (UNPROVEN widths) |
 | [siliconize/frontend.py](../siliconize/frontend.py) | Python AST → dataflow IR (SSA, unrolling, inlining, if-conversion) |
 | [siliconize/ir.py](../siliconize/ir.py) | IR, range analysis, constant folding, CSE, reference interpreter |
-| [siliconize/verilog.py](../siliconize/verilog.py) | IR → Verilog-2005 (explicit sign handling, registered top) |
+| [siliconize/verilog.py](../siliconize/verilog.py) | IR → Verilog-2001 (explicit sign handling, registered top) |
 | [siliconize/sequential.py](../siliconize/sequential.py) | hardware loops → FSM: lowering, loop register ranges, cycle-accurate model, Verilog |
 | [siliconize/scheduling.py](../siliconize/scheduling.py) | multi-cycle scheduling: phases to meet `--clock`, shared multipliers/dividers, lanes, RAM ports; model and Verilog |
 | [siliconize/memory.py](../siliconize/memory.py) | loop-carried lists in RAM: the rule, load stage, double buffering |

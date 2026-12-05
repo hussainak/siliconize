@@ -5,15 +5,17 @@
 
 Supported layers: ``InputLayer``, ``Dense`` (activation ``"relu"`` or ``"linear"``/None, with
 or without bias), ``Conv2D``/``Conv1D`` (``"valid"`` padding, or ``"same"`` with stride 1 and an odd
-kernel), ``MaxPooling``/``AveragePooling`` 1D/2D (``"valid"``), ``ReLU`` (plain, no
+kernel; ``groups``, ``dilation_rate``) and ``DepthwiseConv2D``, ``MaxPooling``/``AveragePooling`` 1D/2D (``"valid"``), ``ReLU`` (plain, no
 ``max_value``/``negative_slope``/``threshold``), ``Activation("relu" | "linear")``, ``Dropout`` and
 ``Flatten``, ``LeakyReLU``, ``ELU``, ``Softmax`` (last axis), ``BatchNormalization`` (folded into the Dense/Conv layer before
-it), ``LayerNormalization`` and ``RMSNormalization`` (over the features of a vector), the lookup-table activations
+it), ``LayerNormalization`` and ``RMSNormalization`` (over the features of a vector), ``GroupNormalization`` (channels last, on a
+feature map or a vector), the lookup-table activations
 (``sigmoid``, ``tanh``, ``gelu``, ``silu``, ``hard_sigmoid``, ``hard_swish``, ``elu``, ``leaky_relu``, ``relu6``,
-``exponential``: :class:`Activation`), ``LSTM`` and ``GRU`` (forward, default activations, ``reset_after=True``, as the first
+``exponential``: :class:`Activation`), ``LSTM`` and ``GRU`` (forward, or inside ``Bidirectional(merge_mode="concat")``, default activations, ``reset_after=True``, as the first
 layer or after another recurrent layer; ``return_sequences`` or the last state; an input of (steps, features)),
 ``Conv1DTranspose`` / ``Conv2DTranspose`` (``valid`` / ``same``) and ``UpSampling1D`` / ``UpSampling2D`` (nearest, bilinear);
-and for transformers ``Add``, ``Multiply``, ``Concatenate``, ``Dot`` (of two activations; ``axes`` (2, 1) or
+and for transformers ``MultiHeadAttention`` (self or cross attention, ``use_causal_mask``; no ``attention_mask`` tensor,
+``attention_axes``, ``use_gate`` or ``sliding_window``), ``Add``, ``Multiply``, ``Concatenate``, ``Dot`` (of two activations; ``axes`` (2, 1) or
 (2, 2), no normalization), ``Reshape``, ``Permute``, ``Cropping1D``, ``Rescaling`` (a constant scale and offset) and
 ``Embedding`` (token ids as the integer model input); ``Dense`` on a (rows, features) tensor is applied to every row.
 Anything else raises :class:`UnsupportedLayer` naming the layer.
@@ -33,12 +35,13 @@ import os
 
 import numpy as np
 
-from .graph import (GRU, LSTM, Activation, Add, AvgPool, Concat, Conv2D, ConvTranspose1D, ConvTranspose2D, Dense, Gather,
-                    Identity, LayerNorm, MatMul, MaxPool, ModelGraph, Mul, ReLU, Reshape, RMSNorm, Slice, Softmax, Transpose,
-                    UnsupportedLayer, Upsample, fold_batchnorm)
+from .graph import (GRU, LSTM, Activation, Add, AvgPool, Bidirectional, Concat, Conv2D, ConvTranspose1D, ConvTranspose2D,
+                    Dense, Gather, GroupNorm, Identity, LayerNorm, MatMul, MaxPool, ModelGraph, Mul, ReLU, Reshape, RMSNorm,
+                    Slice, Softmax, Transpose, UnsupportedLayer, Upsample, attention, fold_batchnorm, merge_heads,
+                    split_heads, squeezed)
 
 _PLANNED = ("GlobalAveragePooling1D", "GlobalAveragePooling2D", "GlobalMaxPooling1D", "GlobalMaxPooling2D",
-            "DepthwiseConv2D", "SeparableConv2D")
+            "SeparableConv2D")
 
 
 def symmetric_padding(what, padding, kernel, strides):
@@ -136,21 +139,21 @@ def _activation_name(act):
 def _feature_layer(layer, cls, is_1d):
     """Conv/pool Layer of a Keras layer; 1-D layers become 2-D ones on a height of 1."""
     cfg = layer.get_config()
-    if cls.startswith("Conv"):
-        kernel = np.asarray(layer.kernel.numpy(), dtype=np.float64)          # (k.., in, out)
+    if cls.startswith("Conv") or cls == "DepthwiseConv2D":
+        kernel = np.asarray(layer.kernel.numpy(), dtype=np.float64)          # (k.., in / groups, out)
         bias = np.asarray(layer.bias.numpy(), dtype=np.float64) if layer.use_bias else None
-        if tuple(cfg.get("dilation_rate", (1,))) != (1,) * len(cfg.get("dilation_rate", (1,))) or cfg.get("groups", 1) != 1:
-            raise UnsupportedLayer(f"Keras layer {layer.name!r}: dilation and groups are not supported")
-        weight = np.moveaxis(kernel, (-1, -2), (0, 1))                      # (out, in, k..)
+        dilation = tuple(cfg.get("dilation_rate", (1,)))
+        groups = cfg.get("groups", 1)
+        if cls == "DepthwiseConv2D":                                         # (kh, kw, in, multiplier): one group per input
+            groups = kernel.shape[2]
+            kernel = kernel.reshape(*kernel.shape[:2], 1, -1)
+        weight = np.moveaxis(kernel, (-1, -2), (0, 1))                      # (out, in / groups, k..)
         strides = tuple(cfg["strides"])
+        extent = tuple((k - 1) * d + 1 for k, d in zip(kernel.shape[:len(dilation)], dilation))      # the window's span
+        pad = symmetric_padding(f"Keras layer {layer.name!r}", layer.padding, extent, strides[-1:] if is_1d else strides)
         if is_1d:
-            weight = weight[:, :, None, :]
-            strides, ksize = (1, strides[0]), (1, kernel.shape[0])
-        else:
-            ksize = kernel.shape[:2]
-        pad = symmetric_padding(f"Keras layer {layer.name!r}", layer.padding,
-                                (kernel.shape[0],) if is_1d else ksize, strides[-1:] if is_1d else strides)
-        return Conv2D(weight, bias, strides, (0, pad[0]) if is_1d else pad)
+            weight, strides, dilation, pad = weight[:, :, None, :], (1, strides[0]), (1, dilation[0]), (0, pad[0])
+        return Conv2D(weight, bias, strides, pad, groups=groups, dilation=dilation)
     size, strides = tuple(cfg["pool_size"]), tuple(cfg["strides"])
     if layer.padding != "valid":
         raise UnsupportedLayer(f"Keras layer {layer.name!r}: only 'valid' pooling is supported")
@@ -159,13 +162,13 @@ def _feature_layer(layer, cls, is_1d):
     return (MaxPool if cls.startswith("Max") else AvgPool)(size, strides)
 
 
-def _recurrent(layer, cls, steps):
+def _recurrent(layer, cls, steps, backward=False):
     """The :class:`LSTM` / :class:`GRU` of a Keras layer (gate order i f c o / z r h -> i f g o / r z n)."""
     cfg = layer.get_config()
-    if cfg.get("go_backwards") or cfg.get("stateful") or cfg.get("activation") != "tanh" \
+    if bool(cfg.get("go_backwards")) != backward or cfg.get("stateful") or cfg.get("activation") != "tanh" \
             or cfg.get("recurrent_activation") != "sigmoid" or not cfg.get("use_bias", True):
-        raise UnsupportedLayer(f"Keras layer {layer.name!r} ({cls}): only a forward, stateless layer with tanh / sigmoid "
-                               "activations and a bias is supported")
+        raise UnsupportedLayer(f"Keras layer {layer.name!r} ({cls}): only a stateless layer with tanh / sigmoid "
+                               "activations and a bias is supported (forward, or backward inside Bidirectional)")
     kernel, recurrent, bias = (np.asarray(v.numpy(), dtype=np.float64) for v in
                                (layer.cell.kernel, layer.cell.recurrent_kernel, layer.cell.bias))
     hid = recurrent.shape[0]
@@ -176,6 +179,16 @@ def _recurrent(layer, cls, steps):
     order = np.concatenate([np.arange(hid, 2 * hid), np.arange(hid), np.arange(2 * hid, 3 * hid)])    # z r h -> r z n
     return GRU(kernel.T[order], recurrent.T[order], bias[0][order], bias[1][order], steps=steps,
                sequence=cfg["return_sequences"])
+
+
+def _bidirectional(layer, steps):
+    """The :class:`Bidirectional` layer of a Keras ``Bidirectional(LSTM | GRU)`` (outputs concatenated)."""
+    inner = type(layer.forward_layer).__name__
+    if inner not in ("LSTM", "GRU") or layer.merge_mode != "concat" or layer.get_config()["layer"]["config"].get("return_state"):
+        raise UnsupportedLayer(f"Keras layer {layer.name!r} (Bidirectional): only an LSTM or GRU with merge_mode='concat' "
+                               "and no returned states is supported")
+    return Bidirectional(_recurrent(layer.forward_layer, inner, steps),
+                         _recurrent(layer.backward_layer, inner, steps, backward=True))
 
 
 def _transpose_layers(layer, cls):
@@ -200,6 +213,45 @@ def _transpose_layers(layer, cls):
         padding = (0,) * n
     return (ConvTranspose2D if n == 2 else ConvTranspose1D)(weight, bias, *((strides, padding, out_pad) if n == 2 else
                                                                             (strides[0], padding[0], out_pad[0])))
+
+
+def _multi_head_attention(layer, node, put, tensor):
+    """``MultiHeadAttention`` of a functional model as Dense projections, Q K^T / Softmax / V and the output Dense; returns the
+    output tensor. ``put(layer, *tensors)`` appends a graph layer reading those tensors and returns its tensor number;
+    ``tensor`` maps a KerasTensor id to its tensor number."""
+    cfg, called = layer.get_config(), node.arguments
+    args = list(called.args) + [called.kwargs[k] for k in ("key",) if k in called.kwargs]
+    extra = set(called.kwargs) - {"use_causal_mask", "key", "return_attention_scores", "training"}
+    tensors = {id(t) for t in node.input_tensors}
+    if extra or cfg["use_gate"] or cfg["sliding_window"] or cfg["output_shape"] is not None \
+            or tuple(cfg["attention_axes"] or (1,)) != (1,) or called.kwargs.get("return_attention_scores") \
+            or len(called.args) > 3 or {id(a) for a in args} != tensors or len(args) < 2 or any(a is None for a in args):
+        raise UnsupportedLayer(f"Keras layer {layer.name!r} (MultiHeadAttention): only query / value / key tensors over the "
+                               "step axis, with use_causal_mask, are supported (no attention_mask, attention_axes, "
+                               "use_gate, sliding_window, output_shape or returned scores)")
+    query, value, key = args[0], args[1], args[2] if len(args) > 2 else args[1]
+    heads, (tq, tk) = cfg["num_heads"], (int(query.shape[1]), int(key.shape[1]))
+
+    def project(source, kernel, bias, steps):
+        """Dense of every row to heads * size, then (heads, steps, size)."""
+        w = np.asarray(kernel.numpy(), dtype=np.float64)                                    # (in, heads, size)
+        b = np.asarray(bias.numpy(), dtype=np.float64).reshape(-1) if bias is not None else None
+        out = put(Dense(w.reshape(w.shape[0], -1).T, b), tensor[id(source)])
+        return split_heads(put, out, steps, heads, w.shape[2])
+
+    q = project(query, layer._query_dense.kernel, layer._query_dense.bias, tq)
+    k = project(key, layer._key_dense.kernel, layer._key_dense.bias, tk)
+    v = project(value, layer._value_dense.kernel, layer._value_dense.bias, tk)
+    dk, dv = cfg["key_dim"], cfg["value_dim"] or cfg["key_dim"]
+    excluded = np.triu(np.ones((tq, tk), dtype=bool), 1) if called.kwargs.get("use_causal_mask") \
+        else np.zeros((tq, tk), dtype=bool)
+    scores = (heads, tq, tk)
+    out = attention(put, q, k, v, (heads, tq, dk) if heads > 1 else (tq, dk), None,
+                    np.broadcast_to(excluded, scores).reshape(squeezed(scores)))
+    out = merge_heads(put, out, tq, heads, dv)
+    w = np.asarray(layer._output_dense.kernel.numpy(), dtype=np.float64)                    # (heads, dv, out)
+    bias = layer._output_dense.bias
+    return put(Dense(w.reshape(-1, w.shape[-1]).T, np.asarray(bias.numpy(), dtype=np.float64) if bias is not None else None), out)
 
 
 def graph_from_keras(model) -> ModelGraph:
@@ -228,8 +280,13 @@ def graph_from_keras(model) -> ModelGraph:
     tensor = {id(model.inputs[0]): 0}          # functional models: KerasTensor -> tensor number in the graph
     cur = ()                                   # the tensors the next layer pushed reads (empty: the previous one)
 
-    def push(layer):
+    def put(layer, *sources):
+        push(layer, sources)
+        return len(layers)
+
+    def push(layer, sources=()):
         nonlocal cur
+        cur = sources or cur
         if cur and cur != (len(layers),):
             layer.src = cur
         cur = ()
@@ -254,6 +311,8 @@ def graph_from_keras(model) -> ModelGraph:
 
         if cls in ("LSTM", "GRU"):
             push(_recurrent(layer, cls, steps))
+        elif cls == "Bidirectional":
+            push(_bidirectional(layer, steps))
         elif cls in ("Conv1DTranspose", "Conv2DTranspose", "UpSampling1D", "UpSampling2D"):
             track.require_image(f"Keras layer {layer.name!r} ({cls})")
             if cls.startswith("Conv"):
@@ -272,12 +331,12 @@ def graph_from_keras(model) -> ModelGraph:
             bias = np.asarray(layer.bias.numpy(), dtype=np.float64) if layer.use_bias else None
             push(Dense(track.dense(kernel.T), bias))
             activation(_activation_name(layer.activation))
-        elif cls in ("Conv1D", "Conv2D", "MaxPooling1D", "MaxPooling2D", "AveragePooling1D", "AveragePooling2D"):
+        elif cls in ("Conv1D", "Conv2D", "DepthwiseConv2D", "MaxPooling1D", "MaxPooling2D", "AveragePooling1D", "AveragePooling2D"):
             track.require_image(f"Keras layer {layer.name!r} ({cls})")
             new = _feature_layer(layer, cls, cls.endswith("1D"))
             push(new)
             track.feature(new)
-            if cls.startswith("Conv"):
+            if cls.startswith(("Conv", "Depthwise")):
                 activation(_activation_name(layer.activation))
         elif cls == "ReLU":
             cfg = layer.get_config()
@@ -310,6 +369,13 @@ def graph_from_keras(model) -> ModelGraph:
                 gamma = weights.get("gamma", weights.get("scale", np.ones(int(layer.input.shape[-1]))))
                 push(LayerNorm(gamma, weights.get("beta"), layer.epsilon) if cls == "LayerNormalization"
                      else RMSNorm(gamma, layer.epsilon))
+        elif cls == "GroupNormalization":
+            _last_axis(layer, cls)
+            if track.reorder is not None or (track.image is None and len(layer.input.shape) != 2):
+                raise UnsupportedLayer(f"Keras layer {layer.name!r} (GroupNormalization) is only supported on a feature map "
+                                       "or a flat vector (channels last), not on a sequence or after a Flatten")
+            push(GroupNorm(layer.groups, layer.gamma.numpy() if layer.scale else None,
+                           layer.beta.numpy() if layer.center else None, layer.epsilon))
         elif cls == "Activation":
             activation(_activation_name(layer.activation))
         elif cls in ("Dropout", "GaussianDropout", "GaussianNoise", "AlphaDropout"):
@@ -336,6 +402,12 @@ def graph_from_keras(model) -> ModelGraph:
                 push(Transpose((1, 0)))
                 cur = (sources[0], len(layers))
             push(MatMul())
+        elif cls == "MultiHeadAttention":
+            if not functional:
+                raise UnsupportedLayer(f"Keras layer {layer.name!r} (MultiHeadAttention) needs a functional model")
+            tensor[id(node.output_tensors[0])] = _multi_head_attention(layer, node, put, tensor)
+            cur = ()
+            continue
         elif cls == "Reshape":
             push(Reshape(layer.target_shape))
         elif cls == "Permute":

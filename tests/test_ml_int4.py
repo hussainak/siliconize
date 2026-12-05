@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from benchmarks import harness
-from siliconize.board_design import board_defaults
 from siliconize.tools import find_verilator, find_yosys
 
 np = pytest.importorskip("numpy")
@@ -159,7 +158,7 @@ def test_int4_rtl_is_bit_exact_with_python(case, tmp_path):
     _, _, build, _ = case
     path = tmp_path / "net.py"
     build(4).write(path, "net")
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), vectors=6, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=6, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary
@@ -173,7 +172,7 @@ def test_int4_needs_fewer_luts_than_int8(name, models_dir, tmp_path):
     for bits in (8, 4):
         path = tmp_path / f"w{bits}.py"
         build(bits).write(path, "net")
-        b = harness.build(path, "net", options=board_defaults("mojo_v3"), vectors=2, out_dir=tmp_path / f"b{bits}")
+        b = harness.build(path, "net", board="mojo_v3", vectors=2, out_dir=tmp_path / f"b{bits}")
         luts[bits] = harness.resources(b)["LUT"]
     print(f"\n{name}: LUTs int8 {luts[8]}, int4 {luts[4]}")
     assert luts[4] < luts[8], luts

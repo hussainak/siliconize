@@ -52,6 +52,7 @@ from .fixed_lower import FixedLowering, FixedNode, FloatConst, is_fixed_like
 from . import floats as fl
 from .float_lower import FloatLowering, FloatNode
 from .np_float import NumpyFloatLowering
+from .memory import Table
 from .np_lower import NDArrayType, NpArray, NpScalar, NpScalarType, NumpyLowering, is_np, np_annotation
 from .sequential import contains_return
 from .asserts import parameter_bounds
@@ -217,6 +218,7 @@ class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
         self._caller_envs: list[dict] = []
         self._iterating: list[frozenset] = []
         self.modified: set = set()  # provenance of the lists modified in place since the last reset
+        self.tables: dict = {}  # provenance of a list that is a run-time table -> its memory.Table (RUNTIME_TABLES of the module)
         self._stmt_expr = False
         self._stmt_call: ast.Call | None = None  # the call that is the whole value of the statement being lowered
         self._wb: list[frozenset] = []  # per inlined call: provenance of the lists its caller passed in
@@ -342,30 +344,20 @@ class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
         from . import sequential  # multi-cycle (FSM) designs: only for functions with hardware loops
 
         if not infer and sequential.may_be_sequential(fdef, self.functions):
-            uses_np = any(isinstance(t, (NpScalarType, NDArrayType)) for _, t in arg_types) or self._np_out
-            np_msg = "NumPy values in multi-cycle designs (hardware loops) are not supported yet"
             has_fixed = any(isinstance(t, fx.FixedType) for _, t in arg_types + out_spec)
             fixed_msg = ("fixed-point ports in multi-cycle (while-loop) designs are not supported yet; "
                          "pass raw integers (x.raw) or keep the loop unrolled")
             try:
                 g = sequential.compile_function(self, fdef, top, arg_types, out_spec, out_is_tuple)
-            except CompileError as exc:
-                if uses_np:
-                    raise self.error(f"{np_msg}: {exc.message}", fdef) from None
+            except CompileError:
                 raise
-            except sequential.NumpyInLoop:
-                raise self.error(np_msg, fdef) from None
-            except Exception:  # noqa: BLE001 - only reachable for the unsupported fixed-point/NumPy combinations
-                if uses_np:
-                    raise self.error(np_msg, fdef) from None
+            except Exception:  # noqa: BLE001 - only reachable for the unsupported fixed-point combinations
                 if has_fixed:
                     raise self.error(fixed_msg, fdef) from None
                 raise
             if g is not None:
                 if has_fixed:
                     raise self.error(fixed_msg, fdef)
-                if uses_np and getattr(g, "stages", None):
-                    raise self.error(np_msg, fdef)
                 return g
             self._depth = 0  # no hardware loop after all: compile it as a plain datapath
         g, env = self.new_graph(top, arg_types, out_spec or [], out_is_tuple)
@@ -967,7 +959,15 @@ class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
                 raise self.error(f"variable {name!r} is not assigned on every path before this use", where)
             return value
         if hasattr(self.module, name):
-            return self.from_python(getattr(self.module, name), name, where)
+            value = self.from_python(getattr(self.module, name), name, where)
+            t = getattr(self.module, "RUNTIME_TABLES", {}).get(name)
+            if t is not None:       # a list loaded at run time: its reads are RAM reads of any word of the type
+                if not isinstance(value, Seq) or any(not isinstance(x, ir.Node) for x in value.items):
+                    raise self.error(f"{name!r} is in RUNTIME_TABLES but is not a flat list of integers", where)
+                table = Table(name, t, [x.attrs["value"] for x in value.items])
+                for p in value.prov - {GLOBAL_PROV}:    # (the provenance survives loops and calls, the Seq object does not)
+                    self.tables[p] = table
+            return value
         raise self.error(f"name {name!r} is not defined", where)
 
     def from_python(self, obj, name, where):
@@ -1425,10 +1425,23 @@ class Compiler(NumpyFloatLowering, FloatLowering, FixedLowering, NumpyLowering):
                 f"raise IndexError. Guard the assignment, e.g. `if i < {n}: xs[i] = v`", where)
         return [v for v in range(lo, hi + 1) if v not in excl]
 
+    def table_of(self, seq: Seq, where):
+        """The run-time table (``RUNTIME_TABLES`` of the module) that `seq` is, or None."""
+        found = {self.tables[p] for p in seq.prov if p in self.tables}
+        if not found:
+            return None
+        if len(found) > 1 or any(p not in self.tables and p != GLOBAL_PROV for p in seq.prov):
+            raise self.error("a list that may be a run-time table or another list cannot be read: a run-time table must be "
+                             "used as itself", where)
+        return found.pop()
+
     def read_index(self, seq: Seq, index: ir.Node, where):
         values = self._index_range(len(seq.items), index, where)
         if values is None:  # unreachable path
             return seq.items[0]
+        table = self.table_of(seq, where)
+        if table is not None:           # a run-time table: the word is not the one the program holds now
+            return self.graph.table_read(index, table)
         if len(values) == 1:
             return seq.items[values[0]]
         lo = values[0]

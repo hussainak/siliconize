@@ -17,13 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from siliconize import timing
+from siliconize.board_design import compile_for_board
 from siliconize.frontend import compile_file
-from siliconize.pipeline import pipeline
 from siliconize.scheduling import is_multicycle
-from siliconize.testbench import emit_testbench, generate_inputs, golden_outputs, vector_file, write_cycles
 from siliconize.tools import ToolResult, cell_counts, lint, simulate, synthesize
 from siliconize.vendors import ise
-from siliconize.verilog import emit_verilog
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = Path(os.environ.get("BENCH_BUILD_DIR", ROOT / "build" / "bench"))   # inside the repo: Docker only mounts shared folders
@@ -47,29 +45,29 @@ class Build:
         return self.graph.name
 
 
-def build(source, top=None, name=None, options=None, clock=None, vectors=300, seed=1, out_dir=None) -> Build:
+def build(source, top=None, name=None, options=None, clock=None, vectors=300, seed=1, out_dir=None, board=None) -> Build:
     """Compile `source:top` (options as on the command line, `clock` in MHz) and write a build directory
-    (`out_dir`, default build/bench/<name>; tests pass a directory of their own to run in parallel)."""
-    graph, compiler = compile_file(source, top, {**(options or {}), **({"clock": clock} if clock else {})})
+    (`out_dir`, default build/bench/<name>; tests pass a directory of their own to run in parallel).
+
+    With a `board` the design is what ``--board`` builds for it, by the same code (siliconize.steps over
+    board_design.compile_for_board): the board's clock, delay model and device, automatic lanes and pipelining only
+    where the fit estimate accepts them. Without one, the design is compiled with `options` and `clock` alone."""
+    from siliconize import steps
+
+    options = {**(options or {}), **({"clock": clock} if clock else {})}
+    if board:
+        graph, compiler = compile_for_board(source, top, board, options, clock)
+    else:
+        graph, compiler = compile_file(source, top, options)
+    c = steps.Compiled(graph, compiler, Path(source), board, clock)
     name = name or graph.name
     out = Path(out_dir) if out_dir else BUILD / name
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    label = f"{Path(source).name}:{graph.name}"
-    plan = None
-    if clock and not is_multicycle(graph):
-        plan = pipeline(graph, clock, "spartan6", label)
-    design, tb, vec = f"{graph.name}.v", f"tb_{graph.name}.v", f"{graph.name}_vectors.hex"
-    (out / design).write_text(plan.verilog() if plan else emit_verilog(graph, label))
-    inputs, _ = generate_inputs(graph, vectors, seed)
-    fn = getattr(compiler.module, graph.name)
-    expected = golden_outputs(fn, graph, inputs)
-    (out / vec).write_text(vector_file(graph, inputs, expected))
-    latency = graph.max_latency if is_multicycle(graph) else (plan.latency if plan else None)
-    (out / tb).write_text(emit_testbench(graph, len(inputs), vec, latency))
-    if is_multicycle(graph):
-        write_cycles(out / tb, graph, inputs)
-    return Build(name, graph, fn, out, design, tb, inputs, expected, latency, plan)
+    built = steps.build_dataflow(c)
+    gen = steps.write_dataflow(c, built, out, vectors, seed)
+    return Build(name, graph, getattr(compiler.module, graph.name), out, gen.design, gen.tb, gen.inputs, gen.expected,
+                 gen.latency, built.plan)
 
 
 def rtl(b: Build) -> tuple[ToolResult, ToolResult]:
@@ -85,6 +83,23 @@ def resources(b: Build) -> dict:
     return {"LUT": sum(n for c, n in cells.items() if re.fullmatch(r"LUT\d", c)),
             "FF": sum(n for c, n in cells.items() if c.startswith("FD")),
             "DSP": cells.get("DSP48A1", 0), "cells": cells}
+
+
+def fit_report(b: Build, board: str = None):
+    """The :class:`siliconize.fit.Fit` of the whole board design of `b` (what ``--board`` reports as "does not fit ...
+    needs about N of M LUTs"); None where there is no estimate (no Yosys, no calibrated device). Writes the board
+    files into a directory of its own inside the build directory."""
+    import tempfile
+
+    from siliconize import steps
+
+    board = board or BOARD
+    with tempfile.TemporaryDirectory(dir=b.dir) as tmp:
+        out = Path(tmp)
+        shutil.copy(b.dir / b.design, out / b.design)
+        spec, files = steps.write_board(board, out, b.graph, b.design, b.inputs, b.expected, False)
+        report = steps.check_fit(out, b.design, files, spec)
+    return report.fit if report.status == "checked" else None
 
 
 def estimated_path(b: Build) -> float:
@@ -136,31 +151,32 @@ needs_ise_timing = ise.timing_available()
 B = ROOT / "benchmarks"
 MULTIPLIER_TOPS = [f"mul_{arch}_{sg}" for arch in ("plain", "shiftadd", "array", "booth", "wallace") for sg in "us"]
 
-# name -> how to build it. `fits`: whether ISE can place it on the XC6SLX9 (False: documented as too big).
+# name -> how to build it (through the board flow of BOARD: build_design).
 DESIGNS = {
-    "matmul4": dict(source=B / "matmul/matmul.py", top="matmul4", fits=False),
-    "matmul4_fit": dict(source=B / "matmul/matmul.py", top="matmul4", options=dict(fit="xc6slx9"), fits=True),
-    "matmul8": dict(source=B / "matmul/matmul.py", top="matmul8", fits=True),
-    "matmul8_loop": dict(source=B / "matmul/matmul.py", top="matmul8_loop", fits=True),
-    "systolic2": dict(source=B / "systolic/systolic.py", top="systolic2", fits=True),
-    "systolic4": dict(source=B / "systolic/systolic.py", top="systolic4", fits=True),
+    "matmul4": dict(source=B / "matmul/matmul.py", top="matmul4"),
+    "matmul8": dict(source=B / "matmul/matmul.py", top="matmul8"),
+    "matmul8_loop": dict(source=B / "matmul/matmul.py", top="matmul8_loop"),
+    "systolic2": dict(source=B / "systolic/systolic.py", top="systolic2"),
+    "systolic4": dict(source=B / "systolic/systolic.py", top="systolic4"),
     # the time loop scheduled for 50 MHz (as --board builds it): the exit used to read the MAC sums,
     # which XST 14.7 mis-built; it reads the accumulator registers now (docs/PORTABILITY.md)
-    "systolic4_50mhz": dict(source=B / "systolic/systolic.py", top="systolic4", fits=True, clock=50),
-    "sort16": dict(source=B / "bitonic/bitonic.py", top="sort16", fits=True, clock=80),   # 43 ns unpipelined; 50 MHz pipelining leaves 0.01 ns slack
-    "sort32": dict(source=B / "bitonic/bitonic.py", top="sort32", fits=False),
-    "sort32_loop": dict(source=B / "bitonic/bitonic.py", top="sort32_loop", fits=True),
-    **{t: dict(source=B / "multipliers/multipliers.py", top=t, fits=True) for t in MULTIPLIER_TOPS},
-    "fft32": dict(source=B / "fft/fft.py", top="fft32", fits=False),
-    "fft32_loop": dict(source=B / "fft/fft.py", top="fft32_loop", fits=True),
-    "fft64_loop": dict(source=B / "fft/fft.py", top="fft64_loop", fits=True),
+    "systolic4_50mhz": dict(source=B / "systolic/systolic.py", top="systolic4", clock=50),
+    "sort16": dict(source=B / "bitonic/bitonic.py", top="sort16", clock=80),   # 43 ns unpipelined; 50 MHz pipelining leaves 0.01 ns slack
+    "sort32": dict(source=B / "bitonic/bitonic.py", top="sort32"),
+    "sort32_loop": dict(source=B / "bitonic/bitonic.py", top="sort32_loop"),
+    **{t: dict(source=B / "multipliers/multipliers.py", top=t) for t in MULTIPLIER_TOPS},
+    "fft32": dict(source=B / "fft/fft.py", top="fft32"),
+    "fft32_loop": dict(source=B / "fft/fft.py", top="fft32_loop"),
+    "fft64_loop": dict(source=B / "fft/fft.py", top="fft64_loop"),
 }
+
+
+BOARD = "mojo_v3"      # the board whose flow the benchmark designs are built for (the XC6SLX9 of the ISE checks)
 
 
 def build_design(name: str, **kw) -> Build:
     spec = dict(DESIGNS[name])
-    spec.pop("fits")
-    return build(spec.pop("source"), spec.pop("top"), name=name, **{**spec, **kw})
+    return build(spec.pop("source"), spec.pop("top"), name=name, **{"board": BOARD, **spec, **kw})
 
 
 def report_row(name: str, ise: bool = True, **kw) -> str:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Hussain Khan and contributors
-"""IR -> synthesizable Verilog-2005.
+"""IR -> synthesizable Verilog-2001.
 
 Strategy: every internal wire is a plain (unsigned) bit vector whose width is
 the node's exact width.  Signedness is handled *explicitly* when operands are
@@ -82,7 +82,8 @@ VERILOG_KEYWORDS = frozenset(
 )
 # Keeps an XST multiply-accumulate sum out of the DSP48A1 (VerilogEmitter.mac_guard); siliconize.fit counts it.
 MAC_GUARD = '(* use_dsp48 = "no" *) '
-RESERVED_PORTS = {"clk", "rst", "in_valid", "in_ready", "out_valid", "out_ready", "in_end", "out_end"}
+RESERVED_PORTS = {"clk", "rst", "in_valid", "in_ready", "out_valid", "out_ready", "in_end", "out_end",
+                  "tw_valid", "tw_mem", "tw_addr", "tw_data"}
 
 _SYMBOL = {"add": "+", "sub": "-", "mul": "*", "and": "&", "or": "|", "xor": "^",
            "lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}

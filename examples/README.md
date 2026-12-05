@@ -18,6 +18,15 @@ to generate and check the board design as well. The commands below were all run 
 | [numpy_dot.py](numpy_dot.py) | int8 dot product and matrix-vector product with NumPy's exact dtype and wrap-around rules (needs the `numpy` extra) | `python -m siliconize examples/numpy_dot.py --top matvec --sim` (also `--top dot`) |
 | [numpy_saturate.py](numpy_saturate.py) | requantize int16 to int8 with `np.clip` saturation (needs the `numpy` extra) | `python -m siliconize examples/numpy_saturate.py --sim` |
 
+## A whole program, and floating point
+
+| File | What it shows | Command |
+|---|---|---|
+| [calculator.py](calculator.py) | a whole program: two `@siliconize.hardware` functions (`add`, `gcd`) called from ordinary Python that reads and prints | `python -m siliconize run --board <your-board> --port sim examples/calculator.py` |
+| [float_axpy.py](float_axpy.py) | `a * x + y` in Float32, IEEE-754 exact | `python -m siliconize examples/float_axpy.py --sim` |
+| [float_newton.py](float_newton.py) | Newton's square root in Float32: a `while` loop with shared float units | `python -m siliconize examples/float_newton.py --sim` |
+| [float_moving_average.py](float_moving_average.py) | an exponential moving average of a Float32 stream, several cycles per element | `python -m siliconize examples/float_moving_average.py --sim` |
+
 ## Streams (valid/ready, state across inputs)
 
 | File | What it shows | Command |
@@ -68,6 +77,8 @@ extra: `pip install -e '.[ml]'`). Guide: [docs/ML.md](../docs/ML.md), [docs/MODE
 | [ocr8_cnn_fpga.py](ml/ocr8_cnn_fpga.py) | digits CNN (8x8 image, Conv 3 channels, MaxPool, Dense), PyTorch | `python examples/ml/train_ocr8_torch.py` | `python -m siliconize examples/ml/ocr8_cnn_fpga.py --sim` |
 | [ocr8_cnn4_fpga.py](ml/ocr8_cnn4_fpga.py) | the digits CNN with 4 channels | `python examples/ml/train_ocr8_torch.py 4` | `python -m siliconize examples/ml/ocr8_cnn4_fpga.py --sim` |
 | [ocr8_jax_fpga.py](ml/ocr8_jax_fpga.py) | the digits CNN in JAX | `python examples/ml/train_ocr8_jax.py` | `python -m siliconize examples/ml/ocr8_jax_fpga.py --sim` |
+| [seq_lstm_fpga.py](ml/seq_lstm_fpga.py) | an LSTM (16 samples, 8 hidden units) that tells the frequency of a noisy sine wave, PyTorch | `python examples/ml/train_seq_lstm.py` | `python -m siliconize examples/ml/seq_lstm_fpga.py --sim` |
+| [tiny_transformer_fpga.py](ml/tiny_transformer_fpga.py) | a tiny transformer encoder block (8 tokens, attention, LayerNorm, GELU), exported to [tiny_transformer.onnx](ml/tiny_transformer.onnx) | `python examples/ml/train_tiny_transformer.py` | `python -m siliconize examples/ml/tiny_transformer_fpga.py --sim` |
 
 ## Larger designs
 

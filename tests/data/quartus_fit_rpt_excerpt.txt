@@ -1,0 +1,10 @@
+; Timing Models                      ; Final                                           ;
+; Total logic elements               ; 652 / 8,064 ( 8 % )                             ;
+;     Total combinational functions  ; 573 / 8,064 ( 7 % )                             ;
+;     Dedicated logic registers      ; 344 / 8,064 ( 4 % )                             ;
+; Total registers                    ; 344                                             ;
+; Total pins                         ; 11 / 130 ( 8 % )                                ;
+; Total virtual pins                 ; 0                                               ;
+; Total memory bits                  ; 12,736 / 387,072 ( 3 % )                        ;
+; Embedded Multiplier 9-bit elements ; 0 / 48 ( 0 % )                                  ;
+; M9Ks                                        ; 3 / 42 ( 7 % )           ;

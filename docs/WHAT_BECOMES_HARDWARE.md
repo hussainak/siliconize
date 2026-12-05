@@ -36,17 +36,19 @@ if __name__ == "__main__":               # ⑤ never becomes hardware; runs only
 
 ## Rules for the top function and everything it reaches
 
-* **Every size must be known at compile time:** list lengths, `range(...)` bounds, shift
-  amounts, divisors (for now), and table contents. Values can change on every call; shapes
+* **Every size must be known at compile time:** list lengths, `range(...)` bounds
+  and table contents. Values can change on every call; shapes
   cannot.
-* **Integers only, with declared widths at the boundary.** Inside the function you never write
+* **Numbers with declared types at the boundary:** integers (`UInt[N]`, `SInt[N]`, NumPy integer types), fixed
+  point (`SFixed[i, f]`) and floating point (`Float32`, `Float16`, `BFloat16`, any `Float[E, M]`; see
+  [REFERENCE.md, "Floating point"](REFERENCE.md#floating-point)). Inside the function you never write
   widths: siliconize computes the exact range of every intermediate value and sizes the hardware
   so it never overflows where Python would not. Python ints never wrap; NumPy integers wrap
-  exactly where NumPy wraps them (fixed-width dtypes). Fixed point (`SFixed[i, f]`) stands in for
-  floats. For a quick prototype, `siliconize.compile(fn, example_args=[...])` infers the widths of
+  exactly where NumPy wraps them (fixed-width dtypes). Floats round exactly as IEEE-754 does in NumPy
+  (round to nearest, ties to even). For a quick prototype, `siliconize.compile(fn, example_args=[...])` infers the widths of
   plain `int` parameters from example calls; that design is marked **UNPROVEN** everywhere.
 * **No side effects.** No printing, no globals written, no I/O, no objects, no dictionaries,
-  no strings, no floats (use fixed point, or NumPy integer types).
+  no strings.
 * **One result per call.** Each call is one transaction: inputs in, outputs out. The
   generated design is pipelined, so it accepts a new call every clock cycle (50 million per
   second on a 50 MHz clock; the USB link is the real limit today). Nothing is kept
@@ -98,8 +100,8 @@ identical answers from:
 
 1. the compiler's own model of the design (IR interpreter);
 2. RTL simulation of the generated Verilog;
-3. simulation of the **vendor's synthesized netlist** (today: Xilinx ISE). This step caught a
-   real Xilinx synthesis bug;
+3. simulation of the **synthesized netlist**: by default the Yosys netlist for the board's family (18 families);
+   Xilinx ISE is an optional extra. This step caught a real Xilinx synthesis bug;
 4. the **real FPGA**, over USB (`python -m siliconize.host`).
 
 ## Supported today
@@ -112,6 +114,6 @@ and fixed-shape arrays with NumPy's semantics.
 
 ## Not supported yet
 
-NumPy values inside hardware (`while`) loops are not supported. Trained models from PyTorch,
+Trained models from PyTorch,
 TensorFlow/Keras, JAX, ONNX and scikit-learn are supported through [ML.md](ML.md). Open items
 are listed in [ROADMAP.md](ROADMAP.md).

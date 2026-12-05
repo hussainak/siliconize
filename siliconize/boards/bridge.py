@@ -42,6 +42,7 @@ from pathlib import Path
 
 from ..fixed import port_formats
 from ..floats import FloatType
+from .. import memory
 from ..ir import Graph
 from ..testbench import _corners
 from ..types import ceil_div, field_slices
@@ -111,10 +112,14 @@ def frame_layout(graph: Graph, board: Board, fifo_depth: int | None = None) -> d
     ins, outs, in_bits, off = port_fields(graph)
     stream = bool(getattr(graph, "is_stream", False))
     mem = getattr(graph, "weight_memory", None) if stream else None   # weights in the board's external memory
+    tp = memory.table_port(graph)        # tables loaded at run time (siliconize.memory.runtime_tables)
+    if tp and stream:
+        raise ValueError("run-time tables are not supported in stream designs")
+    ld_bit = max(in_bits, tp["mem_bits"] + tp["addr_bits"] + tp["data_bits"]) if tp else 0   # a table-write frame's flag
     lay = {
         "board": board.name, "top": graph.name, "baud": board.baud, "clock_hz": board.clock_hz,
         "inputs": ins, "outputs": outs,
-        "in_bytes": max(1, (in_bits + stream + 2 * bool(mem) + 7) // 8), "out_bytes": max(1, (off + stream + 7) // 8),
+        "in_bytes": max(1, ((ld_bit + 1 if tp else in_bits) + stream + 2 * bool(mem) + 7) // 8), "out_bytes": max(1, (off + stream + 7) // 8),
         "protocol": protocol.PROTOCOL,
     }
     lay["fifo_depth"] = check_depth(fifo_depth or default_depth(lay["in_bytes"], lay["out_bytes"], board.fifo_depth))
@@ -133,6 +138,11 @@ def frame_layout(graph: Graph, board: Board, fifo_depth: int | None = None) -> d
         lay["memory"] = {"inputs": mem["inputs"], "bytes": mem["bytes"], "crc16": mem["crc16"],
                          "image": Path(mem["image"]).name, "load_bit": in_bits + 1, "commit_bit": in_bits + 2,
                          "sdram": sdram.parameters(board)}
+    if tp:
+        # One more flag bit after the arguments: a frame with it set is not a call but the write of one word of one table
+        # (``mem``, ``addr``, ``data``, little-endian from bit 0), consumed by the wrapper without an answer.
+        lay["tables"] = {"ld_bit": ld_bit, "mem_bits": tp["mem_bits"], "addr_bits": tp["addr_bits"], "data_bits": tp["data_bits"],
+                         "list": [{k: v for k, v in t.items() if k != "init"} for t in tp["tables"]]}
     # Array parameters/results are one field per element (element 0 in the lowest bits); these
     # lengths (None = scalar) let a host regroup the flat fields into Python lists.
     if graph.arg_shapes and any(n is not None for n in graph.arg_shapes):
@@ -157,7 +167,7 @@ def layout(graph: Graph, board: Board, fifo_depth: int | None = None, design_ver
     return lay
 
 
-_INTERNAL = set("""ld_frame ld_commit ld_valid ld_take cm_take hold_take ld_mode wm_load_en wm_load_ready wm_load_idle wm_valid
+_INTERNAL = set("""tw_frame tw_take ld_frame ld_commit ld_valid ld_take cm_take hold_take ld_mode wm_load_en wm_load_ready wm_load_idle wm_valid
 wm_ready wm_data wm_end mem_busy mem_ok mem_bad mem_ready u_mem
 clk rst ready tx_line rx_clk rx_bit rx_active rx_shift rx_done in_count idle
 frame_valid id_req bad_cmd rx_drop ib_mem ib_wt ib_rd ib_rdata ib_we in_wr in_rd in_count_q in_empty in_full overflow
@@ -254,8 +264,15 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     conns += [".out_valid(res_valid)", ".out_ready(res_ready)"]
     conns += [f".{p['name']}(res_frame[{p['offset'] + p['width'] - 1}:{p['offset']}])" for p in lay["outputs"]]
     stream = bool(lay.get("stream"))
+    tab = lay.get("tables")
+    if tab:     # a table-write frame (flag `ld_bit`): its word goes to the design's write port, nothing is answered
+        ma, mw = tab["data_bits"], tab["data_bits"] + tab["addr_bits"]
+        conns += [".tw_valid(tw_take)", f".tw_mem(dut_frame[{mw + tab['mem_bits'] - 1}:{mw}])",
+                  f".tw_addr(dut_frame[{mw - 1}:{ma}])", f".tw_data(dut_frame[{ma - 1}:0])"]
+    has_busy = bool(getattr(graph, "has_busy", False))     # a bundle with streams says when a function of numbers is at work
     if stream:  # stream design: the end flags travel with the fields (siliconize.stream)
         conns += [".in_end(wm_end)" if mem else f".in_end(dut_frame[{lay['in_end']}])", ".out_end(res_end)"]
+        conns += [".busy(dut_busy)"] * has_busy
     out_bits = sum(p["width"] for p in lay["outputs"])
     pad = nout * 8 - out_bits - stream
     ctr_w = max(1, (nin + 1).bit_length())           # 0 = header expected, 1..IN_BYTES = payload, IN_BYTES+1 = the CRC bytes (crc_lo tells which)
@@ -330,7 +347,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
 
     # Wrapper bits that nothing reads (the frame's padding up to a whole byte; the tag and FIFO depth of
     # a stream design, whose output tags count elements): consumed here so that -Wall stays clean.
-    in_used = max((p["offset"] + p["width"] for p in lay["inputs"]), default=0) + stream + 2 * bool(mem)
+    in_used = (tab["ld_bit"] + 1 if tab else max((p["offset"] + p["width"] for p in lay["inputs"]), default=0)) + stream + 2 * bool(mem)
     unused_bits = ([f"dut_frame[IN_BYTES*8-1:{in_used}]"] if in_used < nin * 8 else []) + \
         (["hold_tag", "FIFO_DEPTH"] if stream else []) + (["mem_ready"] if mem else [])
     unused_bits_text = (f"    wire unused_bits = &{{1'b1, {', '.join(unused_bits)}}};\n" if unused_bits else "")
@@ -347,7 +364,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     wire          res_ready;                        // pulsed with the last byte of the result's copy
     wire [IN_BYTES*8-1:0] dut_frame = hold_frame;
 """)
-    hold_take = "dut_take || ld_take || cm_take" if mem else "dut_take"
+    hold_take = "dut_take || ld_take || cm_take" if mem else "dut_take || tw_take" if tab else "dut_take"
     if stream:
         drain = stream_drain_cycles(graph)
         qw = max(1, drain.bit_length())
@@ -364,7 +381,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     // (A stream's outputs are not bounded by the host's credit, so this is not implied as for calls.)
     wire          out_full  = out_count_q >= FIFO_FULL - {cw}'d1;
     wire          dut_ready;
-{stream_head}    wire                   res_valid, res_end;
+{"    wire          dut_busy;" + chr(10) if has_busy else ""}{stream_head}    wire                   res_valid, res_end;
     wire [{out_bits - 1}:0] res_frame;
 {mem_text}    {graph.module} u_dut ({", ".join(conns)});
 {unused_bits_text}
@@ -377,7 +394,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     end
     reg  [6:0] out_seq = 7'd0;                       // tag of the next output frame (0 after an end marker)
 """
-        idle_expr = f"in_empty && !hold_valid && quiet == {qw}'d{drain} && out_empty"
+        idle_expr = f"in_empty && !hold_valid && quiet == {qw}'d{drain} && out_empty" + " && !dut_busy" * has_busy
         out_tag = "out_seq"
         seq_reset = "\n            out_seq   <= 7'd0;"
         seq_step = "\n                    out_seq <= res_end ? 7'd0 : out_seq + 7'd1;   // counts from 0 in every stream"
@@ -394,7 +411,11 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     reg  [{cw - 1}:0] acc = {cw}'d0;                        // calls the design has accepted
     wire [{cw - 1}:0] live    = acc - out_rd;                 // calls accepted, result not yet sent
     wire          dut_ready;
-    wire          dut_valid = hold_valid && live != FIFO_FULL;
+{f"""    // Tables loaded at run time: a frame with bit {tab['ld_bit']} set writes one word (mem, addr, data) of a table of the
+    // design the cycle it is whole (host: only between calls, after a PING), and is neither a call nor answered.
+    wire          tw_frame  = dut_frame[{tab['ld_bit']}];
+    wire          tw_take   = hold_valid && tw_frame;
+""" if tab else ""}    wire          dut_valid = hold_valid{" && !tw_frame" if tab else ""} && live != FIFO_FULL;
     wire          dut_take  = dut_valid && dut_ready;
     wire          res_ready;                        // pulsed with the last byte of the result's copy
     wire [IN_BYTES*8-1:0] dut_frame = hold_frame;
@@ -846,7 +867,7 @@ def stream_drain_cycles(graph) -> int:
     datapath's latency plus margin (the serializer never holds an element while res_ready is 1)."""
     from ..stream import yield_latency
 
-    return yield_latency(graph) + 3
+    return getattr(graph, "drain_cycles", None) or yield_latency(graph) + 3        # (a bundle with streams: its streams')
 
 
 def board_vectors(graph: Graph, inputs, outputs, count: int = 256, seed: int = 5):
@@ -1073,6 +1094,8 @@ def emit_board_testbench(graph: Graph, board: Board, n_vectors: int, vector_file
 
     def frame_expr(v):
         parts = [f"{v}[{h}:{lo}]" for h, lo in reversed(in_sl)]
+        if not parts:       # a function without parameters: the frame is padding only
+            return f"{nin * 8}'d0"
         return "{" + (f"{nin * 8 - in_bits}'d0, " if nin * 8 > in_bits else "") + ", ".join(parts) + "}"
 
     def checks(indent):
@@ -1530,6 +1553,10 @@ def write_files(out, graph: Graph, board: Board, design_file: str, inputs, outpu
         (out / files["tb"]).write_text(emit_board_testbench(graph, board, len(bin_), files["vectors"], leds,
                                                             fifo_depth, design_verilog))
         lay["golden_vectors"] = f"{graph.name}_vectors.hex"
+    if lay.get("tables"):       # the words the design holds at power-up (the network its module describes), for `host --tables`
+        tp = memory.table_port(graph)
+        files["tables"] = lay["tables"]["words"] = f"{graph.name}_tables.json"
+        (out / files["tables"]).write_text(json.dumps({t["name"]: t["init"] for t in tp["tables"]}) + "\n")
     (out / files["layout"]).write_text(json.dumps(lay, indent=2) + "\n")
     files["design_hash"] = lay["design_hash"]
     files["flows"] = flows.write_flows(out, sdram.with_memory(board) if lay.get("memory") else board,

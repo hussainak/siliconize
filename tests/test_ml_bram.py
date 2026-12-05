@@ -100,7 +100,7 @@ def test_mixed_layouts_are_exact(tmp_path):
     from siliconize.ml.layout import Layout
 
     original = codegen.choose_layout
-    codegen.choose_layout = lambda q, d: Layout("ice40up5k", frozenset({id(dense[0])}), 0, 0, True)
+    codegen.choose_layout = lambda q, d, min_ram=0: Layout("ice40up5k", frozenset({id(dense[0])}), 0, 0, True)
     try:
         path, mod = _generate(tmp_path, qm)
     finally:
@@ -155,7 +155,7 @@ def _force_layout(monkeypatch, qm, kinds):
     from siliconize.ml.layout import Layout
 
     ids = frozenset(id(s) for s in qm.stages if isinstance(s, kinds))
-    monkeypatch.setattr(codegen, "choose_layout", lambda q, d: Layout("ice40up5k", ids, 0, 0, True))
+    monkeypatch.setattr(codegen, "choose_layout", lambda q, d, min_ram=0: Layout("ice40up5k", ids, 0, 0, True))
     return ids
 
 

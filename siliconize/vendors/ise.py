@@ -23,11 +23,13 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..testbench import limit_vectors
 from ..tools import ToolResult, _run, find_iverilog
+from .netlist_sim import simulate_netlist
 
 IMAGE = os.environ.get("ISE_IMAGE")      # a Docker image with ISE 14.7, if there is no native install (no default)
 PART = "xc6slx9-2-tqg144"
+NETLIST_LABEL = "Xilinx XST + UNISIM models"
+TIMING_LABEL = f"Xilinx ISE place & route + trce, {PART}, design in a register harness"
 SETTINGS = "/opt/Xilinx/14.7/ISE_DS/settings64.sh"
 UNISIM_CACHE = Path(os.environ.get("SILICONIZE_CACHE", Path.home() / ".cache" / "siliconize")) / "ise14.7-unisims"
 
@@ -124,22 +126,8 @@ def netlist_check(build_dir: Path, design: str, top: str, testbench: str) -> Too
         _publish_unisims(work / "unisims")
 
     # Simulate the netlist (module name == top) with the generated testbench and vectors.
-    for f in build_dir.glob("*.hex"):   # golden vectors (stream designs: inputs and expected outputs)
-        shutil.copy(f, work / f.name)
-    netlist_lines = (work / f"{top}_netlist.v").read_text().count("\n")
-    cycles = (build_dir / testbench).with_suffix(".cycles")
-    (work / testbench).write_text(limit_vectors((build_dir / testbench).read_text(),
-                                                float(cycles.read_text()) if cycles.exists() else None, netlist_lines))
-    iverilog, vvp = find_iverilog()
-    code, out = _run([*iverilog, "-g2005", "-o", "netlist.vvp", "-s", f"tb_{top}", "-s", "glbl",
-                      "-y", str(UNISIM_CACHE), testbench, f"{top}_netlist.v"], work)
-    if code != 0:
-        return ToolResult(False, "ise", out, "netlist compile failed:\n" + "\n".join(out.strip().splitlines()[-10:]))
-    code, out = _run([*vvp, "-n", "netlist.vvp"], work)
-    lines = [ln for ln in out.splitlines() if ln.startswith(("PASS", "FAIL", "MISMATCH"))]
-    passed = code == 0 and any(ln.startswith("PASS") for ln in lines) and not any(
-        ln.startswith(("FAIL", "MISMATCH")) for ln in lines)
-    return ToolResult(passed, "ise", out, "\n".join(lines[:11]) or out.strip()[-500:])
+    return simulate_netlist(build_dir, work, top, testbench, "ise", f"{top}_netlist.v",
+                            ["-s", "glbl", "-y", str(UNISIM_CACHE)])
 
 
 # -- timing: place and route + trce ---------------------------------------------------------

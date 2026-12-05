@@ -208,7 +208,7 @@ SYNTH_TARGETS = {
 }
 
 # Primitives worth reporting (everything else, e.g. IBUF/OBUF, is plumbing).
-_RESOURCE_RE = re.compile(r"^\s+(\d+)\s+(LUT\d|CARRY\d|MUXF\d|FD\w*|DSP\w*|RAMB\w*|DP16KD|PDPW16KD|SB_\w+|TRELLIS_\w+|LUT4|MULT\w*|INV|\$_\w+_)\s*$")
+_RESOURCE_RE = re.compile(r"^\s+(\d+)\s+(LUT\d|CARRY\d|CCU2C|MUXF\d|FD\w*|DSP\w*|RAMB\w*|DP16KD|PDPW16KD|SB_\w+|TRELLIS_\w+|LUT4|MULT\w*|INV|\$_\w+_)\s*$")
 
 
 def cell_counts(summary: str) -> dict[str, int]:
@@ -220,25 +220,33 @@ def cell_counts(summary: str) -> dict[str, int]:
     return cells
 
 
-# YoWASP Yosys 0.71 `synth_ice40` dies with "wasm trap: call stack exhausted" in its abc9 pass on a long combinational
-# carry path (about 400 chained carry cells: the restoring divider of a Float32).
+# YoWASP Yosys 0.71 `synth_ice40` and `synth_xilinx` die with "wasm trap: call stack exhausted" in its abc9 pass on a long combinational
+# carry path (about 400 chained carry cells: the restoring divider of a Float32; a wide grouped convolution).
 ABC9_CRASH = "call stack exhausted"
 
 
+# What synth_xilinx's `map_luts` step does, with the classic `abc` in place of `abc9` (which has no off switch).
+XILINX_CLASSIC_ABC = ("opt_expr -mux_undef -noclkinv; abc -luts 2:2,3,6:5; clean; xilinx_srl -fixed -minlen 3; "
+                      "techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6; xilinx_dffopt; "
+                      "opt_lut_ins -tech xilinx")
+
+
 def without_abc9(script: str) -> str:
-    """`script` with its `synth_ice40` run mapped to LUTs without abc9: `-noabc` (built-in mapping, same carry
+    """`script` with its `synth_xilinx` run given `-noabc9`, and its `synth_ice40` run mapped to LUTs without abc9: `-noabc` (built-in mapping, same carry
     chains), whose gates nextpnr would reject, are first mapped by a classic `abc -lut 4` between the two halves of
     the synthesis (split at its `map_luts` label). Used by `run_yosys` and by the generated iCE40 build script."""
+    script = re.sub(r"synth_xilinx([^;]*)", lambda m: f"synth_xilinx{m[1]} -run :map_luts; {XILINX_CLASSIC_ABC}; "
+                    f"synth_xilinx{m[1]} -run finalize:", script, count=1)
     return re.sub(r"synth_ice40([^;]*)", lambda m: f"synth_ice40 -noabc{m[1]} -run :map_luts; abc -lut 4; "
                   f"synth_ice40 -noabc{m[1]} -run map_luts:", script, count=1)
 
 
 def run_yosys(script: str, cwd: Path, log_name: str | None = None) -> tuple[int, str]:
-    """Run a Yosys `script` (logging to `log_name`, if given); a `synth_ice40` run that crashes in abc9 is repeated
-    without it (`without_abc9`)."""
+    """Run a Yosys `script` (logging to `log_name`, if given); a `synth_ice40` or `synth_xilinx` run that crashes in
+    abc9 is repeated without it (`without_abc9`)."""
     yosys = [*find_yosys(), "-q", *(["-l", log_name] if log_name else []), "-p"]
     code, out = _run([*yosys, script], cwd)
-    if code != 0 and ABC9_CRASH in out and "synth_ice40" in script:
+    if code != 0 and ABC9_CRASH in out and ("synth_ice40" in script or "synth_xilinx" in script):
         code, out = _run([*yosys, without_abc9(script)], cwd)
     return code, out
 

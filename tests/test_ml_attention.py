@@ -247,6 +247,202 @@ def test_onnx_attention_operator(causal, masked, tmp_path):
     _rtl(qm, tmp_path, rtl=causal)
 
 
+# -- Keras MultiHeadAttention, its TFLite export, and JAX / Flax-style attention -------------------------------------
+def _keras_model(heads, causal=True, cross=False):
+    """x -> MultiHeadAttention (random weights and biases) -> residual (-> LayerNorm) -> head, as a functional model."""
+    keras = pytest.importorskip("keras")
+    keras.utils.set_random_seed(0)
+    inp = keras.Input(shape=(T * D,))
+    x = keras.layers.Reshape((T, D))(inp)
+    mha = keras.layers.MultiHeadAttention(num_heads=heads, key_dim=D // heads)
+    if cross:
+        other = keras.layers.Dense(D)(x)
+        a = mha(x, other, key=keras.layers.Dense(D)(x))
+    else:
+        a = mha(x, x, use_causal_mask=causal)
+    for i, w in enumerate(mha.weights):
+        w.assign(np.random.RandomState(i).randn(*w.shape) * 0.5)
+    y = keras.layers.Add()([x, a])
+    y = keras.layers.LayerNormalization()(y)
+    return keras.Model(inp, keras.layers.Dense(CLASSES)(keras.layers.Flatten()(y)))
+
+
+@pytest.mark.parametrize("heads, causal, cross", [(2, True, False), (1, False, False), (2, False, True)])
+def test_keras_multi_head_attention(heads, causal, cross, tmp_path):
+    """Keras ``MultiHeadAttention`` (self attention with the causal mask, one head, cross attention with a key): the same
+    Q K^T / Softmax / V layers as the PyTorch layer; float import = Keras, int8 close, Python = IR (= RTL)."""
+    model, x = _keras_model(heads, causal, cross), _data()
+    qm = ml.from_keras(model, x)
+    soft = next(l for l in qm.float_graph.layers if type(l).__name__ == "Softmax")
+    assert (soft.mask is not None and np.broadcast_to(soft.mask, (heads, T, T)).sum() > 0) == causal
+    assert sum(type(l).__name__ == "MatMul" for l in qm.float_graph.layers) == 2
+    _agree(qm, lambda v: model.predict(v, verbose=0).astype(np.float64), x)
+    _rtl(qm, tmp_path, rtl=causal and heads == 2)
+
+
+def test_keras_attention_mask_tensor_is_refused():
+    keras = pytest.importorskip("keras")
+    inp = keras.Input(shape=(T * D,))
+    x = keras.layers.Reshape((T, D))(inp)
+    mask = keras.layers.Reshape((T, T))(keras.layers.Dense(T * T)(inp))
+    a = keras.layers.MultiHeadAttention(num_heads=2, key_dim=D // 2)(x, x, attention_mask=mask)
+    model = keras.Model(inp, keras.layers.Dense(CLASSES)(keras.layers.Flatten()(a)))
+    with pytest.raises(ml.UnsupportedLayer, match="MultiHeadAttention"):
+        ml.from_keras(model, _data())
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_tflite_export_of_keras_multi_head_attention(causal, tmp_path):
+    """The converter's BATCH_MATMUL / SOFTMAX / FULLY_CONNECTED pattern, with the causal mask as FILL, LOGICAL_AND and
+    SELECT_V2 of constants (an additive mask for the Softmax), and the LayerNormalization chain (MEAN, SQUARED_DIFFERENCE,
+    RSQRT ...) read as a LayerNorm layer."""
+    tf = pytest.importorskip("tensorflow")
+    model, x = _keras_model(2, causal), _data()
+    blob = tf.lite.TFLiteConverter.from_keras_model(model).convert()
+    qm = ml.from_tflite(blob, x)
+    soft = next(l for l in qm.float_graph.layers if type(l).__name__ == "Softmax")
+    assert (soft.mask is not None and np.broadcast_to(soft.mask, (2, T, T)).sum() > 0) == causal
+    assert not any(type(l).__name__ in ("Mul", "Add") and getattr(l, "const", None) is not None
+                   for l in qm.float_graph.layers)                          # biases, scale and mask are folded
+    assert sum(type(l).__name__ == "LayerNorm" for l in qm.float_graph.layers) == 1
+    _agree(qm, lambda v: model.predict(v, verbose=0).astype(np.float64), x)
+    _rtl(qm, tmp_path, rtl=causal)
+
+
+def _tflite_runner(blob):
+    """The TFLite interpreter as a function of a batch of float rows."""
+    tf = pytest.importorskip("tensorflow")
+    it = tf.lite.Interpreter(model_content=blob)
+    it.allocate_tensors()
+    i, o = it.get_input_details()[0]["index"], it.get_output_details()[0]["index"]
+    shape = tuple(it.get_input_details()[0]["shape"][1:])
+
+    def run(rows):
+        out = []
+        for row in rows:
+            it.set_tensor(i, row.reshape((1,) + shape).astype("float32"))
+            it.invoke()
+            out.append(it.get_tensor(o)[0].ravel())
+        return np.array(out, dtype=np.float64)
+    return run
+
+
+@pytest.mark.parametrize("kwargs", [{}, dict(epsilon=1e-3), dict(scale=False), dict(center=False, scale=False)])
+def test_tflite_keras_layer_normalization(kwargs, tmp_path):
+    """Keras ``LayerNormalization`` as the TFLite converter writes it (a chain of MEAN, NEG, SQUARED_DIFFERENCE, ADD epsilon,
+    RSQRT, MUL gamma, MUL, ADD beta) is one LayerNorm layer: float import = the TFLite interpreter, int8 close, Python = IR = RTL."""
+    keras = pytest.importorskip("keras")
+    tf = pytest.importorskip("tensorflow")
+    keras.utils.set_random_seed(1)
+    inp = keras.Input(shape=(T * D,))
+    norm = keras.layers.LayerNormalization(**kwargs)
+    y = norm(keras.layers.Reshape((T, D))(inp))
+    model = keras.Model(inp, keras.layers.Dense(CLASSES)(keras.layers.Flatten()(y)))
+    for i, w in enumerate(norm.weights):
+        w.assign(0.5 + np.random.RandomState(i).rand(*w.shape))
+    blob = tf.lite.TFLiteConverter.from_keras_model(model).convert()
+    x = _data()
+    qm = ml.from_tflite(blob, x)
+    norms = [l for l in qm.float_graph.layers if type(l).__name__ == "LayerNorm"]
+    assert len(norms) == 1 and norms[0].eps == pytest.approx(kwargs.get("epsilon", 1e-3))
+    _agree(qm, _tflite_runner(blob), x)
+    _rtl(qm, tmp_path, rtl=not kwargs)
+
+
+def _tf_function_blob(body):
+    """The TFLite file of ``body(tf, x)`` for x of shape (1, T, D) (the model input is the flat row): a plain TensorFlow function."""
+    tf = pytest.importorskip("tensorflow")
+    head = tf.constant(_weights()["w_head"].T, tf.float32)                 # the model needs a Dense layer
+    fn = tf.function(lambda v: tf.matmul(tf.reshape(body(tf, tf.reshape(v, [1, T, D])), [1, T * D]), head),
+                     input_signature=[tf.TensorSpec([1, T * D], tf.float32)])
+    return tf.lite.TFLiteConverter.from_concrete_functions([fn.get_concrete_function()]).convert()
+
+
+def test_tflite_layer_normalization_written_with_sub_and_mul():
+    """``(x - mean) * rsqrt(var + eps) * gamma + beta`` from SUB, MUL, MEAN and RSQRT (a function, not a Keras layer)."""
+    gamma, beta = 0.5 + np.random.RandomState(0).rand(D), np.random.RandomState(1).randn(D)
+
+    def body(tf, v):
+        d = v - tf.reduce_mean(v, axis=-1, keepdims=True)
+        var = tf.reduce_mean(d * d, axis=-1, keepdims=True)
+        return d * tf.math.rsqrt(var + 1e-5) * tf.constant(gamma, tf.float32) + tf.constant(beta, tf.float32)
+    blob = _tf_function_blob(body)
+    graph = ml.from_tflite(blob, _data()).float_graph
+    assert sum(type(l).__name__ == "LayerNorm" for l in graph.layers) == 1
+    x = _data(50)
+    assert np.allclose(graph.forward(x), _tflite_runner(blob)(x), atol=1e-4)
+
+
+@pytest.mark.parametrize("body", [
+    lambda tf, v: v * tf.math.rsqrt(tf.reduce_mean(v * v, axis=-1, keepdims=True) + 1e-5),           # RMS, not centred
+    lambda tf, v: (v - tf.reduce_mean(v, axis=1, keepdims=True)) * tf.math.rsqrt(
+        tf.reduce_mean(tf.math.squared_difference(v, tf.reduce_mean(v, axis=1, keepdims=True)), axis=1, keepdims=True) + 1e-5),
+    lambda tf, v: (v - tf.reduce_mean(v, axis=-1, keepdims=True)) * tf.math.rsqrt(
+        tf.reduce_mean(v * v, axis=-1, keepdims=True) + 1e-5),                                       # variance of x, not of x - mean
+], ids=["rms", "other_axis", "wrong_variance"])
+def test_tflite_chain_that_is_not_a_layer_norm_is_refused(body):
+    with pytest.raises(ml.UnsupportedLayer, match="not supported"):
+        ml.from_tflite(_tf_function_blob(body), _data())
+
+
+def _jax_attention(kind):
+    """x (N, T * D) -> attention (``kind``: "einsum" with the heads transposed in front, or the Flax
+    ``MultiHeadDotProductAttention`` einsums with DenseGeneral kernels (D, H, d) and the heads kept in place) -> head."""
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    p = {k: jnp.asarray(v, jnp.float32) for k, v in _weights().items()}
+    dk = D // HEADS
+    causal = jnp.tril(jnp.ones((T, T), bool))
+
+    def attn(p, x):
+        x = x.reshape(-1, T, D)
+        wq, wk, wv = (p["w_in"][i * D:(i + 1) * D].T for i in range(3))
+        bq, bk, bv = (p["b_in"][i * D:(i + 1) * D] for i in range(3))
+        if kind == "einsum":
+            heads = lambda t: t.reshape(-1, T, HEADS, dk).transpose(0, 2, 1, 3)           # noqa: E731
+            q, k, v = heads(x @ wq + bq), heads(x @ wk + bk), heads(x @ wv + bv)
+            s = jnp.where(causal, jnp.einsum("nhtd,nhsd->nhts", q, k) / jnp.sqrt(dk), -1e9)
+            o = jnp.einsum("nhts,nhsd->nhtd", jax.nn.softmax(s, axis=-1), v).transpose(0, 2, 1, 3).reshape(-1, T, D)
+            return o @ p["w_out"].T + p["b_out"]
+        proj = lambda w, b: jnp.einsum("btd,dhk->bthk", x, w.reshape(D, HEADS, dk)) + b.reshape(HEADS, dk)   # noqa: E731
+        q, k, v = proj(wq, bq) / jnp.sqrt(dk), proj(wk, bk), proj(wv, bv)
+        w = jnp.where(causal[None, None], jnp.einsum("bqhd,bkhd->bhqk", q, k), jnp.finfo(jnp.float32).min)
+        o = jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(w, axis=-1), v)
+        return jnp.einsum("bqhd,hdD->bqD", o, p["w_out"].T.reshape(HEADS, dk, D)) + p["b_out"]
+
+    def model(p, x):
+        x3 = x.reshape(-1, T, D)
+        return (x3 + attn(p, x)).reshape(-1, T * D) @ p["w_head"].T + p["b_head"]
+    return model, p
+
+
+@pytest.mark.parametrize("kind", ["einsum", "flax"])
+def test_jax_attention(kind, tmp_path):
+    """Attention written with ``jnp.einsum`` (batched dot_general with the heads on any axis, DenseGeneral kernels,
+    ``jnp.where`` mask, ``jax.nn.softmax``, scale of the scores or of the queries): the same layers as the other front ends."""
+    fn, p = _jax_attention(kind)
+    x = _data().astype(np.float32)
+    qm = ml.from_jax(fn, p, x)
+    soft = next(l for l in qm.float_graph.layers if type(l).__name__ == "Softmax")
+    assert soft.mask is not None and np.broadcast_to(soft.mask, (HEADS, T, T)).sum() == HEADS * T * (T - 1) // 2
+    assert sum(type(l).__name__ == "MatMul" for l in qm.float_graph.layers) == 2
+    assert not any(type(l).__name__ == "Activation" for l in qm.float_graph.layers)     # no table for the scale
+    _agree(qm, lambda v: np.asarray(fn(p, v.astype(np.float32)), dtype=np.float64), x)
+    _rtl(qm, tmp_path, rtl=kind == "flax")
+
+
+def test_jax_dot_product_attention_primitive_is_refused():
+    """``jax.nn.dot_product_attention`` (grouped heads with unit axes in a 5-D dot_general) is named, not guessed."""
+    jax = pytest.importorskip("jax")
+
+    def fn(p, x):
+        q = x.reshape(-1, T, HEADS, D // HEADS)
+        return jax.nn.dot_product_attention(q, q, q).reshape(-1, T * D)
+
+    with pytest.raises(ml.UnsupportedLayer, match="dot_general of two activations"):
+        ml.from_jax(fn, {}, _data().astype(np.float32))
+
+
 def test_unsupported_attention_forms_are_refused():
     torch = pytest.importorskip("torch")
 
@@ -369,5 +565,5 @@ def test_board_transformer_passes_the_board_level_uart_simulation(tmp_path, boar
     board, path = board_transformer
     assert main([str(path), "--board", board, "--sim", "--quick", "-o", str(tmp_path)]) == 0
     out = capsys.readouterr().out
-    assert re.search(r"fit: \S+: about \d+ of \d+ LUTs", out) and "does not fit" not in out
+    assert re.search(r"fit: .+?: about [\d,]+ of [\d,]+ LUTs", out) and "does not fit" not in out
     assert re.search(r"board simulation \((verilator|iverilog), UART at \d+ baud\): PASS", out), out[-1500:]

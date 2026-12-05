@@ -123,10 +123,6 @@ def test_tflite_errors():
     keras.utils.set_random_seed(0)
     tanh = keras.Sequential([keras.Input(shape=(4,)), keras.layers.Dense(4, activation="tanh")])
     assert isinstance(ml.from_tflite(_convert(tanh, (4,)), x).stages[-1], ml.QLut)      # TANH is a table, also last
-    depthwise = keras.Sequential([keras.Input(shape=(6, 6, 1)), keras.layers.DepthwiseConv2D(3), keras.layers.Flatten(),
-                                  keras.layers.Dense(2)])
-    with pytest.raises(ml.UnsupportedLayer, match="DEPTHWISE_CONV_2D"):
-        ml.from_tflite(_convert(depthwise, (6, 6, 1)), _data((6, 6, 1)))
     two_channels = keras.Sequential([keras.Input(shape=(6, 6, 2)), keras.layers.Conv2D(1, 3), keras.layers.Flatten(),
                                      keras.layers.Dense(2)])
     with pytest.raises(ml.UnsupportedLayer, match="channels"):

@@ -602,6 +602,49 @@ class Board:
             raise LinkError("the board's external memory does not hold the weight image: the read-back CRC differs "
                             f"(identity status {ident['status']:#04x}; is the SDRAM wired and initialised?)")
 
+    # -- tables loaded at run time -------------------------------------------------
+    def load_tables(self, tables: dict[str, list[int]]):
+        """Write the words of run-time tables (docs/BOARDS.md, "Weights loaded at run time"): `tables` maps a table's name
+        (``layout["tables"]["list"]``) to its words, which must be the table's whole depth, each within its type.
+
+        One table-write frame per word (an ordinary link frame, CRC and tag as every frame; the call layout plus the layout's
+        ``ld_bit``), in chunks of `window` frames each ended by a PING (the board answers a write with nothing, the PING is
+        the barrier that says the chunk was consumed).  The design must be idle: no call is in flight (the loads wait for the
+        calls before them in the input FIFO, but a call after a load may overtake nothing).  The board's CRC error counter
+        must stay put: a dropped frame is a missing word, so the whole load is repeated (writes are idempotent)."""
+        t = self.lay.get("tables")
+        if t is None:
+            raise TypeError(f"{self.lay.get('top')} has no run-time tables (compile it with runtime weights)")
+        known = {e["name"]: i for i, e in enumerate(t["list"])}
+        if set(tables) - set(known):
+            raise ValueError(f"unknown table(s) {sorted(set(tables) - set(known))}; the design has {sorted(known)}")
+        nin, ma = self.lay["in_bytes"], t["data_bits"]
+        mw = ma + t["addr_bits"]
+        frames = []
+        for name, words in tables.items():
+            e, k = t["list"][known[name]], known[name]
+            if len(words) != e["depth"]:
+                raise ValueError(f"table {name}: {len(words)} words, the design has {e['depth']}")
+            lo, hi = (-(1 << e["width"] - 1), (1 << e["width"] - 1) - 1) if e["signed"] else (0, (1 << e["width"]) - 1)
+            bad = next((v for v in words if not lo <= v <= hi), None)
+            if bad is not None:
+                raise ValueError(f"table {name}: the value {bad} does not fit the design's {'SInt' if e['signed'] else 'UInt'}"
+                                 f"[{e['width']}] words ({lo}..{hi}): the bitstream was built for smaller ones")
+            frames += [(1 << t["ld_bit"]) | (k << mw) | (a << ma) | (int(v) & ((1 << e["width"]) - 1))
+                       for a, v in enumerate(words)]
+        frames = [protocol.frame(0x80 | (i % protocol.MAX_TAGS), w.to_bytes(nin, "little")) for i, w in enumerate(frames)]
+
+        def once():
+            before = self.identify()["crc_errors"]        # a barrier, too
+            window = max(1, self.window)
+            for i in range(0, len(frames), window):
+                self.ser.write(b"".join(frames[i:i + window]) + bytes([protocol.CMD_PING]))
+                self._await_pong()
+            after = self.identify()["crc_errors"]
+            if after != before:
+                raise LinkCrcError(f"the board dropped {after - before} table-write frame(s) for a bad CRC: the load is repeated")
+        self._with_retries(once, lambda: 0)
+
     def _await_pong(self):
         """Wait for the answer to one PING (a barrier: the frames before it were consumed), skipping stale ones."""
         budget = max(self._silence_budget(), 1.0)
@@ -757,9 +800,9 @@ class GoldenResult:
     seconds: float
 
 
-def check_golden(board: "Board", lay: dict, base: Path, limit: int = 2000) -> GoldenResult:
-    """Run (at most `limit` of) the design's golden vectors, files in `base`, through `board` and compare."""
-    vectors = read_golden(base / lay["golden_vectors"], lay)
+def check_golden(board: "Board", lay: dict, base: Path, limit: int = 2000, vectors_file: Path | None = None) -> GoldenResult:
+    """Run (at most `limit` of) the design's golden vectors, files in `base` (or `vectors_file`), through `board` and compare."""
+    vectors = read_golden(vectors_file or base / lay["golden_vectors"], lay)
     step = max(1, len(vectors) // limit)
     vectors = vectors[::step][:limit]
     start = time.perf_counter()
@@ -781,6 +824,11 @@ def main(argv=None) -> int:
     p.add_argument("--load", type=Path, metavar="BIN", help="first load this bitstream into the FPGA (RAM: temporary)")
     p.add_argument("--flash", action="store_true", help="with --load: write SPI flash instead (persists across power cycles)")
     p.add_argument("--limit", type=int, default=2000, help="max golden vectors to check (default 2000)")
+    p.add_argument("--tables", type=Path, metavar="JSON",
+                   help="designs with run-time tables (weights loaded at run time): write these table words (name -> words, "
+                        "e.g. another network's <name>_tables.json) over the link before the check; default: the layout's own")
+    p.add_argument("--vectors", type=Path, metavar="HEX",
+                   help="check these golden vectors instead of the layout's (the other network's <name>_vectors.hex)")
     p.add_argument("--window", type=int, help="max frames in flight (default: the layout's fifo_depth)")
     p.add_argument("--source", type=Path, help="with --port sim: the Python source of the design")
     p.add_argument("--identify", action="store_true", help="only ask the board which design it holds")
@@ -860,7 +908,13 @@ def _exercise(p, args, lay, board) -> int:
         shown = [show(v, f) for v, f in zip(result, lay["outputs"])]
         print(shown[0] if len(shown) == 1 else "(" + ", ".join(shown) + ")")
         return 0
-    r = check_golden(board, lay, args.layout.parent, args.limit)
+    if lay.get("tables"):       # weights loaded at run time: the network to check is written first (default: the layout's)
+        words = args.tables or args.layout.parent / lay["tables"]["words"]
+        print(f"loading the tables of {words.name} ...", flush=True)
+        board.load_tables(json.loads(words.read_text()))
+    elif args.tables:
+        p.error("--tables: this design has no run-time tables")
+    r = check_golden(board, lay, args.layout.parent, args.limit, args.vectors)
     for ins, got, expected in r.mismatches:
         print(f"MISMATCH {lay['top']}{ins}: board {got}, Python {expected}")
     status = "PASS" if r.errors == 0 else "FAIL"

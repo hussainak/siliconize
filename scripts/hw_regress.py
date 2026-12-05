@@ -60,6 +60,21 @@ def riscv_source() -> Path:
     return out
 
 
+def float_ml_model(name: str, weight_format: str = "float16"):
+    """The model of the regression design `float16` (Dense, ReLU, Dense) or `float16_norm` (with a LayerNorm and a Softmax
+    output, both as loops, M14.15); also the data of the float cost fit (scripts/fit_float_cost.py), in any format."""
+    import numpy as np
+
+    import siliconize.ml as ml
+
+    rng = np.random.RandomState(7)
+    dense = lambda n_out, n_in: ml.Dense(rng.randn(n_out, n_in) * 0.5, rng.randn(n_out) * 0.3)  # noqa: E731
+    layers = [dense(8, 4), ml.ReLU(), dense(3, 8)]
+    if name == "float16_norm":
+        layers = [dense(8, 4), ml.LayerNorm(0.5 + rng.rand(8), 0.2 * rng.randn(8), 1e-5), ml.ReLU(), dense(3, 8), ml.Softmax()]
+    return ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_format=weight_format)
+
+
 def ml_source(name: str) -> Path:
     """A small model of the 0.2.0 operators, written as a generated module (deterministic weights): `nonlinear` is
     Dense, GELU table, Dense, LayerNorm, ReLU, Dense, Softmax; `int4` is 4-bit weights with a sigmoid table; `float16` /
@@ -67,30 +82,52 @@ def ml_source(name: str) -> Path:
     import numpy as np
 
     import siliconize.ml as ml
+    from siliconize.ml import layout
 
+    device = layout.board_device(BOARD)       # every model is laid out for the board being built (the layout choice)
     rng = np.random.RandomState(7)
     dense = lambda n_out, n_in: ml.Dense(rng.randn(n_out, n_in) * 0.5, rng.randn(n_out) * 0.3)  # noqa: E731
     if name == "nonlinear":
         layers = [dense(8, 4), ml.Activation("gelu"), dense(3, 8)]
-        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+        qm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4))
     elif name == "softmax":
         layers = [dense(3, 4), ml.Softmax()]
-        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+        qm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4))
     elif name == "layernorm":
         layers = [dense(4, 4), ml.LayerNorm(0.5 + rng.rand(4), 0.2 * rng.randn(4), 1e-5), ml.ReLU(), dense(3, 4)]
-        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4)), {}
+        qm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4))
+    elif name == "conv_grouped":         # a grouped, then a strided depthwise convolution (M16.5)
+        layers = [ml.Conv2D(rng.randn(6, 2, 3, 3) * 0.5, rng.randn(6) * 0.2, padding=1, groups=2), ml.ReLU(),
+                  ml.Conv2D(rng.randn(6, 1, 3, 3) * 0.5, rng.randn(6) * 0.2, stride=2, padding=1, groups=6), ml.ReLU(),
+                  ml.Flatten(), dense(3, 6 * 2 * 2)]
+        qm = ml.from_graph(ml.ModelGraph(layers, 4 * 4 * 4, in_shape=(4, 4, 4)), rng.randn(300, 4 * 4 * 4))
+    elif name == "conv_dilated":         # 3x3 taps two apart (padded), then 2x2 taps with dilation (1, 2) (M16.5)
+        layers = [ml.Conv2D(rng.randn(3, 2, 3, 3) * 0.5, rng.randn(3) * 0.2, padding=2, dilation=2), ml.ReLU(),
+                  ml.Conv2D(rng.randn(2, 3, 2, 2) * 0.5, rng.randn(2) * 0.2, dilation=(1, 2)), ml.ReLU(),
+                  ml.Flatten(), dense(3, 2 * 4 * 3)]
+        qm = ml.from_graph(ml.ModelGraph(layers, 2 * 5 * 5, in_shape=(2, 5, 5)), rng.randn(300, 2 * 5 * 5))
+    elif name == "groupnorm":            # Conv2D, GroupNorm over 2 groups (a LayerNorm per group), ReLU, MaxPool, Dense (M16.5)
+        layers = [ml.Conv2D(rng.randn(4, 2, 3, 3) * 0.5, rng.randn(4) * 0.3, padding=1),
+                  ml.GroupNorm(2, 0.5 + rng.rand(4), 0.3 * rng.randn(4), 1e-5), ml.ReLU(), ml.MaxPool(2), ml.Flatten(),
+                  dense(3, 4 * 2 * 2)]
+        qm = ml.from_graph(ml.ModelGraph(layers, 2 * 4 * 4, in_shape=(2, 4, 4)), rng.randn(300, 2 * 4 * 4))
+    elif name == "bilstm":               # a bidirectional LSTM over 8 steps of 1 feature, then Dense on both final states (M16.5)
+        steps, hid = 8, 4
+        cell = lambda: ml.LSTM(rng.randn(4 * hid, 1) * 0.8, rng.randn(4 * hid, hid) * 0.8, rng.randn(4 * hid) * 0.4,  # noqa: E731
+                               rng.randn(4 * hid) * 0.4, steps=steps)
+        layers = [ml.Bidirectional(cell(), cell()), dense(3, 2 * hid)]
+        qm = ml.from_graph(ml.ModelGraph(layers, steps), rng.randn(300, steps))
+    elif name in ("runtime_a", "runtime_b"):     # two networks of one shape, weights loaded at run time (M16.6)
+        rng = np.random.RandomState(11 if name == "runtime_a" else 12)
+        dense = lambda n_out, n_in: ml.Dense(rng.randn(n_out, n_in) * 0.5, rng.randn(n_out) * 0.3)  # noqa: E731
+        qm = ml.from_graph(ml.ModelGraph([dense(16, 8), ml.ReLU(), dense(4, 16)], 8), rng.randn(300, 8))
+        return qm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", runtime_weights=True)
     elif name in ("float16", "float16_norm"):
-        from siliconize.ml import layout
-        layers = [dense(8, 4), ml.ReLU(), dense(3, 8)]
-        if name == "float16_norm":      # LayerNorm and a Softmax output (probabilities), both as loops (M14.15)
-            layers = [dense(8, 4), ml.LayerNorm(0.5 + rng.rand(8), 0.2 * rng.randn(8), 1e-5), ml.ReLU(), dense(3, 8),
-                      ml.Softmax()]
-        fm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_format="float16")
-        return fm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", device=layout.board_device(BOARD))
+        return float_ml_model(name).write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", device=device)
     else:
         layers = [dense(16, 4), ml.Activation("sigmoid"), dense(3, 16)]
-        qm, kw = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_bits=4), {}
-    return qm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", **kw)
+        qm = ml.from_graph(ml.ModelGraph(layers, 4), rng.randn(300, 4), weight_bits=4)
+    return qm.write(BUILD / "ml_src" / f"ml_{name}.py", f"ml_{name}", board=boards.get(BOARD))
 
 
 def ml_example(script: str) -> Path:
@@ -117,6 +154,10 @@ DESIGNS = {
     "gcd": ("examples/gcd.py", None, []),
     # two hardware functions in ONE board design (M15.1): one core each, the function select in the call frame
     "bundle_add_gcd": ("tests/bundle_programs.py", None, ["--bundle"]),
+    # functions without parameters (M16.2): an empty call frame, a loop (FSM) with no arguments, one with arguments
+    "bundle_noparam": ("tests/noparam_programs.py", None, ["--bundle"]),
+    # streams and functions of numbers in one board design (M16.2): the link in stream mode, one stream at a time
+    "bundle_streams": ("tests/stream_bundle_programs.py", None, ["--bundle"]),
     "float_axpy": ("examples/float_axpy.py", None, []),         # Float32 a * x + y (IEEE, M14)
     "float_newton": ("examples/float_newton.py", None, []),     # Float32 Newton sqrt in a while loop (M14.6)
     "float_moving_average": ("examples/float_moving_average.py", None, []),  # Float32 stream, multi-cycle update (M14.10)
@@ -128,6 +169,11 @@ DESIGNS = {
     # pipelining
     "div_var_50mhz": ("tests/programs.py", "div_var", []),             # pipelined for the board clock
     "div_wide_50mhz": ("tests/programs.py", "div_wide", []),
+    # RAM address analysis in the modulo scheduler (M16.7): ram_stride and ram_scan overlap their iterations (II 2 -> 1),
+    # ram_alias keeps the order of its data-dependent read-modify-write (a histogram)
+    "ram_stride": ("tests/modulo_programs.py", "ram_stride", []),
+    "ram_scan": ("tests/modulo_programs.py", "ram_scan", []),
+    "ram_alias": ("tests/modulo_programs.py", "ram_alias", []),
     # scheduling
     "mlp_shared": ("tests/sched_programs.py", "mlp_shared", []),       # 4 shared multipliers
     "mlp_fit": ("tests/sched_programs.py", "mlp", []),               # shares multipliers to fit the 16 DSPs
@@ -168,6 +214,9 @@ DESIGNS = {
     "numpy_matvec": ("examples/numpy_dot.py", "matvec", []),
     "numpy_dot_wrapping": ("examples/numpy_dot.py", "dot_wrapping", []),   # int8 accumulation wraps, as in NumPy
     "numpy_saturate": ("examples/numpy_saturate.py", None, []),
+    # NumPy values in while loops (M16.2): scalars of two dtypes; a uint8 array updated element by element
+    "numpy_loop_mix": ("tests/numpy_loop_programs.py", "numpy_loop_mix", []),
+    "numpy_loop_lfsr": ("tests/numpy_loop_programs.py", "lfsr_block", []),
     # trained models (examples/ml: int8 Iris 4->8->3 classifiers from PyTorch, Keras, JAX, an ONNX file and a TFLite file)
     **{f"iris_{fw}": (f"examples/ml/iris_{fw}_fpga.py", f"iris_{fw}", [])
        for fw in ("torch", "keras", "jax", "onnx", "sklearn", "tflite")},
@@ -182,9 +231,21 @@ DESIGNS = {
     "ml_softmax": (lambda: ml_source("softmax"), "ml_softmax", []),
     "ml_layernorm": (lambda: ml_source("layernorm"), "ml_layernorm", []),
     "ml_int4_sigmoid": (lambda: ml_source("int4"), "ml_int4", []),
+    # M16.5 layers: grouped + depthwise, dilated convolutions, GroupNorm, a bidirectional LSTM
+    "ml_conv_grouped": (lambda: ml_source("conv_grouped"), "ml_conv_grouped", []),
+    "ml_conv_dilated": (lambda: ml_source("conv_dilated"), "ml_conv_dilated", []),
+    "ml_groupnorm": (lambda: ml_source("groupnorm"), "ml_groupnorm", []),
+    "ml_bilstm": (lambda: ml_source("bilstm"), "ml_bilstm", []),
+    # weights loaded at run time (M16.6): one bitstream, two networks of one shape; both are written over the link and checked
+    "ml_runtime_weights": (lambda: ml_source("runtime_a"), "ml_runtime_a", []),
     # a random forest (5 trees of depth 3) on Iris: integer comparators, no multipliers
     "iris_forest": ("examples/ml/iris_forest_fpga.py", "iris_forest", []),
 }
+
+
+# Designs whose weights are loaded at run time: the second network of the same shape (its module is compiled for its golden
+# vectors and table words; it is never built: the first network's bitstream runs it).
+SECOND_NETWORK = {"ml_runtime_weights": (lambda: ml_source("runtime_b"), "ml_runtime_b")}
 
 
 def run(cmd, cwd=ROOT, timeout=3600):
@@ -213,15 +274,28 @@ def prepare(name, source, top, flags) -> dict:
     code, log = run(cmd)
     res = {"design": name, "target": BOARD, "sim": last(log, r"^simulation"), "board_sim": last(log, r"^board simulation")}
     if code != 0:
+        refusal = last(log, r"^error: .* does not fit ")
+        if refusal and any(out.glob("*.v")):      # a valid result: the Verilog is written, the board is too small
+            res["status"] = f"does not fit {BOARD}"
+            res["log"] = refusal
+            return res
         res["status"] = "FAIL (compile/simulation)"
         res["log"] = log[-2000:]
         return res
 
+    if name in SECOND_NETWORK:
+        second, top2 = SECOND_NETWORK[name]
+        code, log = run([PY, "-m", "siliconize", second(), "--board", BOARD, "-o", str(BUILD / f"{name}_b"), "--sim", "--top", top2])
+        if code != 0:
+            res["status"], res["log"] = "FAIL (compile/simulation of the second network)", log[-2000:]
+            return res
     spec = boards.get(BOARD)
     r, cached = flows.run_flow_cached(out, spec, FLOW, CACHE)
     if not r.ok:
-        res["status"] = f"FAIL ({FLOW} build)"
-        res["log"] = r.log[-2000:]
+        too_big = last(r.log, r"Can't fit design in device|design is too large to fit|OVERMAPPED|Design contains .* blocks of type")
+        res["status"] = f"does not fit {BOARD}" if too_big else f"FAIL ({FLOW} build)"
+        res["log"] = (f"{too_big} (fit: not verified: no enforced fit estimate for this family, the layout is the formula's choice)"
+                      if too_big else r.log[-2000:])
         return res
     res["build"] = "cached" if cached else "built"
     res.update(bitstream=str(r.bitstream), timing=r.timing, fmax=None if r.fmax_mhz is None else round(r.fmax_mhz, 1),
@@ -241,6 +315,14 @@ def board_check(res: dict) -> dict:
     m = re.search(r"(\d+) link retries", res["board"])      # flakiness of the link (CRC-checked since protocol 3)
     res["retries"] = m.group(1) if m else "?"
     board_ok = code == 0 and res["board"].startswith("PASS")
+    if board_ok and res["design"] in SECOND_NETWORK:     # the second network of the same shape, written over the link
+        other = BUILD / f"{res['design']}_b"
+        tables, vectors = next(other.glob("*_tables.json")), next(other.glob("*_vectors.hex"))
+        code2, log2 = run([PY, "-m", "siliconize.host", str(layout), "--port", PORT, "--tables", str(tables),
+                           "--vectors", str(vectors), "--limit", "100000"], timeout=1800)
+        res["board"] += " | second network: " + (last(log2, r"^(PASS|FAIL|MISMATCH|LinkTimeout|Traceback|error:)") or log2.strip()[-200:])
+        board_ok = code2 == 0 and "second network: PASS" in res["board"]
+        log += log2
     if not board_ok:
         res["board_log"] = log[-3000:]          # the whole error (a traceback's first line says nothing)
     if board_ok and res["timing"] == "met":
@@ -322,8 +404,11 @@ def main() -> int:
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     (BUILD / "HW_RESULTS.md").write_text(table(spec, all_results, commit, stamp))
     (BUILD / "results.json").write_text(json.dumps(all_results, indent=2))
-    failed = [r["design"] for r in results if not r["status"].startswith(("PASS", "built"))]
-    print(f"\n{len(results) - len(failed)}/{len(results)} OK" + (f"; FAILED: {', '.join(failed)}" if failed else ""))
+    failed = [r["design"] for r in results if not r["status"].startswith(("PASS", "built", "does not fit"))]
+    too_big = [r["design"] for r in results if r["status"].startswith("does not fit")]
+    print(f"\n{len(results) - len(failed) - len(too_big)}/{len(results)} OK"
+          + (f"; DOES NOT FIT {BOARD} (Verilog written, see the message above): {', '.join(too_big)}" if too_big else "")
+          + (f"; FAILED: {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0
 
 

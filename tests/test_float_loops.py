@@ -6,6 +6,8 @@ Every design is checked Python = float-level IR = integer IR = Verilator RTL (li
 through the board-level UART simulation.  Python (the function run on FloatValue arguments / streams) is the golden model.
 """
 
+from pathlib import Path
+
 import pytest
 
 from siliconize import steps
@@ -18,7 +20,7 @@ from .helpers import HERE, check_rtl, needs_sim, sim_cache, write_design  # noqa
 
 PROGRAMS = HERE / "float_loop_programs.py"
 LOOPS = ["newton_sqrt", "newton_recip", "accumulate_until", "halvings", "products", "list_loop", "list_carry",
-         "compare_loop", "convert_loop", "sqrt_loop", "divide_loop"]
+         "compare_loop", "convert_loop", "sqrt_loop", "divide_loop", "big_list_loop"]
 STREAMS = ["float_running_sum", "scale_offset", "ema"]
 
 
@@ -290,3 +292,58 @@ def test_cycle_level_float_arithmetic(tmp_path):
 
     args = [str(PROGRAMS), "-o", str(tmp_path), "--sim", "--lint", "--top", "pulse_total"]
     assert main(args) == 0
+
+
+# -- the output does not depend on what was compiled before ------------------------------------------------------
+
+def test_a_design_compiles_to_the_same_verilog_after_another_in_one_process(tmp_path):
+    """A shared float unit's pipelined module is cached per format and clock and shared by every design that uses it
+    (the Studio server and the snapshot script compile many designs in one process): its names must not depend on the
+    designs compiled before (an earlier design left `advance` taken, the next one got `advance_1`)."""
+    import os
+    import subprocess
+    import sys
+
+    import siliconize
+
+    env = dict(os.environ, PYTHONPATH=str(Path(siliconize.__file__).parent.parent))
+    code = ("import sys; from siliconize.frontend import compile_file; from siliconize.verilog import emit_verilog; "
+            "names = sys.argv[2:]; "
+            "[emit_verilog(compile_file(sys.argv[1], n, dict(clock=50))[0]) for n in names[:-1]]; "
+            "g, _ = compile_file(sys.argv[1], names[-1], dict(clock=50)); print(emit_verilog(g))")
+
+    def verilog(*tops):
+        r = subprocess.run([sys.executable, "-c", code, str(PROGRAMS), *tops], capture_output=True, text=True,
+                           cwd=tmp_path, env=env)
+        assert r.returncode == 0, r.stderr[-2000:]
+        return r.stdout
+
+    alone = verilog("convert_loop")
+    assert "advance_1" not in alone
+    assert verilog("newton_sqrt", "convert_loop") == alone
+
+
+def test_counters_that_index_a_float_list_keep_their_range(tmp_path):
+    """A float accumulator and a float output list with integer counters clamped by max(min(...)) (the folded dense loop
+    of the float models, `_frows`, one row of 48 outputs): the range analysis must still bound every counter by its clamp. The float
+    registers are fixed to their whole range, but the ascent rounds are still sized by them (the counters climb one step
+    per round): with fewer rounds `o` was widened to 2**512 and `biases[o]` failed its index proof."""
+    import inspect
+
+    from siliconize.ml.folded import _frows
+
+    src = tmp_path / "rows.py"
+    src.write_text("from siliconize import *\n\n" + inspect.getsource(_frows) + '''
+
+BIASES = [Float16(0.5 * (i % 7)) for i in range(48)]
+WEIGHTS = [Float16(0.25 * (i % 5)) for i in range(48 * 3)]   # (48 outputs of 3 inputs)
+
+
+def rows(x: Array[Float16, 3]) -> Float16:
+    y = _frows(x, WEIGHTS, BIASES, Float16(0.0), False, 1, 3, 48)
+    return y[47]
+''')
+    graph, _ = compile_file(src, "rows")
+    ranges = {r.name: (r.lo, r.hi) for s in graph.stages for r in s.regs}
+    for name in ("o_q", "k_q", "q_q"):
+        assert name in ranges and ranges[name][1] < 64, ranges

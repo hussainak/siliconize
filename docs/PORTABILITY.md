@@ -16,13 +16,15 @@ From the command line:
     python -m siliconize design.py --portability                # subset lint + every front end
     python -m siliconize design.py --netlist yosys-<family>     # e.g. yosys-xc7, yosys-ice40up, yosys-cyclonev
     python -m siliconize design.py --netlist ise                # Xilinx XST (ISE 14.7 in Docker)
+    python -m siliconize design.py --netlist quartus            # Intel Quartus synthesis (MAX 10), Intel's cell models
 
 ## The three layers of evidence
 
 1. **Portable subset (static lint).** `siliconize.portability.lint_portable` checks the generated
-   text against the rules below. It runs on **every** design in the test suite (68 designs:
-   `tests/programs.py`, `tests/seq_programs.py`, `tests/fixed_programs.py` and `examples/`).
-2. **Every available front end, strictest mode.** The same 68 designs are parsed and
+   text against the rules below. It runs on **every** design in the test suite (108 designs:
+   `tests/programs.py`, `tests/seq_programs.py`, `tests/fixed_programs.py`, `tests/sched_programs.py` and five
+   reference examples).
+2. **Every available front end, strictest mode.** The same 108 designs are parsed and
    elaborated by:
    * Verilator `--lint-only -Wall --default-language 1364-2001` (no warnings allowed);
    * Icarus Verilog `-g2001 -Wall` (no warnings allowed);
@@ -132,15 +134,15 @@ any of them.
 
 ## What is NOT verified
 
-* **Vendor synthesizers other than XST are not installed here:** AMD Vivado, Intel Quartus
-  Prime, Lattice Diamond and Radiant, Gowin EDA, Microchip Libero SoC, Efinix Efinity. For
+* **Vendor synthesizers other than XST, Vivado (Artix-7) and Quartus Prime (MAX 10) are not installed here:**
+  Lattice Diamond and Radiant, Gowin EDA, Microchip Libero SoC, Efinix Efinity. For
   their families we verified the *Yosys* mapping onto the same primitives, not what the
   vendor tool builds. The portable-subset rules are what makes the vendor tools likely to
   agree; the XST case shows that a vendor tool can still get valid Verilog wrong, so each
-  vendor flow should get a netlist check (as `--netlist ise` does) when its tool is available.
+  vendor flow should get a netlist check (as `--netlist ise` and `--netlist quartus` do) when its tool is available.
 * **No timing.** These are zero-delay functional simulations. Timing closure is checked separately (docs/TIMING.md).
-* **Place and route and bitstreams** were not run (no nextpnr runs; only the reference board has been
-  tested on silicon).
+* **Place and route and bitstreams.** Bitstreams for iCE40, ECP5 and Gowin boards are built with nextpnr
+  (`tests/test_boards.py`) but not loaded on hardware; only the reference board (Mojo V3) has been tested on silicon.
 * **Yosys cell models are themselves only models.** We found and corrected two wrong ones
   (below); others may be wrong in ways these designs do not exercise. The XST check uses the
   vendor's own UNISIM models, the strongest evidence here.

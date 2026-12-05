@@ -216,7 +216,7 @@ _EXTRA_GRAPH = ((_ROWS, lambda s: isinstance(s, QDense) and s.rows > 1),
           (_EMBED, lambda s: isinstance(s, QEmbed)))
 
 
-def _helpers(q: QuantizedModel, ram: frozenset = frozenset()) -> str:
+def _helpers(q: QuantizedModel, ram: frozenset = frozenset(), runtime: bool = False) -> str:
     """The hardware helper functions of the generated module (all inlined by siliconize)."""
     from . import folded as loops
 
@@ -231,7 +231,9 @@ def _helpers(q: QuantizedModel, ram: frozenset = frozenset()) -> str:
                          (loops._embed_loop, lambda s: isinstance(s, QEmbed))):
         if any(needed(s) and id(s) in ram for s in q.stages):
             extras.append(inspect.getsource(loop))
-    if any(isinstance(s, QDense) and id(s) in ram for s in q.stages):
+    if runtime:
+        extras.append(inspect.getsource(loops._dense_rom_rt))
+    elif any(isinstance(s, QDense) and id(s) in ram for s in q.stages):
         extras.append(inspect.getsource(loops._dense_rom))
     if any(isinstance(s, QMatMul) and id(s) in ram for s in q.stages):
         extras.append(inspect.getsource(loops._matmul_rom))
@@ -464,6 +466,60 @@ def _dense_ram_stage(q: QuantizedModel, stage, k: int, var: str, lines: list, bo
     return new
 
 
+def rt_table_words(stage, k: int) -> dict[str, list[int]]:
+    """The run-time tables of Dense layer `k` (`_dense_rt_stage`) with the words this network puts in them: the weights
+    (row-major), the int32 biases and, in a hidden layer, the multipliers M0 and the shifts n - 1 of the requantization."""
+    t = {f"L{k}_WEIGHTS": [int(w) for row in stage.weight for w in row], f"L{k}_BIASES": [int(b) for b in stage.bias]}
+    if stage.requant is not None:
+        t[f"L{k}_MULTIPLIERS"] = [m for m, _ in stage.requant]
+        t[f"L{k}_SHIFTS"] = [n - 1 for _, n in stage.requant]
+    return t
+
+
+def runtime_tables(q: QuantizedModel) -> dict[str, list[int]]:
+    """Every run-time table of the model's module (``runtime_weights=True``) and its words, in the module's order."""
+    out, k = {}, 0
+    for stage in q.stages:
+        if not isinstance(stage, QDense):
+            raise ValueError("runtime_weights: only models of Dense layers can load their weights at run time so far "
+                             f"(found {type(stage).__name__[1:]})")
+        out.update(rt_table_words(stage, k))
+        k += 1
+    return out
+
+
+def _dense_rt_stage(q: QuantizedModel, stage, k: int, var: str, lines: list, body: list, tables: dict) -> str:
+    """A Dense layer whose weights, biases and requantization are tables loaded at run time: one `_dense_rom_rt` loop.
+    The tables' words in the module are this network's (the Python model and the power-up values of the RAMs);
+    `tables` collects their types for the module's ``RUNTIME_TABLES``."""
+    p, new = f"L{k}", f"h{k}"
+    is_out = stage.requant is None
+    rows = f" per row of {stage.rows}" if stage.rows > 1 else ""
+    lines.append(f"# Layer {k}: Dense({stage.in_features} -> {stage.out_features}){rows}" + (" + ReLU" if stage.relu else "")
+                 + ", weights loaded at run time (block RAM, one multiply-accumulate per cycle)"
+                 + (", output layer: int32 accumulators are the logits" if is_out else
+                    f", requantized to int8 (one step = {stage.out_scale:.6g})"))
+    words = rt_table_words(stage, k)
+    lines.append(_fmt_table(f"{p}_WEIGHTS", words[f"{p}_WEIGHTS"]))
+    lines.append(_fmt_list(f"{p}_BIASES", words[f"{p}_BIASES"]))
+    tables[f"{p}_WEIGHTS"], tables[f"{p}_BIASES"] = f"SInt[{q.weight_bits}]", "SInt[32]"
+    if not is_out:
+        lines.append(_fmt_list(f"{p}_MULTIPLIERS", words[f"{p}_MULTIPLIERS"]))
+        lines.append(_fmt_list(f"{p}_SHIFTS", words[f"{p}_SHIFTS"]))
+        tables[f"{p}_MULTIPLIERS"], tables[f"{p}_SHIFTS"] = f"UInt[{q.multiplier_bits + 1}]", "UInt[6]"
+    lines.append("")
+    reach = stage.in_features * 128 * 128       # int8 products; an int32 bias on top
+    acc_bits = signed_width(-(1 << 31) - reach, (1 << 31) - 1 + reach)
+    # the clamp of an output layer is the accumulator's range: it never acts
+    lo, hi = stage.clamp if not is_out else (-(1 << (acc_bits - 1)), (1 << (acc_bits - 1)) - 1)
+    mults, shifts = (f"{p}_MULTIPLIERS", f"{p}_SHIFTS") if not is_out else ("[0]", "[0]")
+    body.append(f"    {new} = _dense_rom_rt({var}, {p}_WEIGHTS, {p}_BIASES, {mults}, {shifts}, {stage.rows}, "
+                f"{stage.in_features}, {stage.out_features}, {lo}, {hi}, {acc_bits}, {int(not is_out)})")
+    if is_out and stage.relu:
+        body.append(f"    {new} = _relu({new})")
+    return new
+
+
 def _reuse_names(body: list) -> list:
     """The statements `target = call(...)` / `return ...` with a tensor's variable handed to a later tensor once its last
     reader has run. Every variable of the top function is latched by every hardware loop that follows it (the loops
@@ -497,7 +553,7 @@ def _scores(q: QuantizedModel, names: dict) -> str:
     return names[last.src[0]] if isinstance(last, QSoftmax) else names[last.out]
 
 
-def _stages_unrolled(q: QuantizedModel, lines: list, ram: frozenset) -> tuple[list, str, str]:
+def _stages_unrolled(q: QuantizedModel, lines: list, ram: frozenset, tables: dict | None = None) -> tuple[list, str, str]:
     """Constant tables (appended to ``lines``), the top function's statements (one expression per layer), the
     variable that holds the result and the one the class is the argmax of (differs after a Softmax)."""
     body = []
@@ -519,8 +575,9 @@ def _stages_unrolled(q: QuantizedModel, lines: list, ram: frozenset) -> tuple[li
                                 _recurrent_stage(stage, seq, srcs[0], lines, body, id(stage) in ram))
             seq += 1
         elif isinstance(stage, QDense):
-            names[stage.out] = (_dense_ram_stage if id(stage) in ram else _dense_unrolled)(
-                q, stage, dense_idx, srcs[0], lines, body)
+            names[stage.out] = (_dense_rt_stage(q, stage, dense_idx, srcs[0], lines, body, tables) if tables is not None else
+                                (_dense_ram_stage if id(stage) in ram else _dense_unrolled)(
+                                    q, stage, dense_idx, srcs[0], lines, body))
             dense_idx += 1
         else:
             ops += 1
@@ -582,11 +639,18 @@ def _stages_folded(q: QuantizedModel, lines: list, ram: frozenset) -> tuple[list
             ph, pw = stage.padding
             what = (f"Conv2D({c} -> {stage.out_shape[0]}, {kh}x{kw}"
                     + (f", stride {stage.stride[0]}x{stage.stride[1]}" if stage.stride != (1, 1) else "")
-                    + (f", padding {ph}x{pw}" if (ph, pw) != (0, 0) else "") + ")")
-            geom = (c, stage.out_shape[0], h + 2 * ph, w + 2 * pw, kh, kw, *stage.stride)
+                    + (f", padding {ph}x{pw}" if (ph, pw) != (0, 0) else "")
+                    + (f", dilation {stage.dilation[0]}x{stage.dilation[1]}" if stage.dilation != (1, 1) else "")
+                    + (f", {stage.groups} groups" if stage.groups != 1 else "") + ")")
+            eh, ew = (kh - 1) * stage.dilation[0] + 1, (kw - 1) * stage.dilation[1] + 1
+            unstored = 2 * ph < eh and 2 * pw < ew       # the padding is not stored (a window larger than twice it)
+            geom = (c, stage.out_shape[0], *((h, w) if unstored else (h + 2 * ph, w + 2 * pw)), kh, kw, *stage.stride)
+            extra = (f"{stage.groups}, {stage.dilation[0]}, {stage.dilation[1]}, "
+                     + (f"{ph}, {pw}" if unstored else "0, 0"))                  # groups, dh, dw, ph, pw
         else:
             what = f"Dense({stage.in_features} -> {stage.out_features})"
             geom = (stage.in_features, stage.out_features, 1, 1, 1, 1, 1, 1)
+            extra = "1, 1, 1, 0, 0"
         what += " + ReLU" if stage.relu else ""
         lines.append(f"# Layer {idx}: {what}" + (", output layer: int32 accumulators are the logits" if is_out else
                      f", requantized to int8 (one step = {stage.out_scale:.6g})"))
@@ -603,13 +667,13 @@ def _stages_folded(q: QuantizedModel, lines: list, ram: frozenset) -> tuple[list
             lines.append(_fmt_list(f"{p}_MULTIPLIERS", mults))
         lines.append("")
         src = var
-        if isinstance(stage, QConv) and (ph, pw) != (0, 0):
+        if isinstance(stage, QConv) and (ph, pw) != (0, 0) and not unstored:
             body.append(f"    {new} = _pad({var}, {c}, {h}, {w}, {ph}, {pw})")
             src = new
         body.append(f"    {new} = _conv({src}, {p}_WEIGHTS, {p}_BIASES, {p}_MULTIPLIERS, {shift}, "
-                    + ", ".join(str(g) for g in geom) + f", {lo}, {hi})" if not is_out else
+                    + ", ".join(str(g) for g in geom) + f", {lo}, {hi}, {extra})" if not is_out else
                     f"    {new} = _conv({src}, {p}_WEIGHTS, {p}_BIASES, [0], 0, "
-                    + ", ".join(str(g) for g in geom) + ", 0, 0)")
+                    + ", ".join(str(g) for g in geom) + f", 0, 0, {extra})")
         idx += 1
         if is_out and stage.relu:
             body.append(f"    {new} = _relu({new})")
@@ -632,13 +696,14 @@ def generate_source(q: QuantizedModel, top_name: str, outputs: str = "both", **k
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"{top_name}.py"
         path.write_text(src)
-        graph, _ = compile_file(path, top_name)
+        graph, _ = compile_file(path, top_name, {"clock": 50} if kwargs.get("runtime_weights") else None)   # (run-time tables are scheduled; only the types are read)
     exact = [node.type for _, node, _ in graph.outputs]   # the logits' types (per port), then the class
     return _render(q, top_name, outputs, exact, **kwargs)
 
 
 def _render(q: QuantizedModel, top_name: str, outputs: str, out_types, title: str | None = None,
-            report: str | None = None, examples=None, class_names=None, device: str | None = None) -> str:
+            report: str | None = None, examples=None, class_names=None, device: str | None = None, min_ram: int = 0,
+            runtime_weights: bool = False) -> str:
     """Render the module text (``out_types``: exact output types, or None to estimate them).
 
     ``outputs``: ``"both"`` (logits then class index, default), ``"logits"`` or ``"class"``.
@@ -659,7 +724,9 @@ def _render(q: QuantizedModel, top_name: str, outputs: str, out_types, title: st
     ids = q.input_ids is not None
     id_type = _type_name(type_for_range(0, q.input_ids - 1)) if ids else None
     params = f"x: Array[{id_type if ids else 'SInt[8]'}, {n_in}]"
-    layout = choose_layout(q, device)
+    if runtime_weights:
+        runtime_tables(q)                      # refuses a model that has other stages than Dense
+    layout = choose_layout(q, device, min_ram)
 
     # -- docstring -----------------------------------------------------------------------
     out_desc = {
@@ -682,7 +749,9 @@ def _render(q: QuantizedModel, top_name: str, outputs: str, out_types, title: st
         "            per-tensor in the output layer), int32 biases, exact accumulation,",
         f"            requantization acc * M0 >> n ({q.multiplier_bits}-bit M0, round half up), ReLU = max(0, x).",
         "Multipliers: plain `*` by constants; the siliconize compiler turns each into shifts and adds (LUTs) or a DSP block.",
-    ] + ([f"Layout    : {layout.summary()}"] if layout.ram_layers else []) + ([
+    ] + (["Weights   : loaded at run time over the board link (RUNTIME_TABLES): one bitstream serves every network of this shape;",
+          "            the words below are this network's (QuantizedModel.load_weights writes them to a board)."] if runtime_weights else
+         [f"Layout    : {layout.summary()}"] if layout.ram_layers else []) + ([
         "Tables    : each nonlinearity is a 256-entry int8 lookup table, exact for every int8 input (index = value + 128).",
     ] if any(isinstance(s, QLut) for s in q.stages) else []) + ([
         "Norm/Softmax: integer only (integer square root and divisions, a 256-entry exp table); the class is the argmax of the",
@@ -706,7 +775,12 @@ def _render(q: QuantizedModel, top_name: str, outputs: str, out_types, title: st
     lines.append("")
 
     # -- constants + the body of the top function ------------------------------------------
-    body, var, scores = (_stages_folded if q.folded else _stages_unrolled)(q, lines, layout.ram_layers)
+    tables = {} if runtime_weights else None
+    body, var, scores = (_stages_folded if q.folded else _stages_unrolled)(q, lines, layout.ram_layers,
+                                                                         *([tables] if runtime_weights else []))
+    if runtime_weights:
+        lines.append("RUNTIME_TABLES = {" + ", ".join(f'"{n}": {t}' for n, t in tables.items()) + "}   # loaded at run time (siliconize.memory)")
+        lines.append("")
 
     class_type = type_for_range(0, max(n_out - 1, 0))
     # one element type for the whole logit array: the widest of the per-logit types
@@ -722,7 +796,7 @@ def _render(q: QuantizedModel, top_name: str, outputs: str, out_types, title: st
         types.append(_type_name(class_type))
     ret_ann = types[0] if len(types) == 1 else "tuple[" + ", ".join(types) + "]"
 
-    lines += ["", _helpers(q, layout.ram_layers).strip("\n")]
+    lines += ["", _helpers(q, layout.ram_layers, runtime_weights).strip("\n")]
     lines.append("")
     lines.append("")
     lines.append(f"def {top_name}({params}) -> {ret_ann}:")

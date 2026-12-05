@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from benchmarks import harness
-from siliconize.board_design import board_defaults
 from siliconize.tools import find_verilator
 
 np = pytest.importorskip("numpy")
@@ -208,7 +207,7 @@ def test_norm_weights_and_eps_are_rounded_to_the_format():
 def test_rtl_is_bit_exact_with_python_float16(kind, tmp_path):
     g, x = _model(kind)
     path = ml.from_graph(g, x, weight_format="float16").write(tmp_path / "net.py", "net")
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=6, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=6, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary
@@ -262,7 +261,7 @@ def test_loop_rtl_is_bit_exact_with_python(kind, fmt, tmp_path, monkeypatch):
     fm = ml.from_graph(g, x, weight_format=fmt)
     path = fm.write(tmp_path / "net.py", "net", device=_device_for_all_loops(monkeypatch, fm))
     assert "_fnorm(" in path.read_text() or "_fsoftmax(" in path.read_text()
-    b = harness.build(path, "net", options=board_defaults("mojo_v3"), clock=50, vectors=6, out_dir=tmp_path / "b")
+    b = harness.build(path, "net", board="mojo_v3", vectors=6, out_dir=tmp_path / "b")
     lint_result, sim = harness.rtl(b)
     assert lint_result.ok, lint_result.summary
     assert sim.ok, sim.summary

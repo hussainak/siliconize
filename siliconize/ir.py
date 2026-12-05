@@ -28,6 +28,7 @@ UNARY_OPS = ("neg", "inv", "shl", "shr", "cast")
 #   shlv(a, b) / shrv(a, b)     shifts by a run-time amount; attrs blo/bhi: proven amount range
 #   pow(a)                      a ** k, attrs k >= 2
 #   sel(i, e0, e1, ...)         e[i - lo] (run-time sequence index); attrs lo
+#   tblrd(i)                    word i of a run-time table (attrs table; becomes a RAM read, siliconize.memory)
 #   fop(a, ...)                 a floating-point operation on bit patterns (siliconize.floats): attrs kind, ftype
 #                               (and dst / int_type), lo, hi; replaced by integer logic before scheduling
 M2_OPS = ("floordiv", "mod", "shlv", "shrv", "pow", "sel", "fop")
@@ -359,6 +360,14 @@ class Graph:
         key = (op, tuple(a.id for a in args), tuple(sorted(attrs.items(), key=lambda kv: kv[0])))
         if key not in self._cse:
             self._cse[key] = self._new(op, args, lo, hi, attrs)
+        return self._cse[key].cite()
+
+    def table_read(self, index: Node, table) -> Node:
+        """A read of a run-time table (siliconize.memory.Table) at `index`: any word of the table's type, whatever the
+        program holds now (the words are loaded later), so never folded to a constant."""
+        key = ("tblrd", index.id, table.name)
+        if key not in self._cse:
+            self._cse[key] = self._new("tblrd", [index], table.type.min, table.type.max, {"table": table})
         return self._cse[key].cite()
 
     def _simplify(self, op, args, attrs):

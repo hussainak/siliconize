@@ -13,8 +13,9 @@ nonlinearities (sigmoid, tanh, GELU, SiLU, hardsigmoid, hardswish, leaky_relu, E
 become one :class:`Activation` each, a 256-entry int8 lookup table. ``nn.MultiheadAttention`` and
 ``scaled_dot_product_attention`` become Q K^T / softmax / V layers (:func:`graph.attention`); tensors are tracked
 without their size-1 axes, so the batch axis of 1 that ``MultiheadAttention`` transposes away is no obstacle.
-``nn.LSTM`` / ``nn.GRU`` (batch 1, unidirectional, zero initial
-state, any number of layers) read their last hidden state (``h_n``, or ``out[:, -1]``) or the whole output sequence;
+``nn.GroupNorm`` is a :class:`GroupNorm` (the channels are the first axis after the batch). ``nn.LSTM`` / ``nn.GRU`` (batch 1,
+zero initial state, any number of layers, also ``bidirectional=True``) read their last hidden state (``h_n``, or ``out[:, -1]``
+of a unidirectional layer) or the whole output sequence; ``Conv1d/2d`` take ``groups`` and ``dilation``;
 ``ConvTranspose1d/2d`` and ``Upsample`` / ``F.interpolate`` (nearest, bilinear) are the resampling layers of docs/ML.md.
 """
 
@@ -26,10 +27,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .graph import (GRU, LSTM, Activation, Add, Argmax, AvgPool, Concat, Conv1D, Conv2D, ConvTranspose1D, ConvTranspose2D,
-                    Dense, Flatten, Gather, Identity, LayerNorm, MatMul, MaxPool, ModelGraph, Mul, ReLU, Reshape, RMSNorm,
-                    Slice, Softmax, Transpose, UnsupportedLayer, Upsample, attention, fold_batchnorm, mask_from_additive,
-                    squeezed, squeezed_axis, squeezed_perm)
+from .graph import (GRU, LSTM, Activation, Add, Argmax, AvgPool, Bidirectional, Concat, Conv1D, Conv2D, ConvTranspose1D,
+                    ConvTranspose2D, Dense, Flatten, Gather, GroupNorm, Identity, LayerNorm, MatMul, MaxPool, ModelGraph, Mul,
+                    ReLU, Reshape, RMSNorm, Slice, Softmax, Transpose, UnsupportedLayer, Upsample, attention, fold_batchnorm,
+                    mask_from_additive, squeezed, squeezed_axis, squeezed_perm)
 
 
 def _gelu(args, kwargs):
@@ -131,6 +132,8 @@ def _ops():
     add("softmax", "int", "softmax")
     add("_softmax", "default", "softmax")
     add("layer_norm", "default", "layer_norm")
+    add("group_norm", "default", "group_norm")
+    add("native_group_norm", "default", "native_group_norm")
     add("rms_norm", "default", "rms_norm")
     add("batch_norm", "default", "batch_norm")
     add("_native_batch_norm_legit_no_training", "default", "batch_norm_legit")
@@ -169,11 +172,9 @@ def _feature_layer(kind, args, weight, bias):
         padding = _ints(args[4] if len(args) > 4 else None, n, (0,) * n)
         dilation = _ints(args[5] if len(args) > 5 else None, n, (1,) * n)
         groups = args[6] if len(args) > 6 else 1
-        if any(d != 1 for d in dilation) or groups != 1:
-            raise UnsupportedLayer(f"{kind}: dilation and groups are not supported")
         if n == 2:
-            return Conv2D(weight, bias, stride, padding)
-        return Conv1D(weight, bias, stride[0], padding[0])
+            return Conv2D(weight, bias, stride, padding, groups=groups, dilation=dilation)
+        return Conv1D(weight, bias, stride[0], padding[0], groups, dilation[0])
     size = _ints(args[1], n, None)
     stride = _ints(args[2] if len(args) > 2 else None, n, size)
     padding = _ints(args[3] if len(args) > 3 else None, n, (0,) * n)
@@ -198,8 +199,6 @@ def _recurrent_layers(kind, node, args, const):
     """The :class:`LSTM` / :class:`GRU` layers of an ``aten.lstm.input`` / ``aten.gru.input`` call (one per stacked
     layer; all but the last return sequences), and whether the input is (batch, time, features)."""
     x, hx, params, has_bias, num_layers, _dropout, _training, bidirectional, batch_first = args[:9]
-    if bidirectional:
-        raise UnsupportedLayer(f"{node.target}: bidirectional recurrent layers are not supported")
     shape = tuple(x.meta["val"].shape)
     batch, steps, feats = (shape[0], shape[1], shape[2]) if batch_first else (shape[1], shape[0], shape[2])
     if batch != 1:
@@ -207,11 +206,12 @@ def _recurrent_layers(kind, node, args, const):
     states = hx if isinstance(hx, (list, tuple)) else [hx]
     if any(const(h) is None or np.any(const(h) != 0) for h in states):
         raise UnsupportedLayer(f"{node.target}: only a zero initial state is supported")
-    per = 4 if has_bias else 2
+    per, directions = 4 if has_bias else 2, 2 if bidirectional else 1
     cls, layers = LSTM if kind == "lstm" else GRU, []
     for k in range(num_layers):
-        w = [const(p) for p in params[k * per:(k + 1) * per]]
-        layers.append(cls(w[0], w[1], *(w[2:] if has_bias else ()), steps=steps, sequence=k < num_layers - 1))
+        cells = [cls(*(const(p) for p in params[(k * directions + d) * per:(k * directions + d + 1) * per]), steps=steps,
+                     sequence=k < num_layers - 1) for d in range(directions)]       # forward, then reverse
+        layers.append(Bidirectional(*cells) if bidirectional else cells[0])
     return layers, bool(batch_first)
 
 
@@ -544,7 +544,7 @@ def graph_from_torch(model, example_x, input_shape=None, weights=None) -> ModelG
         elif kind in ("split", "slice", "select"):
             last = layers[-1] if layers else None
             info = next((r for r in recurrent.values() if last is r[0][-1]), None) if kind == "select" else None
-            if info is not None and last.sequence and args[1] == (1 if info[1] else 0) and args[2] in (-1, last.steps - 1):
+            if info is not None and not isinstance(last, Bidirectional) and last.sequence and args[1] == (1 if info[1] else 0) and args[2] in (-1, last.steps - 1):
                 last.sequence = False                  # out[:, -1] of a recurrent sequence is its last state
                 push(Identity(), args[0])
                 values[node.name] = _Act(len(layers))
@@ -639,6 +639,15 @@ def graph_from_torch(model, example_x, input_shape=None, weights=None) -> ModelG
             else:
                 push(LayerNorm(np.ones(n) if weight is None else weight, bias, args[4]), args[0])
             pending_dense = None
+        elif kind in ("group_norm", "native_group_norm"):
+            # group_norm(x, groups, weight, bias, eps, cudnn); native_group_norm(x, weight, bias, N, C, HxW, groups, eps)
+            groups, w_arg, b_arg, eps = ((args[1], 2, 3, args[4]) if kind == "group_norm" else (args[6], 1, 2, args[7]))
+            weight = const(args[w_arg]) if args[w_arg] is not None else None
+            bias = const(args[b_arg]) if args[b_arg] is not None else None
+            if not is_act(args[0]):
+                raise UnsupportedLayer(f"{node.target}: it must be applied to the activation")
+            push(GroupNorm(groups, weight, bias, eps), args[0])
+            pending_dense = None
         elif kind in ("batch_norm", "batch_norm_legit"):
             # batch_norm(x, w, b, mean, var, training, momentum, eps, cudnn); legit(x, w, b, mean, var, momentum, eps)
             ps = [const(a) if a is not None else None for a in args[1:5]]
@@ -659,6 +668,8 @@ def graph_from_torch(model, example_x, input_shape=None, weights=None) -> ModelG
                                        "the cell state is not supported and a stack returns only its sequence")
             group[2] = args[1]
             group[0][-1].sequence = args[1] == 0
+            if isinstance(group[0][-1], Bidirectional) and args[1] == 1:      # h_n is (2, 1, hidden): forward, then backward
+                put(Reshape(squeezed(shape_of(node)) or (1,)), len(layers))
         elif kind == "getitem":
             if args[1] != 0:
                 raise UnsupportedLayer("only the first output of a normalization layer is supported")
