@@ -3,6 +3,15 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [0.11.1] - 2026-12-06
+
+### Fixed
+
+* siliconize imports again on Python 3.10 and 3.11 (0.10.0 and 0.11.0 did not: the board wrapper had an f-string nested in an
+  f-string with the same quotes, which only Python 3.12 accepts). The CI smoke test on Python 3.10 passes again.
+* Tests that need an optional package (scipy for the cost fits, onnx for the InstanceNormalization operator) or the editor
+  extension's `studio/` folder are skipped where these are not installed or not part of the checkout.
+
 ## [0.11.0] - 2026-12-06
 
 ### Changed

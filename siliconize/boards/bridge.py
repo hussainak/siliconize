@@ -399,6 +399,11 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
         seq_reset = "\n            out_seq   <= 7'd0;"
         seq_step = "\n                    out_seq <= res_end ? 7'd0 : out_seq + 7'd1;   // counts from 0 in every stream"
     else:
+        table_write_text = (f"""    // Tables loaded at run time: a frame with bit {tab['ld_bit']} set writes one word (mem, addr, data) of a table of the
+    // design the cycle it is whole (host: only between calls, after a PING), and is neither a call nor answered.
+    wire          tw_frame  = dut_frame[{tab['ld_bit']}];
+    wire          tw_take   = hold_valid && tw_frame;
+""" if tab else "")
         dut_text = f"""\
     // --- the compiled Python function ---------------------------------------
     // The oldest frame is offered (in_valid) until the design accepts it (in_ready), while fewer
@@ -411,11 +416,7 @@ def emit_wrapper(graph: Graph, board: Board, leds: bool = False, fifo_depth: int
     reg  [{cw - 1}:0] acc = {cw}'d0;                        // calls the design has accepted
     wire [{cw - 1}:0] live    = acc - out_rd;                 // calls accepted, result not yet sent
     wire          dut_ready;
-{f"""    // Tables loaded at run time: a frame with bit {tab['ld_bit']} set writes one word (mem, addr, data) of a table of the
-    // design the cycle it is whole (host: only between calls, after a PING), and is neither a call nor answered.
-    wire          tw_frame  = dut_frame[{tab['ld_bit']}];
-    wire          tw_take   = hold_valid && tw_frame;
-""" if tab else ""}    wire          dut_valid = hold_valid{" && !tw_frame" if tab else ""} && live != FIFO_FULL;
+{table_write_text}    wire          dut_valid = hold_valid{" && !tw_frame" if tab else ""} && live != FIFO_FULL;
     wire          dut_take  = dut_valid && dut_ready;
     wire          res_ready;                        // pulsed with the last byte of the result's copy
     wire [IN_BYTES*8-1:0] dut_frame = hold_frame;

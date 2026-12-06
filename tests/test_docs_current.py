@@ -41,6 +41,11 @@ def test_every_command_line_switch_is_documented():
     assert not missing, f"switches not described in {', '.join(CLI_DOCS)}: {missing}"
 
 
+# the extension lives in this repository's studio/ (the public siliconize repository has it in a repository of its own)
+needs_studio = pytest.mark.skipif(not (ROOT / "studio/package.json").exists(), reason="no studio/ in this checkout")
+
+
+@needs_studio
 def test_every_studio_setting_is_documented():
     pkg = json.loads((ROOT / "studio/package.json").read_text())
     conf = pkg["contributes"]["configuration"]
@@ -79,6 +84,7 @@ def _studio_mapping() -> dict[str, str]:
     return {m.group(1): m.group(2) for m in re.finditer(r"^\| `([^`]+)` \| (.+) \|$", table, re.M)}
 
 
+@needs_studio
 def test_every_command_line_switch_has_a_studio_counterpart():
     pkg = json.loads((ROOT / "studio/package.json").read_text())
     settings = {k for c in pkg["contributes"]["configuration"] for k in c["properties"]}

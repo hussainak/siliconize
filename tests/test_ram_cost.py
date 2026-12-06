@@ -20,6 +20,7 @@ DATA = json.loads((ROOT / "tests" / "data" / "ram_cost.json").read_text())
 
 
 def test_ram_cost_is_the_fit_of_the_measurements():
+    pytest.importorskip("scipy")
     assert cal.fit_constants(DATA) == {f: tuple(c[1:]) for f, c in FAMILY_COST.items()}
 
 

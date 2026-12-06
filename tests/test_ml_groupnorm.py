@@ -213,6 +213,7 @@ def test_onnx_exported_torch_group_norm_matches_onnxruntime(tmp_path):
 
 
 def test_onnx_instance_normalization_operator():
+    pytest.importorskip("onnx")
     from onnx import TensorProto as T
     from onnx import helper as h
     from onnx import numpy_helper as nh

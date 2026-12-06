@@ -47,6 +47,7 @@ def test_the_data_covers_every_model_in_every_format():
 def test_the_estimate_plus_the_rom_luts_yosys_counts_is_never_below_yosys():
     """Yosys leaves the weights in LUTs (no block RAM for Spartan-6), the vendor flow does not: the fitted ROM column is the
     difference. The model is the first term; both together are the safe side of every measured design."""
+    pytest.importorskip("scipy")
     import fit_float_cost
 
     rom = fit_float_cost.fit(ROWS, floatmodel.FLOAT_COST)
