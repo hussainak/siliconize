@@ -16,7 +16,8 @@ is what attention does. The network is one encoder block (post-norm) behind a to
 The importer reads the ONNX file only (the attention is the exporter's Reshape / Transpose / MatMul / Softmax
 pattern), so any framework that exports ONNX takes the same path. Deterministic: fixed seeds, one thread.
 
-Size: `--board` picks the device the module is laid out for (siliconize.ml.layout; without it the largest known device).
+Size: `--board` picks the device the module is laid out for (siliconize.ml.layout; without it the largest known device) and checks it
+with the board's fit estimate: while the design does not fit, more stages become loops.
 The committed module was generated with `--board ulx3s_25f` (ECP5-25F): the Dense layers (weights in block RAM), the MatMuls,
 norms, Softmax, GELU table and residual Adds are hardware loops over RAM tensors; the output layer and the embedding stay
 unrolled because the model fits. Yosys, whole board design: 9.5k LUT4 (+ carry cells), 27,609 cycles (0.55 ms at 50 MHz),
@@ -40,7 +41,8 @@ import torch
 from torch import nn
 
 import siliconize.ml as ml
-from siliconize.ml import layout, report
+from siliconize import boards
+from siliconize.ml import report
 
 SEED = 0
 VOCAB, SEQ, D_MODEL, HEADS, FFN, CLASSES = 8, 8, 16, 2, 32, 3
@@ -128,7 +130,8 @@ def main(out=None, board=None, weight_format=None):
     qm = ml.from_onnx(onnx_path, calib_x=data[0][:500], **({"weight_format": weight_format} if flt else {}))
     return report.finish(qm, float_logits, data, out or default,
                          "tiny_transformer", "synthetic digit sequences, PyTorch float model (ONNX)",
-                         "Tiny transformer (8 tokens -> attention block -> 3 classes)", CLASS_NAMES, device=layout.board_device(board))
+                         "Tiny transformer (8 tokens -> attention block -> 3 classes)", CLASS_NAMES,
+                         board=boards.get(board) if board else None)
 
 
 if __name__ == "__main__":

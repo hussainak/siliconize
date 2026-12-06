@@ -247,6 +247,11 @@ def _slot_key(n: Node):
     return ("div", n.args[0].id, n.args[1].id)  # // and % of the same operands share one divider
 
 
+def _registered_mul(u) -> bool:
+    """A multi-cycle multiplier whose first cycle only registers its operands (`mc_geometry` `reg`)."""
+    return bool(u.mc) and u.kind == "mul" and bool(u.mc.get("reg"))
+
+
 def occupancy(g, cls: str, cycles: int) -> int:
     """Cycles a unit of class `cls` is busy per operation of `cycles` cycles: a pipelined float unit takes a new
     operation every cycle."""
@@ -1110,9 +1115,11 @@ def _path(nodes, fam, input_delay=0.0) -> float:
 
 
 # -- multi-cycle units -------------------------------------------------------------------------------
-def mc_geometry(kind: str, nodes: list[Node], fam, budget: float) -> dict:
+def mc_geometry(kind: str, nodes: list[Node], fam, budget: float, levels: int = 1) -> dict:
     """Shape of a multi-cycle unit serving `nodes` (all of one kind): cycles per operation L, work per
-    cycle, and the estimated delay of its first / middle / last cycle (ns), from siliconize.timing.
+    cycle, and the estimated delay of its first / middle / last cycle (ns), from siliconize.timing. `levels`: the LUT
+    levels of the operand multiplexer in front of the unit (`_select_levels`; 1 for an unshared unit): the first cycle
+    starts at the FSM state, so it pays them, the later cycles start at registers.
 
     div: iterative restoring divider on the magnitudes, k quotient bits per cycle (the same
          subtract + select steps as the one-cycle array divider), floor correction in the last cycle.
@@ -1125,27 +1132,32 @@ def mc_geometry(kind: str, nodes: list[Node], fam, budget: float) -> dict:
         blo, bhi = min(n.args[1].lo for n in nodes), max(n.args[1].hi for n in nodes)
         wa = max(1, max(abs(alo), abs(ahi)).bit_length())
         m = max(1, max(abs(dlo), abs(dhi)).bit_length())
-        first = f.lut + (f.carry(wa) + f.lut if alo < 0 else 0.0) + (f.carry(m) + f.lut if dlo < 0 and dhi > 0 else 0.0)
+        first = levels * f.lut + (f.carry(wa) + f.lut if alo < 0 else 0.0) + (f.carry(m) + f.lut if dlo < 0 and dhi > 0 else 0.0)
         signed = alo < 0 or dlo < 0
         last = (f.lut * 2 + f.carry(wa) + f.carry(m) + f.lut) if signed else 0.0
 
-        options = []   # (total cycles, max delay, steps, k, fix, delays)
+        options = []   # (total cycles, max delay, steps, k, fix, reg, delays)
         for k in range(1, wa + 1):
             steps = ceil_div(wa, k)
             step = f.lut + k * f.div_step(m)
             for fix in ((False, True) if last else (False,)):
                 # fix: the floor correction gets a cycle of its own, from the registered quotient/remainder
-                d = (first + step, step, f.lut + last) if fix else (first + step, step, step + last)
-                if steps == 1 and not fix:
-                    d = (first + step + last,) * 3
-                total = steps + (1 if fix else 0)
-                if total >= 2:
-                    options.append((total, max(d), steps, k, fix, d))
-        fits = [o for o in options if o[1] <= budget]
-        total, _, steps, k, fix, d = min(fits) if fits else min(options, key=lambda o: (o[1], o[0]))
-        return dict(L=total, steps=steps, k=k, W=steps * k, fix=fix, wa=wa, m=m, alo=alo, ahi=ahi, blo=blo, bhi=bhi,
-                    dlo=dlo, dhi=dhi, delays=d,
-                    what=f"{k} quotient bit(s) per cycle" + (", floor correction in a cycle of its own" if fix else ""))
+                # reg: the operands are registered in the first cycle, the steps start from registers
+                for reg in (False, True):
+                    f0 = first if reg else first + step
+                    d = (f0, step, f.lut + last) if fix else (f0, step, step + last)
+                    if steps == 1 and not fix:
+                        d = (first, step + last, step + last) if reg else (first + step + last,) * 3
+                    total = steps + fix + reg
+                    if total >= 2:
+                        options.append((total, max(d), steps, k, fix, reg, d))
+        # (an operand register cycle only where no shape fits without it)
+        fits = [o for o in options if o[1] <= budget and not o[5]] or [o for o in options if o[1] <= budget]
+        total, _, steps, k, fix, reg, d = min(fits) if fits else min(options, key=lambda o: (o[1], o[0]))
+        return dict(L=total, steps=steps, k=k, W=steps * k, fix=fix, reg=reg, wa=wa, m=m, alo=alo, ahi=ahi, blo=blo,
+                    bhi=bhi, dlo=dlo, dhi=dhi, delays=d,
+                    what=f"{k} quotient bit(s) per cycle" + (", floor correction in a cycle of its own" if fix else "")
+                    + (", operands registered first" if reg else ""))
     # mul: chunk the wider operand
     w0 = max(signed_width(n.args[0].lo, n.args[0].hi) for n in nodes)
     w1 = max(signed_width(n.args[1].lo, n.args[1].hi) for n in nodes)
@@ -1157,26 +1169,37 @@ def mc_geometry(kind: str, nodes: list[Node], fam, budget: float) -> dict:
     corners = [x * y for x in (alo, ahi) for y in (olo, ohi)]
     wp = signed_width(min(corners), max(corners))
 
-    def cyc(c):
+    def cyc(c, reg):
         mul = f.lut + timing.mul_delay(c + 1, wo, f)    # chunk select + chunk multiply
         acc = f.lut + f.carry(wp)                       # accumulate the previous chunk's product
-        return (f.lut + mul, max(mul, acc), acc)
+        # the first cycle starts at the FSM state: the operand multiplexer, then the multiply; with `reg` it only
+        # registers the operands (the multiplier then starts from registers, one cycle later)
+        return (levels * f.lut + (0.0 if reg else mul), max(mul, acc), acc)
 
-    best = None
-    for n in range(2, max(2, wa) + 1):
-        c = ceil_div(wa, n)
-        n = ceil_div(wa, c)
-        if n < 2:
-            continue
-        d = cyc(c)
-        if best is None or max(d) < max(best[2]):
-            best = (n, c, d)
-        if max(d) <= budget:
-            best = (n, c, d)
-            break
-    n, c, d = best if best else (2, ceil_div(wa, 2), cyc(ceil_div(wa, 2)))
-    return dict(L=n + 1, chunks=n, c=c, W=n * c, arg=arg, wa=wa, wo=wo, wp=wp, alo=alo, ahi=ahi, olo=olo,
-                ohi=ohi, delays=d, what=f"{n} chunks of {c} bits, multiply and accumulate overlapped")
+    def pick(reg):     # the fewest chunks whose cycles fit the budget, else the shortest worst cycle: (shape, fits)
+        best = None
+        for n in range(2, max(2, wa) + 1):
+            c = ceil_div(wa, n)
+            n = ceil_div(wa, c)
+            if n < 2:
+                continue
+            d = cyc(c, reg)
+            if best is None or max(d) < max(best[2]):
+                best = (n, c, d, reg)
+            if max(d) <= budget:
+                return (n, c, d, reg), True
+        return best, False
+
+    best, fits = pick(False)
+    if not fits:      # the first cycle (operand multiplexer + multiplier) is too long: register the operands first
+        other, fits = pick(True)
+        if fits or best is None or other and max(other[2]) < max(best[2]):
+            best = other
+    n, c, d, reg = best if best else (2, ceil_div(wa, 2), cyc(ceil_div(wa, 2), False), False)
+    # with `reg` the last cycle only adds the registered last chunk product: the next operation may register its operands
+    # in it (the unit takes a new operation every L - 1 cycles, `occupancy`)
+    return dict(L=n + 1 + reg, **({"II": n + reg} if reg else {}), chunks=n, c=c, W=n * c, arg=arg, reg=reg, wa=wa, wo=wo, wp=wp, alo=alo, ahi=ahi, olo=olo,
+                ohi=ohi, delays=d, what=f"{n} chunks of {c} bits, multiply and accumulate overlapped" + (", operands registered first" if reg else ""))
 
 
 def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_bits=1) -> ScheduledGraph:
@@ -1211,13 +1234,13 @@ def _build(graph, opts, fam, limits, budget, block_roots, counts, notes, state_b
             longs = [n for n in nodes if _delay(n, fam, levels) > budget]
             if not longs:
                 continue
-            geo = mc_geometry(kind, longs, fam, budget)
+            geo = mc_geometry(kind, longs, fam, budget, levels if kind in limits else 1)
             # only where a multi-cycle unit is actually faster per cycle than the operation itself
             longs = [n for n in longs if max(geo["delays"]) < _delay(n, fam, kind in limits and levels)]
             if not longs:
                 continue
             cls = kind + "_mc"
-            g.mc[cls] = geo = mc_geometry(kind, longs, fam, budget)
+            g.mc[cls] = geo = mc_geometry(kind, longs, fam, budget, levels if kind in limits else 1)
             g.limits[cls] = limits.get(kind, len({_slot_key(n) for n in longs}))
             for n in longs:
                 mc_nodes[n.id] = cls
@@ -1574,7 +1597,9 @@ def _schedule_block(g, b: Block, it_roots, t: Transition, fam, limits, budget, m
                     key = _slot_key(n)
                     span = range(p, p + (1 if ram else occupancy(g, cls, L)))
                     choice = None
-                    if (ram or not dep_) and (ii is None or len(span) <= ii):
+                    # a unit's operand may come from another unit in this phase only where it is just registered (a
+                    # multi-cycle multiplier with `reg`: no combinational path from its operand to its result)
+                    if (ram or not dep_ or (cls.startswith("mul") and g.mc.get(cls, {}).get("reg"))) and (ii is None or len(span) <= ii):
                         for i in range(units_of(cls)):
                             occ = busy.get((cls, i), {})
                             if all(occ.get(q if ii is None else q % ii, (key, p)) == (key, p) for q in span):
@@ -2093,6 +2118,8 @@ class ScheduleEmitter(VerilogEmitter):
             key = ("u", u.cls, u.index)
             items[key] = u
             deps[key] = [("n", a.id) for _, n in u.bindings for a in n.args if a.op not in _SOURCES]
+            if _registered_mul(u):        # its result comes from its registers: the operand side is emitted later
+                items[("ui",) + key[1:]], deps[("ui",) + key[1:]], deps[key] = u, deps[key], []
         order, state = [], {}
         for root in items:
             if root in state:
@@ -2120,6 +2147,8 @@ class ScheduleEmitter(VerilogEmitter):
             item = items[key]
             if key[0] == "u":
                 out += self.emit_unit(item)
+            elif key[0] == "ui":
+                out += self._mc_mul_inputs(item)
             elif item.op == "memrd":
                 out.append(f"wire {self._decl(item)} {self.names[item.id]} = "
                            f"{self.mem_names[item.attrs['mem']][1]};  // {item.type} in [{item.lo}, {item.hi}], "
@@ -2350,6 +2379,9 @@ class ScheduleEmitter(VerilogEmitter):
         kind = "multiplier" if u.kind == "mul" else "divider"
         out.append(f"// multi-cycle {kind} {u.index} ({geo['L']} cycles, {geo['what']}): starts in "
                    + ", ".join(firsts))
+        if _registered_mul(u):
+            self._mc_mul_core(u, out, base)
+            return out
         first = self._wire(out, base + "_first", 1, False, _in_states(firsts))
         if u.kind == "div":
             self._mc_div(u, out, base, first)
@@ -2401,9 +2433,12 @@ class ScheduleEmitter(VerilogEmitter):
         aq_q = self._reg(out, base + "_aq_q", W, False)
         bm_q = self._reg(out, base + "_bm_q", m, False)
         pad = am if W == wa else self._wire(out, base + "_apad", W, False, f"{{{W - wa}'d0, {am}}}")
-        src = self._wire(out, base + "_src", W, False, f"{first} ? {pad} : {aq_q}")
-        prev = self._wire(out, base + "_rin", m, False, f"{first} ? {m}'d0 : {r_q}")
-        bmx = self._wire(out, base + "_bmx", m, False, f"{first} ? {bm} : {bm_q}")
+        if geo["reg"]:      # the first cycle only registers the operands; every step runs from registers
+            src, prev, bmx = aq_q, r_q, bm_q
+        else:
+            src = self._wire(out, base + "_src", W, False, f"{first} ? {pad} : {aq_q}")
+            prev = self._wire(out, base + "_rin", m, False, f"{first} ? {m}'d0 : {r_q}")
+            bmx = self._wire(out, base + "_bmx", m, False, f"{first} ? {bm} : {bm_q}")
         qbits = []
         for j in range(k):
             bit = self._slice(src, W, W - 1 - j, W - 1 - j)
@@ -2422,10 +2457,18 @@ class ScheduleEmitter(VerilogEmitter):
                 held.append(f"{r} <= {sg};")
                 signs.append(r)
         out.append("always @(posedge clk) begin")
-        out += ["    " + x for x in regs]
-        out.append(f"    if ({first}) begin")
-        out += ["        " + x for x in held]
-        out.append("    end")
+        if geo["reg"]:
+            regs = [f"{aq_q} <= {pad};", f"{r_q} <= {m}'d0;"]
+            out.append(f"    if ({first}) begin")
+            out += ["        " + x for x in regs + held]
+            out.append("    end else begin")
+            out += ["        " + x for x in [f"{r_q} <= {prev};", f"{aq_q} <= {aq_next};"]]
+            out.append("    end")
+        else:
+            out += ["    " + x for x in regs]
+            out.append(f"    if ({first}) begin")
+            out += ["        " + x for x in held]
+            out.append("    end")
         out.append("end")
         # floor correction (as the one-cycle array divider) on the final quotient / remainder
         sa, sb = signs
@@ -2439,6 +2482,41 @@ class ScheduleEmitter(VerilogEmitter):
         rt = type_for_range(*mod_range(geo["alo"], geo["ahi"], geo["dlo"], geo["dhi"]))
         q, r = self._floor_correct(out, base, qu, ru, bm_q, m, sa, sb, qt, rt, "rem")
         self.unit_out[(u.cls, u.index)] = {"q": (q, qt.signed), "r": (r, rt.signed)}
+
+    def _mc_mul_core(self, u, out, base):
+        """A multiplier whose first cycle only registers its operands (`reg`): its registers, chunk products and result,
+        all from registers (so another operation's result may be its operand in the same state); `_mc_mul_inputs` emits
+        the operand multiplexers and the registers' updates after the values they read."""
+        geo = u.mc
+        c, W = geo["c"], geo["W"]
+        wo, wp = geo["wo"], geo["wp"]
+        r = {k: self._reg(out, f"{base}_{k}", w, sg) for k, w, sg in
+             (("ar_q", W, False), ("b_q", wo, True), ("pp_q", c + 1 + wo, True), ("acc_q", wp, True), ("f1_q", 1, False),
+              ("f0_q", 1, False))}
+        # the chunk multiplies start from registers in the cycle after the first: `f0_q` marks that one (the signed top chunk)
+        top = self._slice(r["ar_q"], W, W - 1, W - c)
+        ch = self._wire(out, base + "_ch", c + 1, True, f"{r['f0_q']} ? $signed({top}) : $signed({{1'b0, {top}}})")
+        r["pp"] = self._wire(out, base + "_pp", c + 1 + wo, True, f"{ch} * {r['b_q']}")
+        r["p"] = self._wire(out, base + "_p", wp, True, f"{r['f1_q']} ? {r['pp_q']} : ({r['acc_q']} <<< {c}) + {r['pp_q']}")
+        self.unit_out[(u.cls, u.index)] = {"p": r["p"], "base": base, "regs": r}
+
+    def _mc_mul_inputs(self, u) -> list[str]:
+        geo, out = u.mc, []
+        c, W, i = geo["c"], geo["W"], geo["arg"]
+        base, r = self.unit_out[(u.cls, u.index)]["base"], self.unit_out[(u.cls, u.index)]["regs"]
+        first = self._wire(out, base + "_first", 1, False, _in_states([s for s, _ in u.bindings]))
+        a = self._operand_mux(out, base + "_a", u.bindings, lambda n: n.args[i], geo["alo"], geo["ahi"])
+        o = self._operand_mux(out, base + "_b", u.bindings, lambda n: n.args[1 - i], geo["olo"], geo["ohi"])
+        apad = self._wire(out, base + "_apad", W, True, a)   # sign extension by assignment context
+        out.append("always @(posedge clk) begin")
+        out.append(f"    {r['pp_q']} <= {r['pp']};")
+        out.append(f"    {r['acc_q']} <= {r['p']};")
+        out.append(f"    {r['f0_q']} <= {first};")
+        out.append(f"    {r['f1_q']} <= {r['f0_q']};")
+        out.append(f"    {r['ar_q']} <= {first} ? {apad} : {{{self._slice(r['ar_q'], W, W - c - 1, 0)}, {c}'d0}};")
+        out.append(f"    if ({first}) {r['b_q']} <= {o};")
+        out.append("end")
+        return out
 
     def _mc_mul(self, u, out, base, first):
         """a * b = sum over chunks of a (most significant first, the top chunk signed, the others

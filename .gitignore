@@ -6,3 +6,4 @@ obj_dir/
 .pytest_cache/
 .testmondata*
 .siliconize/
+tests/data/*.lock

@@ -310,21 +310,35 @@ Rebuilt at the derived margin (`scripts/hw_regress.py --board arty_a7_35`, 100 M
 | `ml_bilstm` | 61.5 | 91.7 | 101.1 (met) | 6837 / 5284 / 40 / 6 |
 | `ml_groupnorm` | 80.1 | 89.6 | **93.1 (misses 100 MHz)** | 14272 / 18760 / 22 / 3 |
 
-**Open: `ml_groupnorm`.** Its critical path is the first cycle of a shared multi-cycle multiplier: the FSM state register
-(fanout 385) selects the operand among 10 sources (5 LUT levels with 1.0 ns nets) and the product starts in a DSP48E1 whose
-A input is not registered (3.7 ns setup). The scheduler's estimate of that cycle (`mc_geometry`, 7.66 ns: two LUTs for the
-operand multiplexer and the DSP) does not contain the select decode of the state register that `_select_levels` prices for
-float units, so a larger margin does not shorten it: the estimate is the same at margin 0.27 and 0.32, and the ratio, which
-sets the margin, is the measure of that gap. Adding the select levels to the first cycle of every multi-cycle unit is a
-general fix, but it changes the generated Verilog of the other families (Spartan-6, iCE40, ECP5), so it is queued, not
-done (WORKPLAN M16.15).
+**`ml_groupnorm` and the first cycle of a multi-cycle unit (M16.23).** Its critical path was the first cycle of a shared
+multi-cycle multiplier: the FSM state register (fanout 385) selects the operand among 10 sources (5 LUT levels with 1.0 ns
+nets) and the product starts in a DSP48E1 whose A input is not registered (3.7 ns setup). The estimate of that cycle
+(`mc_geometry`: two LUTs for the operand multiplexer and the DSP, 7.66 ns) did not contain the select decode of the state
+register that `_select_levels` prices for a shared one-cycle unit, so no margin shortened it. Now `mc_geometry` takes the
+select levels of the unit (`_select_levels`, one for an unshared unit) and the first cycle pays them, for every family and
+for both the multiplier and the divider. Counting them alone is not enough: the first cycle of a chunked multiplier is then
+no faster than the one-cycle operation, so a multiplier that cannot meet the period starts with a cycle of its own that only
+registers the operands (`reg` in the geometry; the unit takes one cycle more; the multiplier then runs from registers, like
+its other cycles). Such a multiplier's last cycle only adds the registered last chunk product, so the next operation may register its operands in it: the unit takes a new operation every L - 1 cycles (`occupancy`). Its result comes from its registers only, so another unit's result may be its operand in the same state (it is only registered; the Verilog emits the unit's registers and result before its operand multiplexers). `fir_acc` on one multiplier at 100 MHz: 7 cycles per iteration, pipelined II 6, as before. The unit keeps its old shape when the first cycle fits. Measured (Vivado 2026.1, Arty A7-35T, 100 MHz): `ml_groupnorm` 93.1 MHz (misses) -> 103.1 MHz (met), 22 DSP48E1 as before,
+13772 LUTs (14272). A first version that only counted the levels made the unit look no faster than the plain operation, so the
+scheduler dropped the multi-cycle unit (88 DSP48E1, 70.3 MHz); the operand register cycle is what meets the clock. Over the
+snapshot set (1470 design variants of all five clock/board variants) one changes: `wide_among_narrow` on the Mojo V3
+(Spartan-6, ISE: 54.9 -> 54.8 MHz against the 50 MHz clock, both met; its multi-cycle first cycle is estimated 16.0 ns, was 13.7).
+The iCE40 and ECP5 variants and the other designs are byte-identical; a divider that cannot fit its first cycle
+(`div_by_expr`, 2 dividers, 100 MHz) now registers its operands first (exhaustive simulation equal to Python).
 
-Fit estimate (`fit.py`): the Artix-7 LUT estimate is still not calibrated. The LUT model has four coefficients fitted to
-the vendor's numbers of 59 designs for Spartan-6; for Artix-7 only five designs have a Vivado build (a build takes 20-60
-minutes and 3-10 GB), too few to fit four coefficients. The machinery is in place: `scripts/hw_regress.py --board
-arty_a7_35` for all designs, then `scripts/calibrate_fit.py --board arty_a7_35` writes `tests/data/vivado_map_luts.json` and
-the fit. The measured data so far (Vivado slice LUTs against the estimate): `ml_bilstm` 6837 (estimate 8638 for the earlier
-build).
+Fit estimate (`fit.py`): the Artix-7 LUT estimate is calibrated against Vivado's synthesis (M16.24). `scripts/calibrate_fit.py --board
+arty_a7_35` compiles every `scripts/hw_regress.py` design for the Arty A7 (75 designs; the two cycle-level pin designs have no board
+wrapper), runs `synth_design` and `report_utilization` on the board design (synthesis only, a few minutes each, two Vivado runs at once),
+counts the same design with Yosys (`synth_xilinx`) and writes `tests/data/vivado_map_luts.json` (slice LUTS, registers, DSP48E1 and block
+RAM tiles of both). The estimate is `1484 + 0.305 LUT + 2.18 CARRY4 + 48.4 DSP48E1` over the Yosys counts (`fit.XILINX7`), a linear
+programme as for Spartan-6 and MAX 10: never below Vivado's LUT count of any design, its overestimate smallest where the designs are big
+(1.00 / 1.06 / 1.26 minimum / mean / maximum of estimate over Vivado for the 7 designs above 5,000 LUTs). Flip-flops and ROM bits earned no
+weight (the coefficient is 0). The DSP term is the one new in this fit: Yosys maps the multipliers of a design to DSP48E1 blocks, Vivado builds
+many of them from LUTs (`matmul4_fit`: 64 Yosys DSP blocks, none in Vivado, 5,123 LUTs against Yosys' 787; `ml_conv_dilated` 56 against 2);
+without the term the fit needs a constant of 4,700 LUTs and refuses designs that fit. `tests/test_fit.py` recomputes the coefficients from the data
+and pins "estimate >= Vivado" on every design. Artix-7 is now an enforced family: a board build whose estimate is above the 20,800 LUTs
+is refused, the ML layout loop (`QuantizedModel.write(board=...)`) judges layouts with it, and a design above 90% gets the routing warning.
 
 ## 2c. ECP5 board fixes (M16.14)
 
@@ -713,7 +727,7 @@ and `fft.fft64_loop`, which could now overlap at II 64 of 67 cycles. Overlapping
 registers per value, no phase-register sharing), and fft64_loop fills the LX9: pipelined it needs an estimated 12,474 of
 5,720 LUTs. So the decision follows the device, not a ratio: for a board build (`board_design.fit_pipelining`), a design
 with a pipelined loop is checked with the same LUT estimate every build makes (`siliconize.fit`, the whole board design
-through Yosys); if the estimate refuses it, or finds it crowded (above 90% of the LUTs, `fit.CROWDED`), the design is compiled again with pipelining off (found by M16.16: `ocr8_cnn4` pipelined is estimated at 5,596 of 5,720 LUTs, maps at 99% of the slices and runs at 31.5 ns against the 20 ns clock; unpipelined it is 4,202 LUTs, 73%, as on the board in HW_RESULTS.md). Without a board, without Yosys or for a device whose estimate is not enforced (iCE40, ECP5, Artix-7) nothing changes (always pipelined, as before); MAX 10 is judged
+through Yosys); if the estimate refuses it, or finds it crowded (above 90% of the LUTs, `fit.CROWDED`), the design is compiled again with pipelining off (found by M16.16: `ocr8_cnn4` pipelined is estimated at 5,596 of 5,720 LUTs, maps at 99% of the slices and runs at 31.5 ns against the 20 ns clock; unpipelined it is 4,202 LUTs, 73%, as on the board in HW_RESULTS.md). Without a board, without Yosys or for a device whose estimate is not enforced (iCE40) nothing changes (always pipelined, as before); Artix-7 (the Vivado-calibrated estimate, M16.24) and MAX 10 are judged
 like Spartan-6 (Quartus' synthesis, docs/ML.md "The fit judge"). fft64_loop is therefore as before
 on the Mojo V3 (byte-identical in the snapshot), while without a board it overlaps (535 -> 518 cycles at 50 MHz). Pipelining that does not shorten the loop is already ruled out by the cycle counts (`trips * II + exit`
 must be below the plain schedule's). RTL and cycle model of both were checked against Python
@@ -752,9 +766,9 @@ of the LUTs (98% of the slices) and routes. The estimate is conservative for som
 Convolution feature maps are registers (one flip-flop and about one LUT per bit); only Dense, recurrent and
 transformer layers have a block-RAM layout.
 
-Spartan-6 and ECP5 have an estimate calibrated against ISE and nextpnr (`fit.CALIBRATED`); MAX 10 is judged by Quartus' own synthesis, and by the Fitter
+Spartan-6, ECP5 and Artix-7 have an estimate calibrated against ISE, nextpnr and Vivado (`fit.CALIBRATED`); MAX 10 is judged by Quartus' own synthesis, and by the Fitter
 where the synthesis puts the design up to 20% over the device (without Quartus: a Yosys count calibrated against Quartus over all
 hw_regress designs; `fit.VENDOR`, `fit.PROXY`, docs/ML.md "The fit judge"). For a model, `QuantizedModel.write(board=...)`
 compiles each candidate layout for the board and measures it with that judge, moving one more stage to a loop with block-RAM weights
-until the design fits (`siliconize/ml/fitloop.py`). For the other families (iCE40, Artix-7) the estimate is reported but not
+until the design fits (`siliconize/ml/fitloop.py`). For the other families (iCE40) the estimate is reported but not
 enforced and the layout is the formula's choice (`siliconize/ml/layout.py`)

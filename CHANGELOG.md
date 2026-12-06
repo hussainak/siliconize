@@ -3,6 +3,73 @@
 All notable changes to siliconize are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The VS Code extension (Siliconize Studio) is versioned separately.
 
+## [0.11.0] - 2026-12-06
+
+### Changed
+
+* **RAM layer cost per family measured (M16.27).** The RAM terms of `layout.FAMILY_COST` (base and cost per register element of a
+  Dense layer with its weights in block RAM) are fitted to 40 builds counted with each family's own tool
+  (`scripts/calibrate_ram_cost.py`, `tests/data/ram_cost.json`, recomputed by `tests/test_ram_cost.py`); the ECP5 estimate was
+  below Yosys for a 64-64-2 model. The formula's first layout changes for `tiny_transformer` on the MAX1000 (14 -> 13 loops) and `seq_lstm` on
+  the iCEBreaker (1 -> 2; the fit judge then settles at 15 and 1, both simulated equal to Python); new constants (base, per element):
+  iCE40 372/36, ECP5 647/32, Spartan-6 450/23, Artix-7 406/12, MAX 10 0/150 (were 1236/15, 600/7 and 231/4); Quartus keeps a MAX 10 weight ROM in logic elements, which the table now says.
+* **Delay model of a multi-cycle unit's first cycle (M16.23).** The first cycle of a shared multi-cycle multiplier or divider
+  now counts the select levels of its operand multiplexer (`mc_geometry`, all families), and a unit that still misses the
+  period registers its operands in a cycle of its own (one cycle more per operation, a few more flip-flops; a registered multiplier takes the next
+  operation in its last cycle and may take another unit's result in the same state; units that fit are unchanged). `ml_groupnorm` on the Arty A7: 93.1 -> 103.1 MHz in Vivado (met; it missed 100 MHz). Of the generated
+  designs of the snapshot set only `wide_among_narrow` on the Mojo V3 changes (ISE 54.9 -> 54.8 MHz, 50 MHz met); iCE40 and
+  ECP5 output is byte-identical (docs/TIMING.md, section 2b).
+* **Artix-7 fit estimate calibrated against Vivado (M16.24).** `scripts/calibrate_fit.py --board arty_a7_35` compiles all 75 board
+  designs of `scripts/hw_regress.py` (the two pin-level designs have no board wrapper), runs Vivado 2026.1 synthesis on each (LUTs,
+  flip-flops, DSP48E1, block RAM tiles; `tests/data/vivado_map_luts.json`) and fits `fit.XILINX7` (`1484 + 0.305 LUT + 2.18 CARRY4 +
+  48.4 DSP48E1` over Yosys' counts) with the linear programme of Spartan-6 and MAX 10: never below Vivado, 1.00 / 1.06 / 1.26
+  (minimum / mean / maximum) of Vivado's slice LUTs for the 7 designs above 5,000 LUTs. The DSP term is new: Vivado builds the multipliers
+  of many designs (`matmul4_fit`, `ml_conv_dilated`) from LUTs where Yosys uses DSP blocks. Artix-7 is now an enforced family: a board
+  build whose estimate is over the 20,800 LUTs is refused and the ML layout loop judges layouts with it (it was reported only). No generated file changes:
+  the 75 designs of the hardware regression and the 294 functions of `scripts/snapshot_verilog.py` for `--board arty_a7_35`
+  are byte-identical before and after (the largest, `ml_groupnorm`, is estimated at 15,205 LUTs, 73%; Vivado 14,504, so nothing is refused or re-laid out). `tests/test_fit.py`
+  recomputes the coefficients from the data. `scripts/snapshot_verilog.py` has an `xilinx7` variant (`--board arty_a7_35`).
+
+* **Loop and unrolled costs of the layout formula measured per family (M16.21, M16.25).** `layout.LOOP_COST` (the LUTs of a
+  LayerNorm / RMSNorm loop and of a Softmax loop) and `layout.OP_COST` (the LUTs per element of the unrolled multiply-accumulate,
+  LayerNorm element, Softmax element and Add element) are now the means of designs measured with each family's own tool: Quartus
+  for MAX 10, Vivado for Artix-7, Yosys of the build flow for iCE40 and ECP5, the calibrated Yosys count for Spartan-6
+  (`scripts/calibrate_loop_cost.py` and `scripts/calibrate_op_cost.py`, `tests/data/loop_cost.json` and `tests/data/op_cost.json`,
+  70 and 115 builds; `tests/test_loop_cost.py` and `tests/test_op_cost.py` recompute the tables). The old values were guesses (the
+  iCE40 norm loop was 9,000 and is 1,310 to 1,840, the iCE40 LayerNorm element 890 is 137, the MAX 10 / Artix-7 Softmax element 300 is
+  about 1,000). A loop's cost grows with its row length (4.1 times from 16 to 64 values on Spartan-6), so the loop table has one entry
+  per row length (16, 32, 64) and `layout.loop_cost` interpolates. The formula is still only the first layout the fit judge tries
+  (docs/ML.md, "The loop cost table", "The unrolled cost table"). Layouts that change (formula, before the fit judge): the tiny
+  transformer takes 14 loops instead of 15 on the XC6SLX9 (the embedding stays unrolled) and the MAX 1000, 11 instead of 13 on
+  Artix-7, 10 instead of 13 on the ECP5-25F; `ml_groupnorm` takes 3 loops instead of 4 on the iCEBreaker, 2 instead of 3 on the
+  Mojo V3 and 1 instead of 3 on the MAX 1000; `ml_layernorm` and `ml_softmax` keep their layout on every board. The formula now stops earlier than it used to (it says 3,559 LUTs
+  for the tiny transformer with every stage a loop on the XC6SLX9, ISE measured about 4,900, and leaves the embedding unrolled, which
+  does not fit: 6,275 by the fit estimate), so `examples/ml/train_tiny_transformer.py --board B` now writes through the fit judge like
+  the other board flows (`report.finish(board=)`: more stages become loops while the board's estimate says the design does not fit);
+  for the Mojo V3 that gives the same all-loop layout as before (ISE 4,899 LUTs, timing met).
+
+* **`examples/ml/tiny_transformer_fpga.py` regenerated** with the measured costs (`train_tiny_transformer.py --board ulx3s_25f`):
+  same weights, the output layer now keeps its weights in block RAM; the ECP5 estimate in its docstring is about 9,165 LUTs
+  (was 18,221).
+* **The ISE timing check of the ML layers follows the board flow:** a design the fit estimate refuses for the Mojo V3 (GroupNorm:
+  about 6,076 of 5,720 LUTs, the board flow writes the Verilog and stops) is not expected to place in ISE; any other ISE failure
+  still fails the test. Board regression for 0.11.0: 76 of 77 designs PASS with 0 link retries (`ml_groupnorm` does not fit).
+
+### Fixed
+
+* The Mojo loader repeats its whole documented handshake (reboot, load command, length, wait for `O`), at most three times,
+  when a stray byte from a free-running design arrives where the bootloader's `O` belongs (M16.26: three loads after
+  `concurrent_echo` failed); pending input is dropped before the length is sent. A failure after the bitstream is still raised at once.
+* The board-level UART testbench's time budget counts the design's proven latency per call, not only the UART frames: the
+  Mojo board transformer (68k cycles per call) timed out in simulation ("256 sent, 241 received") and passes.
+* `FloatModel.write` takes a `board` (laid out for its device), as `QuantizedModel.write` does: the tiny transformer example
+  (`examples/ml/train_tiny_transformer.py --board B`) writes through the board's fit judge since M16.25, and the float16
+  variant failed.
+* A multi-cycle multiplier that registers its operands first (M16.23) cost `fir_acc` on one multiplier at 100 MHz its fast
+  schedule (8 cycles per iteration, the pipelined loop slower than the plain one for short trip counts): such a unit now
+  takes the next operation in its last cycle and another unit's result in the same state (it only registers it), and
+  `fir_acc` is back at 7 cycles per iteration, pipelined at II 6.
+
 ## [0.10.0] - 2026-12-05
 
 ### Added

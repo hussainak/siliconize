@@ -37,8 +37,11 @@ route"), never a refusal. Where the LUTs go is listed by hardware loop (`parts`:
 loop-carried registers; each costs about a LUT again in its load multiplexer).
 
 An estimate above the device's LUTs is an error: the design is not built (no per-design override, see
-share more, shrink the design, or pick a bigger device).  Spartan-6 and ECP5 are calibrated (see ECP5 below); the other
-Yosys families are reported but not enforced.
+share more, shrink the design, or pick a bigger device).  Spartan-6 is calibrated against ISE, Artix-7 against Vivado's
+synthesis (`XILINX7`: the Yosys LUTs, CARRY4 cells and DSP blocks of the board design, fitted to the 75 Arty A7 builds of
+tests/data/vivado_map_luts.json, regenerate with ``scripts/calibrate_fit.py --board arty_a7_35``; the estimate is never below
+Vivado's slice LUTs, and 1.06 times them on average for the designs above 5,000 LUTs) and ECP5 against nextpnr (see below); the other
+Yosys family (iCE40) is reported but not enforced.
 
 ECP5 (M16.14). The Spartan-6 terms do not apply: Yosys' `synth_ecp5` has no CARRY4 or FD cells, so the Xilinx estimate saw only
 the LUT4 count and put an 11,000-LUT4 design at 7,000 (the lane count of a loop design was chosen from it: tiny_transformer got
@@ -64,17 +67,23 @@ from typing import NamedTuple
 from .scheduling import DEVICES
 from .tools import cell_counts, find_yosys, synthesize
 
-CALIBRATED = ("spartan6", "ecp5")
+CALIBRATED = ("spartan6", "ecp5", "xilinx7")
 CROWDED = 0.90       # above this share of the LUTs the design may not route (a warning, see above)
 CONSTANT, PER_YOSYS_LUT, PER_YOSYS_FF, PER_CARRY4, PER_ROM_BIT = 111.59, 0.642, 0.313, 1.971, -0.021
-ECP5 = (185.0, 0.987, 0.0, 2.786, 0.0)      # the same terms for nextpnr's TRELLIS_COMB (see above): constant, per LUT4, per CCU2C
+ECP5 = (185.0, 0.987, 0.0, 2.786, 0.0, 0.0)      # the same terms for nextpnr's TRELLIS_COMB (see above): constant, per LUT4, per CCU2C
 # Families judged by the vendor's synthesis (the module that runs it) and, without the tool, by Yosys' count for another family
 # (the Yosys synthesis command) with the coefficients (constant, per LUT, per flip-flop, per carry cell, per ROM bit) fitted
 # to the vendor's count (scripts/calibrate_fit_quartus.py). `-dsp` keeps the multipliers out of the LUTs as the vendor does
 # (the scheduler bounds them by the device's blocks).
+# Artix-7 (Vivado's synthesis of the Arty A7 builds of tests/data/vivado_map_luts.json, scripts/calibrate_fit.py --board
+# arty_a7_35): the same coefficients in the same order, plus one per DSP block Yosys maps a multiplier to. Vivado builds the
+# multipliers of many designs from LUTs (matmul4_fit: 64 Yosys DSP blocks, none in Vivado, 5,123 LUTs against Yosys' 787), so
+# without the DSP term the fit has to cover them with a constant of 4,700 LUTs; flip-flops and ROM bits earned no weight.
+XILINX7 = (1484.187, 0.305, 0.0, 2.18, 0.0, 48.376)
+COEFFICIENTS = {"ecp5": ECP5, "xilinx7": XILINX7}      # by family; the others use Spartan-6's (the five constants above, no DSP term)
 VENDOR = {"max10": "quartus"}
 UNIT = {"max10": "logic elements"}       # what the vendor of a family counts, where it is not LUTs
-PROXY = {"max10": ("synth_ice40 -dsp", (0.0, 0.803, 0.836, 0.556, 0.080))}
+PROXY = {"max10": ("synth_ice40 -dsp", (0.0, 0.803, 0.836, 0.556, 0.080, 0.0))}
 # Quartus' synthesis counts every register in a logic element of its own where the Fitter packs it with the LUT in front of it:
 # over the designs of tests/data/quartus_les.json the Fitter places up to 19.8% fewer elements than the synthesis estimates (the
 # 19 designs the Fitter was run on: ml_groupnorm, 9,637 to 7,726). A design the synthesis puts over the device by less than
@@ -137,6 +146,7 @@ class Measure(NamedTuple):
     ffs: int           # flip-flops
     carry: int         # CARRY4 cells
     rom_bits: int = 0  # bits of the design's constant `case` tables (see :func:`rom_bits`)
+    dsps: int = 0      # DSP blocks Yosys maps multipliers to (Vivado builds many of them from LUTs, see XILINX7)
 
 
 def rom_bits(verilog: str) -> int:
@@ -166,8 +176,9 @@ def parts(verilog: str, top: int = 4) -> tuple:
 def estimate(m: Measure, coefficients: tuple | None = None) -> int:
     """LUTs the vendor map will use, from the Yosys count of the full board design (`coefficients`: those of a PROXY family,
     default Spartan-6's)."""
-    const, per_lut, per_ff, per_carry, per_rom = coefficients or (CONSTANT, PER_YOSYS_LUT, PER_YOSYS_FF, PER_CARRY4, PER_ROM_BIT)
-    return round(const + per_lut * m.luts + per_ff * m.ffs + per_carry * m.carry + per_rom * m.rom_bits)
+    const, per_lut, per_ff, per_carry, per_rom, per_dsp = coefficients or (CONSTANT, PER_YOSYS_LUT, PER_YOSYS_FF, PER_CARRY4,
+                                                                          PER_ROM_BIT, 0.0)
+    return round(const + per_lut * m.luts + per_ff * m.ffs + per_carry * m.carry + per_rom * m.rom_bits + per_dsp * m.dsps)
 
 
 def measure(out: Path, design: str, wrapper: str, top: str, family: str, command: str | None = None) -> Measure | None:
@@ -181,7 +192,8 @@ def measure(out: Path, design: str, wrapper: str, top: str, family: str, command
     return Measure(sum(n for c, n in cells.items() if c.startswith(("LUT", "SB_LUT")) or c == "INV"),
                    sum(n for c, n in cells.items() if c.startswith(("FD", "SB_DFF"))),
                    cells.get("CARRY4", 0) + cells.get("SB_CARRY", 0) + cells.get("CCU2C", 0),
-                   rom_bits((Path(out) / design).read_text()))
+                   rom_bits((Path(out) / design).read_text()),
+                   sum(n for c, n in cells.items() if c.startswith("DSP")))
 
 
 def check(out: Path, design: str, wrapper: str, top: str, device: str, board=None):
@@ -193,7 +205,7 @@ def check(out: Path, design: str, wrapper: str, top: str, device: str, board=Non
         f = vendor_check(out, design, wrapper, top, device, family, board)
     else:
         m = measure(out, design, wrapper, top, family)
-        f = m and Fit(device, estimate(m, ECP5 if family == "ecp5" else None), DEVICES[device]["luts"], m.luts, family in CALIBRATED, m,
+        f = m and Fit(device, estimate(m, COEFFICIENTS.get(family)), DEVICES[device]["luts"], m.luts, family in CALIBRATED, m,
                       parts((Path(out) / design).read_text()))
     return f and replace(f, chip=f"{board.name} ({board.part})" if board is not None else "", unit=UNIT.get(family, "LUTs"))
 

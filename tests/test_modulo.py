@@ -30,7 +30,7 @@ MEM = HERE / "mem_programs.py"
 EXPECT = {
     (MOD, "dot", (("clock", 100),)): [(1, 2)],
     (MOD, "fir_acc", (("clock", 100),)): [(1, 4)],                    # a rotating window: register to register
-    (MOD, "fir_acc", (("clock", 100), ("multipliers", 1))): [(6, 7)],   # two 3-cycle products on one multiplier
+    (MOD, "fir_acc", (("clock", 100), ("multipliers", 1))): [(6, 7)],   # two products on one multiplier (operands registered first: 4 cycles, a new one every 3, chained)
     (MOD, "ram_scan", (("clock", 100),)): [(None, 1), (1, 4)],        # reads (3i) and writes (i) mod 64 meet 2+ iterations apart
     (MOD, "ram_stride", (("clock", 100),)): [(None, 1), (1, 4)],      # a[i + 3] = f(a[i]): the store is read 3 iterations later
     (MOD, "ram_two_areas", (("clock", 100),)): [(None, 1), (None, 1), (1, 2), (1, 5)],  # reads below 32, writes above: disjoint ranges

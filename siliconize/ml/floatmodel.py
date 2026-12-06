@@ -852,6 +852,11 @@ class FloatModel:
         path = Path(path)
         top = top_name or path.stem.replace("-", "_")
         path.parent.mkdir(parents=True, exist_ok=True)
+        board = kwargs.pop("board", None)          # a float module is laid out for the board's device (no fit loop)
+        if board is not None and kwargs.get("device") is None:
+            from . import layout
+
+            kwargs["device"] = layout.board_device(board)
         path.write_text(self.to_siliconize_source(top, outputs=outputs, **kwargs))
         return path
 

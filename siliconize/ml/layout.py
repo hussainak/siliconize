@@ -93,44 +93,65 @@ def board_ram_bits(board) -> int | None:
     return None if name is None else device_ram_bits(name)
 
 # Per family: the scale of the adder model for unrolled layers, and the LUTs of a RAM layer =
-# base + per_unit * (n_in + n_out). Fitted to generated 8x8 .. 32x32 models (docs/ML.md, "Capacity"). The base is the
+# base + per_unit * (the tensor elements that stay registers, `tensor_luts`). The unrolled scale was fitted to generated
+# 8x8 .. 32x32 models (docs/ML.md, "Capacity"). The RAM terms are measured per family with its own tool (the linear programme
+# of scripts/calibrate_ram_cost.py over 8 MLPs of 8x8 .. 64x64 with every Dense layer in the RAM form, never below a measured
+# count: tests/data/ram_cost.json; tests/test_ram_cost.py recomputes them; docs/ML.md "Capacity"). The base is the
 # requantization multiplier and the multiply-accumulate: iCE40 builds them from LUTs (Yosys' default `synth_ice40`
-# infers no SB_MAC16), ECP5 and Xilinx put them in DSP blocks. xilinx7 reuses spartan6 (not measured).
+# infers no SB_MAC16), ECP5 and Xilinx put them in DSP blocks. MAX 10: Quartus 25.1 keeps the weight ROM in logic elements
+# (9,552 for a 64x64 layer, growing with the weights), so its per-unit term (150) is an upper bound of the points, not a model.
+# xilinx7 and max10 share the unrolled scale of spartan6 (not measured).
 FAMILY_COST = {
     #            unrolled scale, RAM base, RAM per input/output
-    "ice40": (1.15, 1236, 15),
-    "ecp5": (0.65, 600, 7),
-    "spartan6": (0.60, 231, 4),
-    "xilinx7": (0.60, 231, 4),
-    "max10": (0.60, 231, 4),            # (as spartan6: not measured)
+    "ice40": (1.15, 372, 36),
+    "ecp5": (0.65, 647, 32),
+    "spartan6": (0.60, 450, 23),
+    "xilinx7": (0.60, 406, 12),
+    "max10": (0.60, 0, 150),
 }
 
-# The other stages, per family: LUTs of one general 8 x 8 multiply-accumulate, of one element of a LayerNorm row (a
-# square, a product with the reciprocal, a gain; the divider and square root once per row) and of one element of a
-# Softmax row (an exp table lookup, a division by the row sum): docs/ML.md, "Transformer capacity".
-ELEMENT_ADD = 70         # LUTs of one element of an Add of two int8 tensors (two constant multiplications and the sum)
+# The other stages unrolled, per family, in LUT equivalents per element: of one general 8 x 8 multiply-accumulate (a MatMul
+# product, a `Mul`), of one element of a LayerNorm row (a square, a product with the reciprocal, a gain; the divider and square
+# root once per row), of one element of a Softmax row (an exp table lookup, a division by the row sum) and of one element of an
+# Add of two int8 tensors (two constant multiplications and the sum; a rescale takes half). The mean of designs measured with
+# each family's own tool, like `LOOP_COST` (tests/data/op_cost.json, scripts/calibrate_op_cost.py; tests/test_op_cost.py
+# recomputes this table from the data; docs/ML.md "The unrolled cost table").
 OP_COST = {
-    #            multiply-accumulate, norm element, softmax element
-    "ice40": (240, 890, 600),
-    "ecp5": (60, 100, 260),
-    "spartan6": (50, 180, 300),
-    "xilinx7": (50, 180, 300),
-    "max10": (50, 180, 300),
+    #            multiply-accumulate, norm element, softmax element, add element
+    "ice40": (106, 137, 304, 40),
+    "ecp5": (37, 135, 183, 22),
+    "spartan6": (35, 134, 169, 17),
+    "xilinx7": (57, 218, 942, 26),
+    "max10": (34, 157, 998, 18),
 }
 
 
 # The loop forms of LayerNorm / RMSNorm (`_norm_stats`, `_norm_apply`) and Softmax (`_softmax_stats`, `_softmax_apply`), in LUT
-# equivalents per family (the tiny transformer's, Yosys, docs/ML.md "Transformer capacity": a LayerNorm is one integer square
-# root (28 bits, unrolled), a divider and 5 multipliers; a Softmax a divider and the exp table). iCE40: scaled from ECP5 by
-# the multiplier cost, not measured.
+# equivalents per family: the mean cost of the measured loops with that row length (16, 32 and 64 values: `LOOP_ROWS`), each
+# measured with its family's own tool (tests/data/loop_cost.json, scripts/calibrate_loop_cost.py; tests/test_loop_cost.py
+# recomputes this table from the data; docs/ML.md "The loop cost table"). The cost of a norm loop grows with the row length
+# (by a factor of 4.1 from 16 to 64 values on Spartan-6, 1.2 to 2.1 elsewhere), so `loop_cost` interpolates between the points.
+LOOP_ROWS = (16, 32, 64)
 LOOP_COST = {
-    #            norm, softmax
-    "ice40": (9000, 5000),
-    "ecp5": (2700, 2300),
-    "spartan6": (1700, 900),
-    "xilinx7": (1700, 900),
-    "max10": (4000, 900),              # norm: Quartus Fitter, 4-input LUTs, docs/ML.md "The fit judge" (softmax: as spartan6, not measured)
+    #            norm at 16, 32, 64 values per row      softmax at 16, 32, 64
+    "ice40": ((1310, 1370, 1840), (730, 760, 850)),
+    "ecp5": ((920, 880, 1360), (750, 770, 970)),
+    "spartan6": ((1060, 2260, 4380), (360, 360, 1100)),
+    "xilinx7": ((850, 830, 1000), (560, 610, 600)),
+    "max10": ((1830, 1660, 2020), (1310, 1400, 1550)),
 }
+
+
+def loop_cost(stage, family: str) -> int:
+    """LUTs of the loop form of a LayerNorm / RMSNorm / Softmax stage: `LOOP_COST` at the stage's row length, linear between
+    the measured lengths and flat beyond them."""
+    norm = isinstance(stage, QNorm)
+    costs = LOOP_COST[family][0 if norm else 1]
+    d = len(stage.gains) if norm else stage.width
+    for (d0, c0), (d1, c1) in zip(zip(LOOP_ROWS, costs), zip(LOOP_ROWS[1:], costs[1:])):
+        if d <= d1:
+            return c0 if d <= d0 else round(c0 + (c1 - c0) * (d - d0) / (d1 - d0))
+    return costs[-1]
 
 
 # Recurrent layers (LSTM / GRU), per family, fitted to generated seq_lstm models (docs/ML.md, "Recurrent layers"): the
@@ -180,7 +201,7 @@ def unrolled_luts(stage, family: str) -> int:
         return round(luts * stage.rows * FAMILY_COST[family][0])
     if isinstance(stage, ELEMENTWISE):
         return elementwise_luts(stage, family)
-    mac, norm_elem, soft_elem = OP_COST[family]
+    mac, norm_elem, soft_elem, _ = OP_COST[family]
     if isinstance(stage, QMatMul):
         batch, m, k, n = stage.dims
         return batch * m * n * k * mac
@@ -203,9 +224,9 @@ def elementwise_luts(stage, family: str, n: int | None = None) -> int:
     if isinstance(stage, QLut):
         return n * (256 * 8 // LUT_BITS[family])
     if isinstance(stage, QBinary):
-        return n * (OP_COST[family][0] if stage.op == "mul" else ELEMENT_ADD)
+        return n * (OP_COST[family][0] if stage.op == "mul" else OP_COST[family][3])
     if isinstance(stage, QRescale):
-        return n * ELEMENT_ADD // 2
+        return n * OP_COST[family][3] // 2
     if isinstance(stage, QEmbed):
         return n * ELEMENT_EMBED
     return 0
@@ -222,7 +243,7 @@ def tensor_luts(per_unit: int, n: int, from_input: bool = False) -> int:
 def ram_luts(stage, family: str) -> int:
     """LUTs of the loop form. Dense: multiply-accumulate and requantization, plus the tensors that stay registers
     (`tensor_luts`). MatMul: one multiply-accumulate. LayerNorm / Softmax: the statistics loop (a divider, a square
-    root or the exp table) and the normalising one (`LOOP_COST`). Element-wise stages: one element's arithmetic."""
+    root or the exp table) and the normalising one (`loop_cost`). Element-wise stages: one element's arithmetic."""
     _, base, per_unit = FAMILY_COST[family]
     mac = OP_COST[family][0]
     from_input = stage.src[0] == 0
@@ -235,8 +256,8 @@ def ram_luts(stage, family: str) -> int:
         batch, m, k, n = stage.dims
         return (base + mac + tensor_luts(per_unit, batch * m * k, from_input)
                 + tensor_luts(per_unit, batch * k * n, stage.src[1] == 0) + tensor_luts(per_unit, batch * m * n))
-    cost = LOOP_COST[family][0 if isinstance(stage, QNorm) else 1]
-    return cost + tensor_luts(per_unit, len(stage.in_ranges), from_input) + tensor_luts(per_unit, len(stage.in_ranges))
+    n = len(stage.in_ranges)
+    return loop_cost(stage, family) + tensor_luts(per_unit, n, from_input) + tensor_luts(per_unit, n)
 
 
 def ram_bits(stage, device: dict, weight_bits: int = 8) -> int:

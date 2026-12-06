@@ -59,21 +59,28 @@ def load(bitstream: str | Path, port: str, flash: bool = False, progress=None) -
         # serial line (a pin design) can also leave a stray byte in flight that arrives in place of the answer
         # (seen: b'\x03' after i2c_probe). Nothing of the bitstream was sent yet, so in both cases the same
         # documented sequence is simply repeated; any later failure is raised at once.
+        # The handshake (command, 'R', length, 'O') is repeated as a unit while nothing of the bitstream has been
+        # sent: the free-running design left in the FPGA can also put a byte after the 'R' (seen after
+        # concurrent_echo: three loads in a row got a stray byte where 'O' belongs). Pending input is dropped
+        # before the length goes out, and a stray byte there only costs another reboot. Later failures raise.
         for attempt in range(1, LOAD_ATTEMPTS + 1):
             _reboot(ser)
             ser.reset_input_buffer()
             ser.write(b"F" if flash else b"R")
-            got = ser.read(1)
-            if got == b"R":
+            step, want, got = "the load command", b"R", ser.read(1)
+            if got == want:
+                ser.reset_input_buffer()
+                ser.write(struct.pack("<I", len(data)))
+                step, want = "the length", b"O"
+                got = ser.read(1)
+            if got == want:
                 break
             if attempt == LOAD_ATTEMPTS:
-                raise LoaderError(f"Mojo bootloader: expected b'R' after the load command, got {got!r}"
+                raise LoaderError(f"Mojo bootloader: expected {want!r} after {step}, got {got!r}"
                                   f" (attempt {attempt} of {LOAD_ATTEMPTS})")
-            what = f"got {got!r} instead of b'R'" if got else "no answer"
-            print(f"Mojo bootloader: {what} after the load command (attempt {attempt}), rebooting it again",
+            what = f"got {got!r} instead of {want!r}" if got else "no answer"
+            print(f"Mojo bootloader: {what} after {step} (attempt {attempt}), rebooting it again",
                   file=sys.stderr)
-        ser.write(struct.pack("<I", len(data)))
-        _expect(ser, b"O", "the length")
         for i in range(0, len(data), 4096):
             ser.write(data[i:i + 4096])
             if progress:

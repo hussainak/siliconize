@@ -1131,6 +1131,7 @@ def emit_board_testbench(graph: Graph, board: Board, n_vectors: int, vector_file
     flow_monitor = _flow_monitor(b, period)
     uart_tasks = _uart_tasks(nid, nin, nout)
     timeout_ns = int(5_000_000 * period / 20 + 0.5)
+    call_cycles = 2 * min(getattr(graph, "max_latency", 0) or 0, 1_000_000)   # a call's proven worst-case latency, twice (capped: a hang still ends)
     idle_gap = int(b.clock_hz // 1000 * 2 * period) + 1000      # > the wrapper's partial-frame timeout (ns)
 
     return f"""\
@@ -1306,8 +1307,9 @@ module tb_{b.top};
     end
 
     initial begin
-        // budget: the calls, the 6 damaged frames and the idle gaps after them, plus slack
-        #({timeout_ns + 6 * idle_gap} + (N + 7) * {(nin + nout + 4) * 10 * clks * 4} * 2 * HALF);
+        // budget: the calls (their frames and the design's proven latency), the 6 damaged frames and the idle gaps after
+        // them, plus slack
+        #({timeout_ns + 6 * idle_gap} + (N + 7) * {(nin + nout + 4) * 10 * clks * 4 + call_cycles} * 2 * HALF);
         $display("FAIL: timeout after %0d sent, %0d received", sent, rcvd);
         $finish;
     end

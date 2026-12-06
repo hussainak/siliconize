@@ -166,7 +166,7 @@ def test_schedule_respects_constraints(case):
                 ops = {tuple(a.id for a in n.args) for sts, n in u.spans if st in sts}
                 assert len(ops) == 1
             if u.mc:
-                assert all(len(sts) == u.mc["L"] for sts, _ in u.spans)
+                assert all(len(sts) == u.mc.get("II", u.mc["L"]) for sts, _ in u.spans)   # (a unit may take the next one in the last cycle)
     for kind in ("mul", "div"):
         if kind in g.limits:                                  # every operation is bound to a unit
             bound = sum(len(u.bindings) for u in g.units if u.kind == kind)

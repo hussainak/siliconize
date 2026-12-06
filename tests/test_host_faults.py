@@ -373,3 +373,64 @@ def test_mojo_load_retries_after_a_stray_byte_from_the_running_design(monkeypatc
     mojo_loader.load(bit, "fake")
     assert not answers and written[:2] == [b"R", b"R"]
     assert "got b'\\x03' instead of b'R'" in capsys.readouterr().err
+
+
+def _fake_mojo(monkeypatch, tmp_path, answers):
+    import serial
+
+    from siliconize.boards import mojo_loader
+
+    written, flushes = [], []
+
+    class FakeSerial:
+        dtr = True
+
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def reset_input_buffer(self):
+            flushes.append(len(written))
+
+        def write(self, b):
+            written.append(bytes(b))
+
+        def read(self, n):
+            return answers.pop(0) if answers else b""
+
+    monkeypatch.setattr(serial, "Serial", FakeSerial)
+    monkeypatch.setattr(mojo_loader.time, "sleep", lambda s: None)
+    bit = tmp_path / "x.bin"
+    bit.write_bytes(bytes(5000))
+    return mojo_loader, bit, written, flushes
+
+
+def test_mojo_load_retries_after_a_stray_byte_where_the_o_belongs(monkeypatch, tmp_path, capsys):
+    """After concurrent_echo three loads got a stray byte instead of b'O' (M16.26): the handshake is repeated."""
+    answers = [b"R", b"\x07", b"R", b"O", b"D"]
+    loader, bit, written, flushes = _fake_mojo(monkeypatch, tmp_path, answers)
+    loader.load(bit, "fake")
+    assert not answers
+    assert written[:4] == [b"R", (5000).to_bytes(4, "little"), b"R", (5000).to_bytes(4, "little")]
+    assert 1 in flushes  # pending input dropped between 'R' and the length
+    assert "instead of b'O' after the length" in capsys.readouterr().err
+
+
+def test_mojo_load_still_reports_a_real_length_error(monkeypatch, tmp_path):
+    answers = [b"R", b"\x07"] * 3
+    loader, bit, written, _ = _fake_mojo(monkeypatch, tmp_path, answers)
+    with pytest.raises(loader.LoaderError, match=r"expected b'O' after the length, got b'\\x07' \(attempt 3 of 3"):
+        loader.load(bit, "fake")
+    assert all(len(w) <= 4 for w in written)  # no bitstream byte was sent
+
+
+def test_mojo_load_failure_after_the_bitstream_is_not_retried(monkeypatch, tmp_path):
+    answers = [b"R", b"O", b"X"]
+    loader, bit, written, _ = _fake_mojo(monkeypatch, tmp_path, answers)
+    with pytest.raises(loader.LoaderError, match="expected b'D' after the bitstream"):
+        loader.load(bit, "fake")

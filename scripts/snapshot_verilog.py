@@ -7,8 +7,8 @@
     python scripts/snapshot_verilog.py build/snapshot_after.json --compare build/snapshot_before.json
 
 Every public function of the test program modules, the examples and the benchmarks is compiled through the
-command line (in-process) in five variants: default, ``--clock 50MHz``, ``--board mojo_v3`` (Spartan-6) and ``--board icebreaker`` /
-``ulx3s_25f`` (iCE40 and ECP5, the delay models of the open flows), without the
+command line (in-process) in six variants: default, ``--clock 50MHz``, ``--board mojo_v3`` (Spartan-6), ``--board icebreaker`` /
+``ulx3s_25f`` (iCE40 and ECP5, the delay models of the open flows) and ``--board arty_a7_35`` (Artix-7), without the
 default check chain: only generation is hashed.  The SHA-256
 of every file written (Verilog, testbench, vectors, board wrapper, host layout JSON, board testbench, build
 scripts; not the tools' logs, which hold their run times) and of the console output goes into the JSON file.  A design or variant that legitimately fails to
@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MODULES = [f"tests/{n}.py" for n in ("programs", "seq_programs", "fixed_programs", "sched_programs",
                                      "pipe_programs", "stream_programs", "numpy_programs")]
 VARIANTS = {"default": [], "clock50": ["--clock", "50MHz"], "board": ["--board", "mojo_v3"],
-            "ice40": ["--board", "icebreaker"], "ecp5": ["--board", "ulx3s_25f"]}   # (the open families: their delay models)
+            "ice40": ["--board", "icebreaker"], "ecp5": ["--board", "ulx3s_25f"],   # (the open families: their delay models)
+            "xilinx7": ["--board", "arty_a7_35"]}                                       # (Artix-7: delay model and fit estimate)
 
 
 def sha(data: bytes) -> str:

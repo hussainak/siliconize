@@ -1,6 +1,6 @@
 # Roadmap
 
-siliconize is early software (version 0.10). This page lists what is known to be missing and what
+siliconize is early software (version 0.11). This page lists what is known to be missing and what
 would make the project more useful. It is a list of intentions, not a promise of dates.
 
 ## Model import: what 0.2 and 0.3 delivered and what is next

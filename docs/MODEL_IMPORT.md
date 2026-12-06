@@ -946,7 +946,7 @@ What the lines mean:
 * **`lint: clean`**: Verilator lint with all warnings on.
 * **`simulation: PASS`**: the generated Verilog, simulated, matched Python on all 1,512 vectors.
 * **`board simulation`**: the same, through the board's USB-serial bridge.
-* **`fit: ...`**: an estimate of the area, printed for every board's device: enforced for Spartan-6, ECP5 and MAX 10, reported only for the other families; discussed next.
+* **`fit: ...`**: an estimate of the area, printed for every board's device: enforced for Spartan-6, ECP5, Artix-7 and MAX 10, reported only for iCE40; discussed next.
 
 Run `python -m siliconize --help` for `--netlist` (simulate the vendor's or Yosys's synthesized netlist against Python),
 `--synth` (Yosys resource counts) and `--build` (run the board's tested bitstream flow). Which flow `--build` runs depends on the board: Yosys + nextpnr for iCE40, ECP5 and Gowin; a vendor tool where the family needs one
@@ -973,7 +973,7 @@ DSP48A1 blocks; `--list-boards` and [BOARDS.md](BOARDS.md) name the device of ev
   ```
 
   (This is a 20-tree, depth-6 random forest on the 64-pixel digits, 10 classes. The fit check is calibrated against vendor
-  builds, and enforced, for Spartan-6 (ISE map) and ECP5 (nextpnr); for other families the estimate is reported but not enforced.)
+  builds, and enforced, for Spartan-6 (ISE map), ECP5 (nextpnr), Artix-7 (Vivado) and MAX 10 (Quartus); for iCE40 the estimate is reported but not enforced.)
 
 The estimate is deliberately conservative. For the Iris module on a Spartan-6 board it said 2,103 LUTs; the vendor tool's full build of the
 equivalent module measured 1,576 (section 6). For a convolutional model the compiler also **shares multipliers** on its own

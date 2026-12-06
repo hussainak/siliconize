@@ -89,12 +89,13 @@ def float_format_report(fmodel, calib_x, split, float_logits) -> tuple[str, dict
 
 
 def finish(qmodel, float_logits, split, out_path, top_name: str, what: str, title: str, class_names,
-           device: str | None = None) -> dict:
+           device: str | None = None, board=None) -> dict:
     """Compare the integer model with the framework's float model on ``split`` = (x_train, y_train, x_test,
     y_test), write the generated siliconize module with its accuracy table, and print both.
 
     ``float_logits(x)`` returns the framework's own logits for the model's input rows. ``device``: the device the
-    weight layout is chosen for (layout.py; default: the largest known).
+    weight layout is chosen for (layout.py; default: the largest known). ``board``: a catalog `Board`; the module is laid out for
+    its device and checked with the board's fit estimate, more stages becoming loops while it does not fit (`QuantizedModel.write`).
     """
     x_train, y_train, x_test, y_test = split
     results = {
@@ -114,7 +115,7 @@ def finish(qmodel, float_logits, split, out_path, top_name: str, what: str, titl
         table += "\n" + text
     table += f"\n    importer check: max |framework logit - imported float graph logit| = {diff:.2e}"
     path = qmodel.write(out_path, top_name, title=title, report=table, examples=(x_test, y_test),
-                        class_names=class_names, device=device)
+                        class_names=class_names, device=device, board=board)
     try:
         path = Path(path).resolve().relative_to(Path.cwd())
     except ValueError:

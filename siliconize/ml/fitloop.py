@@ -9,7 +9,7 @@ the board wrapper. So the generated design is compiled for the board and measure
 stage as a loop with its weights in block RAM) until one fits or no stage is left to move (the design is then written
 as it is, and ``--board`` says in numbers that it does not fit, see ``Fit.message``).
 
-Only a device whose estimate is enforced judges: Spartan-6 (``fit.CALIBRATED``, against ISE) and MAX 10 (the logic
+Only a device whose estimate is enforced judges: Spartan-6, ECP5 and Artix-7 (``fit.CALIBRATED``, against ISE, nextpnr and Vivado) and MAX 10 (the logic
 elements Quartus' own synthesis reports, or, without Quartus, Yosys' count calibrated against it: ``fit.VENDOR``,
 ``fit.PROXY``); for any other the formula's choice stands.
 """

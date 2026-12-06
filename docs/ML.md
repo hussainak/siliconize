@@ -580,10 +580,10 @@ needs external memory. `device=` goes to `QuantizedModel.write` / `to_siliconize
 models keep the unrolled layout (byte-identical modules) unless no known device holds them. The generated module's docstring records the layout.
 Pick the board's device: a model that fits the Mojo's XC6SLX9 unrolled may need the RAM layout on an iCE40 UP5K.
 
-The estimates are Yosys cell counts fitted per family (`layout.FAMILY_COST`: unrolled model x 1.15 / 0.65 / 0.60 for iCE40 /
-ECP5 / Spartan-6; RAM layer 1236 / 378 / 231 LUTs + 15 / 8 / 4 per input and output); they are upper bounds within about
-1.5x, not guarantees (the vendor map decides, `siliconize.fit`). iCE40 is dearest because Yosys' default `synth_ice40` builds
-the multipliers from LUTs; ECP5 and Xilinx use DSP blocks. Conv2D weights stay in logic ROMs, and
+The estimates are cell counts of each family's own tool (`layout.FAMILY_COST`: the unrolled model x 1.15 / 0.65 / 0.60 for
+iCE40 / ECP5 / Spartan-6, fitted once to 8x8 .. 32x32 models; the RAM layer terms measured since M16.27: base + per element of a
+tensor that stays registers, 372 + 36 iCE40, 647 + 32 ECP5, 450 + 23 Spartan-6, 406 + 12 Artix-7, 0 + 150 MAX 10); they are upper bounds, never below a measured point (up to about 3x above it for the small models), not guarantees (the vendor map decides, `siliconize.fit`). iCE40 is dearest because Yosys' default `synth_ice40` builds
+the multipliers from LUTs; ECP5 and Xilinx use DSP blocks. The RAM terms are the linear programme of `scripts/calibrate_ram_cost.py` over 8 MLPs of 8x8 .. 64x64 with every Dense layer in the RAM form, counted by Yosys (iCE40, ECP5, the calibrated Spartan-6 count), Vivado (Artix-7) and Quartus (MAX 10); data in `tests/data/ram_cost.json`, `tests/test_ram_cost.py` recomputes them. Quartus 25.1 keeps the weight ROM of a MAX 10 design in logic elements (9,552 for a 64x64 layer), so the MAX 10 per-element term is an upper bound of those points and a MAX 10 RAM layer is dearer than on the other families. Conv2D weights stay in logic ROMs, and
 a tensor below 512 bits lives in registers (256 bits for a list that is only updated by indexed stores, `timing.RAM_MIN_BITS_STORED`) (a 64-wide hidden layer costs about 1,000 LUTs of multiplexer and registers); since
 M13.10 a larger one is a RAM that the loop writes and the later loops read (`siliconize/memory.py`).
 Placed since M13.9a / M13.10: per-row Dense, MatMul of two activations, LayerNorm / RMSNorm, Softmax, lookup tables, Add, Mul,
@@ -609,7 +609,7 @@ The gap to the RAM bound is the activation vectors and the requantization multip
 ### The fit judge: layouts checked by the vendor's own synthesis (M16.13)
 
 `QuantizedModel.write(board=...)` compiles each candidate layout for the board and judges it with `fit.check` (`siliconize/ml/fitloop.py`),
-moving one more stage to a loop with its weights in block RAM until the design fits. Spartan-6 has a Yosys estimate calibrated against ISE
+moving one more stage to a loop with its weights in block RAM until the design fits. Spartan-6, ECP5 and Artix-7 have Yosys estimates calibrated against ISE, nextpnr and Vivado
 ([TIMING.md](TIMING.md), "Fit"). **MAX 10 has none**: YoWASP `synth_intel` fails on initialised block RAM. Its judge (`fit.vendor_check`):
 
 1. **Quartus installed** (`QUARTUS_ROOTDIR` or `quartus_sh` on `PATH`): Quartus Analysis & Synthesis on the whole board design
@@ -690,8 +690,66 @@ widths follow the model's value ranges (rows of 32 values give 27-bit sums and s
 a 31-bit divider), and the scheduler splits the body into phases that carry their values in registers (930 of the loop's 1,185 register
 bits are such phase registers); (2) a MAX 10 element has a 4-input LUT, so the same 27-bit adders, comparators and 31-bit multiplexers
 take about 1.8 times the elements of Spartan-6's 6-input LUTs (the ECP5 line, also 4-input LUTs, already had 2,700). The tensors are not
-the reason: they are block RAM (`ml_groupnorm`: three 64-word RAMs), which the formula counts as nothing. `LOOP_COST["max10"]` norm is now 4,000 (measured 4,054). The formula is only the
-first layout the loop tries; the judge's number decides. The softmax entry is still the Spartan-6 value (not measured).
+the reason: they are block RAM (`ml_groupnorm`: three 64-word RAMs), which the formula counts as nothing. The formula is only the
+first layout the loop tries; the judge's number decides. (`LOOP_COST["max10"]` norm was set to 4,000 from this one measurement; the
+sweep below replaced it, see "The loop cost table".)
+
+#### The loop cost table, measured per family (M16.21)
+
+`layout.LOOP_COST` holds, per device family, the LUT equivalents of a norm loop and of a softmax loop at row lengths of 16, 32 and 64 values
+(`layout.loop_cost` interpolates between them and is flat beyond: the cost of a loop grows with the row length, by 4.1 times from 16 to 64
+values on Spartan-6). It is the mean of measured loops, not a guess:
+`scripts/calibrate_loop_cost.py` builds, for each family's board, a model of a Dense loop, the stage and a Dense loop (every stage a
+loop, 256 or 512 values in block RAM, the first Dense layer has 2 inputs) and the same model without the stage, counts both with
+the family's own tool and takes the difference. LayerNorm (rows x row length 4x64, 8x32, 16x16, 8x64), RMSNorm (8x32, 16x16) and Softmax
+(the four sizes): 10 stage points and 4 baselines per family, 70 builds (`tests/data/loop_cost.json`). Each entry is the mean of the points
+with that row length (LayerNorm and RMSNorm together). `tests/test_loop_cost.py` recomputes the table from that file.
+
+
+| family (board, tool, unit) | norm at 16 / 32 / 64 values per row | softmax at 16 / 32 / 64 |
+|---|---|---|
+| Spartan-6 (`mojo_v3`, Yosys count with the ISE-calibrated estimate, 6-input LUTs) | **1,060 / 2,260 / 4,380** | **360 / 360 / 1,100** |
+| Artix-7 (`arty_a7_35`, Vivado synthesis, slice LUTs) | **850 / 830 / 1,000** | **560 / 610 / 600** |
+| MAX 10 (`max1000`, Quartus Analysis & Synthesis, logic elements) | **1,830 / 1,660 / 2,020** | **1,310 / 1,400 / 1,550** |
+| iCE40 (`icebreaker`, Yosys `synth_ice40` of the build flow, LUT4) | **1,310 / 1,370 / 1,840** | **730 / 760 / 850** |
+| ECP5 (`ulx3s_25f`, Yosys `synth_ecp5` of the build flow, LUT4) | **920 / 880 / 1,360** | **750 / 770 / 970** |
+
+What the sweep shows: (1) the old iCE40 and ECP5 numbers were far too high (the iCE40 one was scaled from ECP5 by a multiplier
+ratio, never measured), the xilinx7 and MAX 10 softmax ones were Spartan-6's; (2) the cost is not a constant: on Spartan-6 a LayerNorm
+loop of 16-value rows costs 1,087 and of 32 to 64-value rows 3,563 to 4,967 (the cause was not investigated), on the other families it varies by up to 2.1 between 16 and 64 values,
+and on Vivado by 20%; the table therefore holds one value per row length and `layout.loop_cost` interpolates (a single mean made the
+tiny transformer, whose rows are 16 values, 6,486 LUTs on the XC6SLX9, where ISE measured about 4,900);
+(3) the earlier GroupNorm differential on MAX 10 (4,054
+elements, with the Fitter, inside the whole `ml_groupnorm` model) is more than twice the isolated loop here (1,729 for 8x32 rows by
+synthesis): the two were not reconciled (the GroupNorm model also changes the neighbouring loops when the stage is taken out). Spartan-6 was
+not run through ISE for this table (the calibrated Yosys count stands in for it, as everywhere else in the layout loop); the Quartus
+numbers are the synthesis count, which the Fitter lowers by up to 20%.
+
+#### The unrolled cost table, measured per family (M16.25)
+
+The layout rule weighs a stage's loop against its unrolled cost, `layout.OP_COST`: LUT equivalents per element of a multiply-accumulate
+(a MatMul product, a `Mul`), a LayerNorm / RMSNorm element, a Softmax element and an Add element (a rescale takes half), per family. Like the loops
+they were never measured, and with the loop costs measured and the unrolled ones guessed three layouts moved for the worse
+(`ml_layernorm` on the iCEBreaker became a loop: Yosys 4,713 LUT4 unrolled, 5,527 as a loop). `scripts/calibrate_op_cost.py` (M16.25) measures
+them the same way, with each family's own tool, as the difference over the stage's elements between a model with the stage unrolled and one
+without it (a LayerNorm, RMSNorm or Softmax of 2 x 16, 4 x 16 and 2 x 32 values, 3 sizes of a square MatMul of 4 to 8, an Add of 16 to 64
+values: 23 builds per family, `tests/data/op_cost.json`; both models end in the same Dense layer over the same number of values, so no logic
+is removed in the baseline). The Vivado points are smaller (at most 125 multiply-accumulates, 32 Add values, rows of 4 to 16 values): synthesis
+of the larger designs needed more than the 5 GB the run was limited to and was killed. `tests/test_op_cost.py` recomputes the table.
+
+| family (board, tool, unit) | multiply-accumulate | LayerNorm / RMSNorm element | Softmax element | Add element | before |
+|---|---|---|---|---|---|
+| Spartan-6 (`mojo_v3`, calibrated Yosys count, 6-input LUTs) | **35** | **134** | **169** | **17** | 50, 180, 300, 70 |
+| Artix-7 (`arty_a7_35`, Vivado synthesis, slice LUTs) | **57** | **218** | **942** | **26** | 50, 180, 300, 70 |
+| MAX 10 (`max1000`, Quartus Analysis & Synthesis, logic elements) | **34** | **157** | **998** | **18** | 50, 180, 300, 70 |
+| iCE40 (`icebreaker`, Yosys `synth_ice40`, LUT4) | **106** | **137** | **304** | **40** | 240, 890, 600, 70 |
+| ECP5 (`ulx3s_25f`, Yosys `synth_ecp5`, LUT4) | **37** | **135** | **183** | **22** | 60, 100, 260, 70 |
+
+What it shows: the LayerNorm element costs 134 to 218 on every family (the guess for iCE40 was 890, 6.5 times too much, which is why the iCEBreaker's
+`ml_layernorm` became a loop), the Softmax element 169 to 304 on Spartan-6, ECP5 and iCE40 and about 1,000 on MAX 10 and Artix-7 (the exp table
+and the divider are not packed into DSP blocks or 6-input LUTs there; 300 was a guess), a multiply-accumulate 34 to 106 and an Add element 17 to 40
+(the Add is the least certain: its cost is a small difference of large counts, and single points vary by a factor of 2 or more; the fit is the mean over
+the points). The Vivado softmax and multiply-accumulate values come from smaller designs than the others.
 
 ## Transformer capacity (M13.9a, M13.10)
 

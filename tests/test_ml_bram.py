@@ -227,13 +227,16 @@ def test_transformer_stages_follow_the_same_rule():
     xs = np.random.RandomState(1).randint(0, 8, size=(200, 8))
     qm = ml.from_onnx(Path(__file__).resolve().parents[1] / "examples/ml/tiny_transformer.onnx", calib_x=xs)
     from siliconize.ml.layout import ELEMENTWISE
-    from siliconize.ml.quantize import QDense, QMatMul, QNorm, QSoftmax
+    from siliconize.ml.quantize import QDense, QEmbed, QMatMul, QNorm, QSoftmax
 
     big = [s for s in qm.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax))]
     assert len(big) == 10
     loops = {id(s) for s in qm.stages if isinstance(s, (QDense, QMatMul, QNorm, QSoftmax, *ELEMENTWISE))}
-    lay = choose_layout(qm, "xc6slx9")             # the small devices: every stage is a loop; on the XC6SLX9 it fits (ISE map
-    assert lay.ram_layers == loops and lay.fits    # 4,900 of 5,720 LUTs for the board design, docs/ML.md "Transformer capacity")
+    embeds = {id(s) for s in qm.stages if isinstance(s, QEmbed)}
+    lay = choose_layout(qm, "xc6slx9")             # the small devices: the stages are loops; on the XC6SLX9 it fits (ISE map
+    # 4,900 of 5,720 LUTs for the board design, docs/ML.md "Transformer capacity"): the formula says 3,559 LUTs with every stage a
+    # loop and stops before the embedding (the one with the least to save), which stays unrolled at 4,017
+    assert lay.ram_layers == loops - embeds and lay.fits
     lay = choose_layout(qm, "ice40up5k")           # the iCE40 UP5K does not (Yosys: 8.9k LUT4 of 5.3k)
     assert lay.ram_layers == loops and not lay.fits
     lay = choose_layout(qm, "lfe5u-25f")                                 # the ECP5-25F: measured 10k of 24k LUT4 equivalents

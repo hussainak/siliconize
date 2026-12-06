@@ -485,7 +485,7 @@ ECP5 and Gowin (`nextpnr-ice40`, `nextpnr-ecp5`, `nextpnr-himbaechel`); there `-
 *input* netlist. For the view we need the placed design (nextpnr `--write`, which adds cell
 placement attributes) and the device geometry from the chip database. For families that only a
 vendor tool builds (for example Spartan-6 and Artix-7) there is no open placer in the current flows, so the grid uses a packed estimate
-from the `fit.py` coefficients; Spartan-6, ECP5 and MAX 10 (against Quartus) are calibrated, other families would be marked
+from the `fit.py` coefficients; Spartan-6, ECP5, Artix-7 and MAX 10 (against Quartus) are calibrated, other families would be marked
 "not calibrated". **Size: medium for the nextpnr readers (about 1 week for three families),
 small for the estimate (2 to 3 days).**
 

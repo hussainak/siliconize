@@ -258,7 +258,9 @@ $ python -m siliconize tests/sched_programs.py --top mlp --max-multipliers 4    
   run-time `//`/`%` an iterative restoring divider (k quotient bits per cycle, the floor
   correction optionally in a cycle of its own), a wide multiply a chunked multiplier (one
   operand cut into chunks, multiply and accumulate overlapped). The unit takes its operands in
-  its first cycle and is reserved for its L cycles; k, L and the chunk size come from the delay
+  its first cycle (the model counts the select levels of the operand multiplexer there; if that cycle with the
+  multiplier would exceed the period, a multiplier gets one more cycle that only registers the operands) and is
+  reserved for its L cycles; k, L and the chunk size come from the delay
   model. The budget per cycle keeps the same 10% margin as the datapath pipeliner, and inputs
   arrive late by the board wrapper's FIFO read. For a purely combinational design `--clock` is
   left to the datapath pipeliner.
@@ -276,7 +278,7 @@ $ python -m siliconize tests/sched_programs.py --top mlp --max-multipliers 4    
   multi-cycle FSM (`in_ready` low while busy). Units are shared across loops and states too.
   With `--board` the budget is the device's DSP blocks (16 DSP48A1 on the XC6SLX9) unless you give one.
   With `--board` the build also estimates the LUTs of the whole board design (wrapper included; `siliconize/fit.py`,
-  calibrated on 38 ISE map runs) and refuses a design the device cannot hold instead of letting ISE overmap it. For a MAX 10
+  calibrated on 42 ISE map runs for Spartan-6 and 75 Vivado syntheses for the Arty A7's Artix-7) and refuses a design the device cannot hold instead of letting the vendor tool fail. For a MAX 10
   board (MAX1000) the judge is Quartus' own synthesis (the Fitter where the synthesis is up to 20% over the device), or, where Quartus is
   not installed, a Yosys count calibrated against it over every hw_regress design (docs/ML.md, "The fit judge").
   Multiplications by constants count only when they stay a DSP `*` (see the language list: the

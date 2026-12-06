@@ -488,17 +488,18 @@ def test_committed_tiny_transformer_runs_as_python():
 @pytest.mark.slow
 def test_committed_tiny_transformer_is_the_loop_layout_and_matches_in_rtl(tmp_path):
     """The full-size example (M13.9a, M13.10): generated for the ECP5-25F, the layout decision put the Dense (weights in block
-    RAM), MatMul, norm, Softmax, table and Add stages in loops over RAM tensors (the output layer and the embedding stay
-    unrolled: the model fits), and Python = IR = Verilator RTL, bit for bit, on random token sequences."""
+    RAM, the output layer too since the measured RAM costs of M16.27), MatMul, norm, Softmax, table and Add stages in loops over
+    RAM tensors (one Add and the embedding stay unrolled: the model fits), and Python = IR = Verilator RTL, bit for bit, on
+    random token sequences."""
     from pathlib import Path
 
     from .test_ml import _load, _simulate_module
 
     path = Path(__file__).resolve().parents[1] / "examples/ml/tiny_transformer_fpga.py"
     src = path.read_text()
-    assert src.count("= _dense_rom(") == 4 and src.count("= _matmul_rom(") == 2
+    assert src.count("= _dense_rom(") == 5 and src.count("= _matmul_rom(") == 2
     assert src.count("= _softmax_apply(") == 1 and src.count("= _norm_apply(") == 2
-    assert src.count("= _add_loop(") == 3 and src.count("= _lut_loop(") == 1
+    assert src.count("= _add_loop(") == 2 and src.count("= _lut_loop(") == 1
     assert "_matmul(" not in src.replace("_matmul_rom(", "")        # no unrolled MatMul left
     mod = _load(path)
     hw = _simulate_module(tmp_path, path, vectors=12)             # RTL against the Python function (golden outputs)
@@ -545,7 +546,7 @@ def test_board_transformer_is_the_loop_layout_and_matches_in_rtl(tmp_path, board
     src = path.read_text()
     assert src.count("= _dense_rom(") == 5 and src.count("= _matmul_rom(") == 2 and src.count("= _embed_loop(") == 1
     assert src.count("= _softmax_apply(") == 1 and src.count("= _norm_apply(") == 2
-    assert src.count("= _add_loop(") == 3 and src.count("= _lut_loop(") == 1 and "does not fit on chip" not in src
+    assert src.count("= _add_loop(") == 2 and src.count("= _lut_loop(") == 1 and "does not fit on chip" not in src
     mod = _load(path)
     hw = _simulate_module(tmp_path, path, vectors=6, options=board_defaults(board))
     inputs = generate_inputs(hw, 2, seed=5)[0][:2]

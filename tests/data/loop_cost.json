@@ -1,0 +1,238 @@
+{
+ "designs": {
+  "ecp5": {
+   "layernorm_16x16": {
+    "luts": 2396
+   },
+   "layernorm_4x64": {
+    "luts": 2958
+   },
+   "layernorm_8x32": {
+    "luts": 2541
+   },
+   "layernorm_8x64": {
+    "luts": 3662
+   },
+   "none_16x16": {
+    "luts": 1531
+   },
+   "none_4x64": {
+    "luts": 1584
+   },
+   "none_8x32": {
+    "luts": 1558
+   },
+   "none_8x64": {
+    "luts": 2307
+   },
+   "rmsnorm_16x16": {
+    "luts": 2507
+   },
+   "rmsnorm_8x32": {
+    "luts": 2331
+   },
+   "softmax_16x16": {
+    "luts": 2277
+   },
+   "softmax_4x64": {
+    "luts": 2449
+   },
+   "softmax_8x32": {
+    "luts": 2325
+   },
+   "softmax_8x64": {
+    "luts": 3375
+   }
+  },
+  "ice40": {
+   "layernorm_16x16": {
+    "luts": 2235
+   },
+   "layernorm_4x64": {
+    "luts": 2803
+   },
+   "layernorm_8x32": {
+    "luts": 2424
+   },
+   "layernorm_8x64": {
+    "luts": 2651
+   },
+   "none_16x16": {
+    "luts": 896
+   },
+   "none_4x64": {
+    "luts": 873
+   },
+   "none_8x32": {
+    "luts": 888
+   },
+   "none_8x64": {
+    "luts": 903
+   },
+   "rmsnorm_16x16": {
+    "luts": 2175
+   },
+   "rmsnorm_8x32": {
+    "luts": 2100
+   },
+   "softmax_16x16": {
+    "luts": 1622
+   },
+   "softmax_4x64": {
+    "luts": 1748
+   },
+   "softmax_8x32": {
+    "luts": 1650
+   },
+   "softmax_8x64": {
+    "luts": 1731
+   }
+  },
+  "max10": {
+   "layernorm_16x16": {
+    "luts": 4061
+   },
+   "layernorm_4x64": {
+    "luts": 4514
+   },
+   "layernorm_8x32": {
+    "luts": 4042
+   },
+   "layernorm_8x64": {
+    "luts": 5591
+   },
+   "none_16x16": {
+    "luts": 2288
+   },
+   "none_4x64": {
+    "luts": 2354
+   },
+   "none_8x32": {
+    "luts": 2313
+   },
+   "none_8x64": {
+    "luts": 3720
+   },
+   "rmsnorm_16x16": {
+    "luts": 4174
+   },
+   "rmsnorm_8x32": {
+    "luts": 3905
+   },
+   "softmax_16x16": {
+    "luts": 3601
+   },
+   "softmax_4x64": {
+    "luts": 4011
+   },
+   "softmax_8x32": {
+    "luts": 3709
+   },
+   "softmax_8x64": {
+    "luts": 5160
+   }
+  },
+  "spartan6": {
+   "layernorm_16x16": {
+    "luts": 1866,
+    "yosys_luts": 2110
+   },
+   "layernorm_4x64": {
+    "luts": 4585,
+    "yosys_luts": 4766
+   },
+   "layernorm_8x32": {
+    "luts": 4366,
+    "yosys_luts": 4620
+   },
+   "layernorm_8x64": {
+    "luts": 5217,
+    "yosys_luts": 5402
+   },
+   "none_16x16": {
+    "luts": 779,
+    "yosys_luts": 1102
+   },
+   "none_4x64": {
+    "luts": 782,
+    "yosys_luts": 1123
+   },
+   "none_8x32": {
+    "luts": 803,
+    "yosys_luts": 1131
+   },
+   "none_8x64": {
+    "luts": 250,
+    "yosys_luts": 846
+   },
+   "rmsnorm_16x16": {
+    "luts": 1820,
+    "yosys_luts": 2028
+   },
+   "rmsnorm_8x32": {
+    "luts": 1755,
+    "yosys_luts": 1999
+   },
+   "softmax_16x16": {
+    "luts": 1134,
+    "yosys_luts": 1806
+   },
+   "softmax_4x64": {
+    "luts": 1213,
+    "yosys_luts": 1864
+   },
+   "softmax_8x32": {
+    "luts": 1159,
+    "yosys_luts": 1836
+   },
+   "softmax_8x64": {
+    "luts": 2013,
+    "yosys_luts": 2965
+   }
+  },
+  "xilinx7": {
+   "layernorm_16x16": {
+    "luts": 1744
+   },
+   "layernorm_4x64": {
+    "luts": 1762
+   },
+   "layernorm_8x32": {
+    "luts": 1708
+   },
+   "layernorm_8x64": {
+    "luts": 1742
+   },
+   "none_16x16": {
+    "luts": 742
+   },
+   "none_4x64": {
+    "luts": 747
+   },
+   "none_8x32": {
+    "luts": 737
+   },
+   "none_8x64": {
+    "luts": 760
+   },
+   "rmsnorm_16x16": {
+    "luts": 1448
+   },
+   "rmsnorm_8x32": {
+    "luts": 1419
+   },
+   "softmax_16x16": {
+    "luts": 1297
+   },
+   "softmax_4x64": {
+    "luts": 1369
+   },
+   "softmax_8x32": {
+    "luts": 1344
+   },
+   "softmax_8x64": {
+    "luts": 1347
+   }
+  }
+ }
+}

@@ -5,7 +5,9 @@
 tests/data/ise_map_luts.json records, for 42 designs built with ``--board mojo_v3`` alone, the real LUT count of
 the ISE map and the numbers the estimate uses (Yosys counts of the whole board design: LUTs, flip-flops, CARRY4).
 The estimate must never be below the ISE number (it would accept a design that overmaps) and must not reject a
-design that fits.  Regenerate with scripts/calibrate_fit.py.
+design that fits.  Regenerate with scripts/calibrate_fit.py.  The same holds for Artix-7 against Vivado's synthesis of the
+Arty A7 builds (tests/data/vivado_map_luts.json, from the same script with ``--board arty_a7_35``), and for the MAX 10 proxy against
+Quartus (tests/data/quartus_les.json).
 """
 
 import json
@@ -207,7 +209,7 @@ def test_ecp5_estimate_is_never_below_nextpnr(d):
 
 def test_ecp5_estimate_is_not_wildly_pessimistic():
     ratios = sorted(_ecp5_estimate(d) / d["nextpnr_comb"] for d in ECP5_DATA)
-    assert ratios[len(ratios) // 2] < 1.15 and fit.CALIBRATED == ("spartan6", "ecp5")
+    assert ratios[len(ratios) // 2] < 1.15 and fit.CALIBRATED == ("spartan6", "ecp5", "xilinx7")
 
 
 # -- MAX 10: no Yosys estimate; Quartus' synthesis judges, else Yosys calibrated against it (M16.13) ------------------------
@@ -291,3 +293,78 @@ def test_max10_synthesis_over_the_device_is_placed_by_the_fitter(synthesis, plac
     f = fit.vendor_check(tmp_path, "d.v", "w.v", "top", "10m08", "max10", boards.get("max1000"))
     assert seen == calls and f.fits == fits and f.luts == (placed or synthesis) and f.enforced
     assert ("Fitter" in f.source) == (placed is not None)
+
+
+# -- Artix-7: calibrated against Vivado's synthesis of every hw_regress design built for the Arty A7 (M16.24) -------------------
+
+VIVADO = json.loads((HERE / "data" / "vivado_map_luts.json").read_text())["designs"]
+ARTIX_LIMIT = DEVICES["xc7a35t"]["luts"]
+NO_BOARD_DESIGN = {"i2c_probe", "concurrent_probe"}        # (cycle-level designs on the board's pins: no board wrapper, no fit)
+
+
+def _artix(d, coefficients=None):
+    m = fit.Measure(d["yosys_luts"], d["yosys_ffs"], d["yosys_carry"], d["rom_bits"], d["yosys_dsps"])
+    return fit.estimate(m, coefficients or fit.XILINX7)
+
+
+@pytest.mark.parametrize("name", sorted(VIVADO))
+def test_artix7_estimate_is_never_below_vivado(name):
+    """What the estimate is fitted to (never below Vivado's slice LUTs), so it accepts no design the device cannot hold."""
+    d = VIVADO[name]
+    assert _artix(d) >= d["vivado_luts"], (name, _artix(d), d)
+    assert _artix(d) > ARTIX_LIMIT or d["vivado_luts"] <= ARTIX_LIMIT
+
+
+def test_artix7_estimate_is_fitted_to_every_hw_regress_design():
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import hw_regress
+
+    assert set(VIVADO) == set(hw_regress.DESIGNS) - NO_BOARD_DESIGN
+    assert all(d["vivado_luts"] > 0 and d["vivado_ffs"] > 0 for d in VIVADO.values())
+
+
+def test_artix7_coefficients_are_recomputed_from_the_data():
+    """The constants of fit.XILINX7 are the linear programme of scripts/calibrate_fit.py over the file (rounded up to three decimals)."""
+    import math
+    import sys
+
+    pytest.importorskip("scipy")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import calibrate_fit
+
+    calibrate_fit.configure("arty_a7_35")
+    c, _ = calibrate_fit.solve(VIVADO, calibrate_fit.FEATURES)
+    # (the order of fit.estimate: constant, LUTs, flip-flops, carry cells, ROM bits (a credit: the feature is negated), DSP blocks)
+    fitted = (c["const"], c["yosys_luts"], c["yosys_ffs"], c["yosys_carry"], -c["rom_credit"], c["yosys_dsps"])
+    assert fit.XILINX7 == pytest.approx(tuple(math.ceil(x * 1000 - 1e-6) / 1000 for x in fitted), abs=0.0011)
+    assert fit.COEFFICIENTS["xilinx7"] is fit.XILINX7 and "xilinx7" in fit.CALIBRATED
+
+
+def test_artix7_estimate_is_not_wildly_pessimistic():
+    big = [_artix(d) / d["vivado_luts"] for d in VIVADO.values() if d["vivado_luts"] > 5000]
+    assert len(big) >= 5 and max(big) < 1.5 and sum(big) / len(big) < 1.15, big      # (the small designs, far from the limit: up to 19x)
+
+
+@pytest.mark.parametrize("term", [3, 5])         # carry cells, DSP blocks
+def test_artix7_carry_and_dsp_terms_earn_their_place(term):
+    """Without the term (the others as fitted) some design's Vivado count is not covered."""
+    without = list(fit.XILINX7)
+    without[term] = 0.0
+    assert fit.XILINX7[term] > 0
+    assert any(_artix(d, tuple(without)) < d["vivado_luts"] for d in VIVADO.values())
+
+
+def test_vivado_builds_the_multipliers_of_matmul4_fit_from_luts():
+    """The reason for the DSP term: Yosys maps its 64 multipliers to DSP blocks and Vivado builds them from LUTs."""
+    d = VIVADO["matmul4_fit"]
+    assert d["yosys_dsps"] == 64 and d["vivado_dsps"] == 0 and d["vivado_luts"] > 5 * d["yosys_luts"]
+
+
+@needs_yosys
+def test_artix7_board_build_reports_the_enforced_fit(tmp_path, capsys):
+    assert main([str(EXAMPLES / "add.py"), "--board", "arty_a7_35", "--quick", "-o", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    m = re.search(r"fit: arty_a7_35 \(xc7a35ticsg324-1L\): about ([\d,]+) of 20,800 LUTs", out)
+    assert m and VIVADO["add"]["vivado_luts"] <= int(m.group(1).replace(",", "")) < 3000 and "not calibrated" not in out

@@ -97,6 +97,12 @@ install folder, which Vivado's `settings64.sh` sets), else `vivado` on `PATH`; `
 needs a licence file (the free Basic tier covers the Artix-7 35T) and, on a recent Linux, `libncurses.so.5` and `libtinfo.so.5`
 (CONTRIBUTING.md).
 
+* **Fit check.** Every `--board arty_a7_35` (or `basys3`) compile estimates the LUTs of the board design (wrapper included) against the
+  20,800 of the XC7A35T and refuses a design that does not fit; the ML layout loop uses the same judge. The estimate is a linear model of
+  Yosys' counts (LUTs, CARRY4 cells, DSP48E1 blocks) fitted to Vivado's synthesis of all 75 `scripts/hw_regress.py` designs built for the
+  Arty A7 (`tests/data/vivado_map_luts.json`, `scripts/calibrate_fit.py --board arty_a7_35`; docs/TIMING.md, "Fit estimate"): never
+  below Vivado's slice LUTs, 1.06 times them on average for the designs above 5,000 LUTs.
+
 * `--netlist vivado` has Vivado synthesize the design (out of context, so the ports stay as written), writes the
   post-synthesis netlist with `write_verilog -mode funcsim` and simulates it with Icarus Verilog against the Python vectors,
   using AMD's UNISIM models and `glbl.v` from the install (`data/verilog/src`, compiled at run time, none copied). The check
@@ -111,13 +117,11 @@ needs a licence file (the free Basic tier covers the Artix-7 35T) and, on a rece
   timing only, no board): `ml_conv_grouped` meets 100 MHz (102 MHz; 5080 LUTs, 5512 FFs, 2 DSP48E1, 4 block RAM tiles) and
   `ml_conv_dilated` too (108 MHz; 4360 / 4024 / 2 / 2). With the calibrated `xilinx7` model (docs/TIMING.md, section 2b):
   `ml_conv_grouped` 102.0 MHz, `ml_conv_dilated` 121.4 MHz and `ml_bilstm` 101.1 MHz (6837 LUTs, 5284 FFs, 40 DSP48E1, 6
-  block RAM tiles) meet 100 MHz; `ml_groupnorm` (14272 LUTs of 20800, 18760 FFs, 22 DSP48E1, 3 block RAM tiles) fits but
-  reaches 93.1 MHz: open finding below.
+  block RAM tiles) meet 100 MHz; `ml_groupnorm` (13772 LUTs of 20800, 18754 FFs, 22 DSP48E1, 3 block RAM tiles) fits and
+  reaches 103.1 MHz (93.1 MHz before M16.23: see below).
 * Memory: Vivado with its default threads needs more than 8 GB for the largest of these (`ml_groupnorm`: killed by an 8 GB
   limit in 3 of 4 runs, built in the fourth); the 4 designs of the hardware regression were built one at a time.
-* **Open finding:** `ml_groupnorm` misses 100 MHz (93.1 MHz): the first cycle of a shared multi-cycle multiplier (state register,
-  10-way operand multiplexer, then a DSP whose input is not registered) is estimated at 7.7 ns and takes 11.2 ns; no margin
-  shortens it (docs/TIMING.md, section 2b; WORKPLAN M16.15). The `xilinx7` model itself is calibrated against Vivado, with a
+* **`ml_groupnorm` and 100 MHz:** `ml_groupnorm` reached 93.1 MHz until the first cycle of a shared multi-cycle multiplier (state register, 10-way operand multiplexer, then a DSP whose input is not registered) was counted and the operands got a register cycle of their own; it now reaches 103.1 MHz (Vivado) (docs/TIMING.md, section 2b; WORKPLAN M16.15, M16.23). The `xilinx7` model itself is calibrated against Vivado, with a
   margin computed from the measured designs. Only Artix-7 is installed here, so no other 7 series or UltraScale device was tried. Not run on a board.
 
 ## Running on a Mojo V3 (Spartan-6 XC6SLX9)
@@ -267,7 +271,7 @@ wrapper, its testbench, the simulated board and the host.
   `Board.stats` counts `retries`, `crc_errors`, `timeouts`, `out_of_step`, `port_errors`, `resyncs` and
   `fpga_crc_errors`; `python -m siliconize.host` prints "... 0 link retries" in its summary and
   `scripts/hw_regress.py` records the count per design in docs/HW_RESULTS.md, so flakiness is
-  visible. A fault that the retries do not cure (and a bootloader error of `--load`) ends the host
+  visible. The loader itself repeats its documented handshake (reboot, load command, length, `O`) up to three times when a stray byte from the running design arrives instead of an answer. A fault that the retries do not cure (and a bootloader error of `--load`) ends the host
   with one line, `error: <cause> [<Board.stats summary>]`, and exit code 2, never a traceback
   (`tests/test_host_faults.py` drives the host through a fake port that fails in all these ways).
   A reply to IDENTIFY that is lost or fails its CRC is asked for again, as is a record whose

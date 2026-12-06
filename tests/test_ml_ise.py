@@ -130,7 +130,15 @@ def test_ise_netlist_matches_python(name, tmp_path, ise_dir, record_property):
 @pytest.mark.skipif(harness.needs_ise_timing is not None, reason=str(harness.needs_ise_timing))
 @pytest.mark.parametrize("name", CASES)
 def test_ise_timing_met_at_the_board_clock(name, tmp_path, ise_dir, record_property):
-    r = harness.ise_timing(_built(name, tmp_path, ise_dir), boards.get(A._ise_board()).clock_hz / 1e6)
+    b = _built(name, tmp_path, ise_dir)
+    r = harness.ise_timing(b, boards.get(A._ise_board()).clock_hz / 1e6)
+    if r.report is None:
+        # the board flow refuses a design over the fit estimate and hands over the Verilog (groupnorm: about 6,076 of
+        # 5,720 LUTs, ISE runs out of slices); ISE failing to place it is then what the estimate said first
+        f = harness.fit_report(b, A._ise_board())
+        assert f is not None and f.enforced and not f.fits, r.summary
+        record_property("fit", f.message())
+        return
     assert r.report is not None, r.summary
     assert r.ok, r.summary
     record_property("timing", r.summary)
